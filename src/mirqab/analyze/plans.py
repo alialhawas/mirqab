@@ -13,6 +13,7 @@ SUBTREE_RELATIONSHIPS = {"SubPlan", "InitPlan"}
 PASS_THROUGH = {"Gather Merge", "Gather", "Result", "Subquery Scan", "Unique"}
 
 _PARAM = re.compile(r"\$(\d+)")
+_PLAN_OUTPUT = re.compile(r"\((?:InitPlan|SubPlan) \d+\)\.col\d+")
 _QUOTED = re.compile(r'"((?:[^"]|"")+)"')
 _BARE = re.compile(r"(?<![\w$'.\"])([a-z_][a-z0-9_]*)(?![\w$'\"(])")
 _SQL_WORDS = {"and", "or", "not", "is", "null", "true", "false", "any", "all", "in", "like", "ilike", "text",
@@ -86,8 +87,12 @@ _ATOM_IN_PARENS = re.compile(
 )
 
 
-def pretty_condition(cond: str) -> str:
-    text = _CAST.sub("", cond)
+def pretty_condition(cond: str, placeholders: bool = False) -> str:
+    """Readable condition text. `placeholders`: the plan came from substituted values, so $n are plan outputs."""
+    text = _PLAN_OUTPUT.sub("a parameter", cond)
+    if placeholders:
+        text = re.sub(r"(?<![\w$])\$\d+", "a parameter", text)
+    text = _CAST.sub("", text)
     previous = None
     while previous != text:
         previous = text
@@ -106,10 +111,36 @@ def _balanced(text: str) -> bool:
     return depth == 0
 
 
+def _normalize_params(cond: str) -> str:
+    return re.sub(r"(?<![\w$])\$\d+", "?", _PLAN_OUTPUT.sub("?", cond))
+
+
 def signature(node: PlanNode) -> tuple:
     d = node.data
-    return (node.relation, strip_qualifier(d.get("Index Cond") or d.get("Recheck Cond") or ""),
-            strip_qualifier(d.get("Filter") or ""))
+    return (node.relation,
+            _normalize_params(strip_qualifier(d.get("Index Cond") or d.get("Recheck Cond") or "")),
+            _normalize_params(strip_qualifier(d.get("Filter") or "")))
+
+
+def is_param_result(node: PlanNode) -> bool:
+    """An InitPlan that only computes a value (what a substituted (SELECT NULL::type) becomes)."""
+    return node.type == "Result" and node.relationship == "InitPlan" and not node.children
+
+
+def main_children(node: PlanNode) -> list[PlanNode]:
+    return [c for c in node.children if c.relationship not in SUBTREE_RELATIONSHIPS]
+
+
+def plan_shape(root: PlanNode) -> list[str]:
+    shape = []
+    for node in root.walk():
+        if is_param_result(node):
+            continue
+        label = node.type + (f" on {node.relation}" if node.relation else "")
+        if node.data.get("Index Name"):
+            label += f" using {node.data['Index Name']}"
+        shape.append(label)
+    return shape
 
 
 def index_conditions(node: PlanNode) -> list[str]:
@@ -138,7 +169,7 @@ class Condition:
 
 
 def _parse_condition(text: str):
-    prepared = _PARAM.sub(lambda m: f" :p{m.group(1)} ", text)
+    prepared = _PARAM.sub(lambda m: f" :p{m.group(1)} ", _PLAN_OUTPUT.sub(" :initplan ", text))
     try:
         return sqlglot.parse_one(prepared, read="postgres")
     except Exception:
@@ -286,7 +317,7 @@ def candidate_index_sql(table: str, columns: list[str], predicate: str | None = 
 def subtree_roots(root: PlanNode) -> list[PlanNode]:
     roots = []
     for node in root.walk():
-        if node is root:
+        if node is root or is_param_result(node):
             continue
         if node.relationship in SUBTREE_RELATIONSHIPS:
             roots.append(node)
@@ -304,7 +335,7 @@ def repeated_lookups(root: PlanNode) -> tuple[int, tuple] | None:
     root_ids = {id(r) for r in roots}
     counts: dict[tuple, set[int]] = {}
     for sub in roots:
-        stack = list(sub.children) + [sub]
+        stack = [sub]
         while stack:
             node = stack.pop()
             if node is not sub and id(node) in root_ids:
@@ -325,9 +356,10 @@ def limit_sorts(root: PlanNode) -> list[tuple[PlanNode, PlanNode]]:
     for node in root.walk():
         if node.type != "Limit":
             continue
-        child = node.children[0] if node.children else None
-        while child is not None and child.type in PASS_THROUGH and child.children:
-            child = child.children[0]
+        children = main_children(node)
+        child = children[0] if children else None
+        while child is not None and child.type in PASS_THROUGH and main_children(child):
+            child = main_children(child)[0]
         if child is not None and child.type == "Sort":
             found.append((node, child))
     return found

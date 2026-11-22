@@ -1,12 +1,19 @@
+import re
+
 import httpx
 
 from mirqab.sources.base import Source, SourceError
+from mirqab.sqllex import mask_sql
+
+_BIND_MARKER = re.compile(r"(?<![\w$])\$\d")
 
 METABASE_MAX_ROWS = 2000
 
 
 class MetabaseSource(Source):
     max_rows = METABASE_MAX_ROWS
+    # Metabase's JDBC driver uses the extended protocol, so the server would treat $n as a bind parameter.
+    supports_generic_plan = False
 
     def __init__(self, base_url: str, api_key: str, database_id: int, *, timeout: float = 120.0,
                  transport: httpx.BaseTransport | None = None):
@@ -21,6 +28,8 @@ class MetabaseSource(Source):
         )
 
     def _execute(self, sql: str) -> list[dict]:
+        if _BIND_MARKER.search(mask_sql(sql)):
+            raise SourceError("Metabase cannot run SQL that contains $n placeholders")
         payload = {"database": self.database_id, "type": "native", "native": {"query": sql}}
         try:
             response = self._client.post("/api/dataset", json=payload)

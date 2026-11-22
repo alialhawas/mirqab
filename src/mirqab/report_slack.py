@@ -3,7 +3,15 @@ from dataclasses import dataclass, field
 from mirqab import fmt
 from mirqab.analyze.indexes import UNUSED_CAUTION
 from mirqab.models import Finding, Review
-from mirqab.report_markdown import CANDIDATE_LABEL, consequences_lines, evidence, period_title, scans_text
+from mirqab.report_markdown import (
+    CANDIDATE_LABEL,
+    consequences_lines,
+    evidence,
+    other_statement_line,
+    other_user_summary,
+    period_title,
+    scans_text,
+)
 from mirqab.sqllex import split_comments
 
 SLACK_LIMIT = 3500
@@ -64,6 +72,8 @@ def render_summary(review: Review) -> str:
     lines.append(f"Invalid indexes: {len(h.invalid)}." if h.invalid else "Invalid indexes: none.")
     if h.fk_missing:
         lines.append(f"Foreign keys without an index: {len(h.fk_missing)}.")
+    if others := other_user_summary(review):
+        lines.append(esc(others))
     lines.append("")
     lines.append(f"_{esc(rules_footer(review))}_")
     return "\n".join(lines)
@@ -126,11 +136,24 @@ def render_hygiene(review: Review) -> str | None:
     return "\n".join(lines)
 
 
+def render_other_users(review: Review) -> str | None:
+    if not review.other_users:
+        return None
+    lines = ["*Other database users*",
+             "_Not reviewed for index advice, but their load competes with the application._"]
+    for u in review.other_users:
+        lines.append(f"*{esc(u.rolname)}* — {fmt.pct(u.share_pct)} of database time ({fmt.hours(u.hours)})")
+        lines += [f"• {esc(other_statement_line(s))}" for s in u.heaviest]
+    return "\n".join(lines)
+
+
 def render_slack(review: Review) -> SlackReport:
     report = SlackReport(render_summary(review))
     if review.stopped:
         return report
     report.details = [render_finding(f) for f in review.findings]
+    if others := render_other_users(review):
+        report.details.append(others)
     if hygiene := render_hygiene(review):
         report.details.append(hygiene)
     return report

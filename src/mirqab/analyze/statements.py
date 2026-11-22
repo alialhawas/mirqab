@@ -6,8 +6,10 @@ from mirqab.analyze import plans as P
 from mirqab.analyze.sqltext import WRITE_KINDS, analyze_sql, bare_name, extract_caller, is_utility
 from mirqab.config import ReviewSettings
 from mirqab.models import (
+    PLACEHOLDER_PLAN,
     Consequences,
     Finding,
+    OtherUser,
     PeriodStatement,
     PlanResult,
     RoleSummary,
@@ -54,8 +56,7 @@ def role_overview(statements: list[StatementStat] | list[PeriodStatement], min_c
 
 def preselect_roles(roles: list[RoleSummary]) -> list[RoleSummary]:
     for r in roles:
-        heaviest = (r.heaviest_query or "").lower()
-        if any(marker in heaviest for marker in MONITORING_MARKERS):
+        if is_monitoring(r):
             r.preselected, r.reason = False, "managed-service monitoring"
         elif r.hours > 0 and r.low_volume_hours > r.hours / 2:
             r.preselected, r.reason = False, "mostly ad-hoc queries by people or BI tools"
@@ -64,6 +65,37 @@ def preselect_roles(roles: list[RoleSummary]) -> list[RoleSummary]:
         else:
             r.preselected, r.reason = True, ""
     return roles
+
+
+SLOW_STATEMENT_MS = 30_000
+OTHER_USER_MIN_SHARE_PCT = 1.0
+
+
+def is_monitoring(role: RoleSummary) -> bool:
+    heaviest = (role.heaviest_query or "").lower()
+    return any(marker in heaviest for marker in MONITORING_MARKERS)
+
+
+def other_users(period: list[PeriodStatement], roles: list[RoleSummary], app_roles: list[str],
+                reader: str) -> list[OtherUser]:
+    """Load from roles that are not reviewed: it still competes with the application for the server."""
+    total = sum(s.total_exec_time for s in period if s.calls > 0)
+    if total <= 0:
+        return []
+    out = []
+    for role in roles:
+        if role.rolname in app_roles or role.rolname == reader or is_monitoring(role):
+            continue
+        stmts = [s for s in period if s.rolname == role.rolname and s.calls > 0]
+        role_ms = sum(s.total_exec_time for s in stmts)
+        share = 100 * role_ms / total
+        if share < OTHER_USER_MIN_SHARE_PCT:
+            continue
+        stmts.sort(key=lambda s: s.total_exec_time, reverse=True)
+        out.append(OtherUser(role.rolname, share, role_ms / 3_600_000, stmts[:3],
+                             sum(1 for s in stmts if s.mean_ms >= SLOW_STATEMENT_MS)))
+    out.sort(key=lambda u: u.share_pct, reverse=True)
+    return out
 
 
 @dataclass
@@ -120,13 +152,14 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                          "an index will not help. Look for long transactions or concurrent writers "
                          "touching the same rows.")
     root = P.build_tree(plan.plan) if plan and plan.plan else None
+    ph = bool(plan and plan.method == PLACEHOLDER_PLAN)
     if root is not None:
         if rep := P.repeated_lookups(root):
             n, sig = rep
+            lookup = P.pretty_condition(sig[1] or sig[2], ph).replace("?", "a parameter")
             return Diagnosis("repeated_subquery",
-                             f"The plan runs the same lookup on {sig[0]} {n} times "
-                             f"({P.pretty_condition(sig[1] or sig[2])}). Rewrite the query (one join or one subquery); "
-                             "no index needed.", n=n)
+                             f"The plan runs the same lookup on {sig[0]} {n} times ({lookup}). Rewrite the "
+                             "query (one join or one subquery); no index needed.", n=n)
         for node in root.walk():
             if node.type != "Seq Scan" or not node.data.get("Filter"):
                 continue
@@ -138,7 +171,7 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
             sql = P.candidate_index_sql(info.qualified, cols) if cols else None
             return Diagnosis("seq_scan_big_table",
                              f"The plan reads all of {info.qualified} (~{fmt.rows(info.reltuples)} rows) and "
-                             f"keeps only rows matching {P.pretty_condition(node.data['Filter'])}. An index on "
+                             f"keeps only rows matching {P.pretty_condition(node.data['Filter'], ph)}. An index on "
                              "the filtered columns is the likely fix.", info.qualified, sql)
         if stmt.blocks_per_call >= 100:
             for node in root.walk():
@@ -160,10 +193,10 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                     sql = P.candidate_index_sql(info.qualified, cols) if cols else None
                     shape = "a composite index"
                 used = ", ".join(P.index_names(node)) or "an index"
-                found_by = " AND ".join(P.pretty_condition(c) for c in conds)
+                found_by = " AND ".join(P.pretty_condition(c, ph) for c in conds)
                 return Diagnosis("index_then_filter",
                                  f"The index {used} finds rows by {found_by}, then most of them are thrown "
-                                 f"away by the filter {P.pretty_condition(filt)}. Each call reads "
+                                 f"away by the filter {P.pretty_condition(filt, ph)}. Each call reads "
                                  f"{fmt.num(stmt.blocks_per_call)} blocks to return {_rows(stmt.rows_per_call)}. "
                                  f"{shape.capitalize()} that already applies the filter lets it read only the "
                                  "rows it keeps.", info.qualified, sql)

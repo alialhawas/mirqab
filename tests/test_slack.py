@@ -116,3 +116,12 @@ def test_webhook_error():
     hook = WebhookTransport(WEBHOOK, transport=httpx.MockTransport(lambda r: httpx.Response(404, text="no_service")))
     with pytest.raises(SlackError, match="HTTP 404"):
         hook.post("x")
+
+
+def test_other_database_users_in_summary_and_thread(review):
+    report = render_slack(review)
+    assert "Other database users: `metabase` used" in report.summary
+    detail = next(d for d in report.details if d.startswith("*Other database users*"))
+    assert "SELECT * FROM orders WHERE created_at &gt; '2026-01-01'" in detail
+    assert "rdsadmin" not in detail
+    assert "## Other database users" in render_markdown(review)

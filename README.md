@@ -2,9 +2,8 @@
 
 Mirqab (مرقاب, a lookout post) keeps watch on your PostgreSQL database and reports what to fix, every two weeks, in Slack.
 
-Mirqab reads `pg_stat_statements`, the table and index statistics and (on PostgreSQL 16+) generic
-query plans, works out which statements cost your application the most database time, says *why*
-in plain sentences, and suggests a fix when one is likely. It also reports index hygiene: unused,
+Mirqab reads `pg_stat_statements`, the table and index statistics and query plans, works out
+which statements cost your application the most database time, says *why* in plain sentences, and suggests a fix when one is likely. It also reports index hygiene: unused,
 duplicate and invalid indexes, foreign keys without an index, and vacuum state.
 
 The analysis is deterministic. No LLM is involved and nothing leaves your network except the Slack
@@ -30,15 +29,17 @@ Mirqab never writes to your database.
   `nextval`, …) are refused.
 - A direct connection also sets `default_transaction_read_only = on`, `statement_timeout = '60s'`
   and `application_name = 'mirqab'`.
-- Plans use `EXPLAIN (GENERIC_PLAN, FORMAT JSON)`, which plans a statement without running it.
+- Plans use `EXPLAIN (GENERIC_PLAN, FORMAT JSON)` or plain `EXPLAIN (FORMAT JSON)`; neither runs the
+  statement.
 
 The guard is a second line of defence. The first is a reader role that cannot write (below).
 
 ## Requirements
 
 - PostgreSQL 13 or newer with `pg_stat_statements` in `shared_preload_libraries` and
-  `CREATE EXTENSION pg_stat_statements;` run in the reviewed database. Plans need 16+;
-  `stats_since` and `last_idx_scan` are used on 16+/17 when present.
+  `CREATE EXTENSION pg_stat_statements;` run in the reviewed database. Generic plans
+  need 16+ (older servers get plans with placeholder values); `stats_since` and `last_idx_scan`
+  are used on 16+/17 when present.
 - `track_io_timing = on` is recommended; without it the report says "disk time not tracked".
 - Python 3.11+.
 
@@ -147,6 +148,32 @@ shows every role with its calls, time and heaviest statement, and pre-selects al
 
 You confirm or edit the list. The report footer lists ignored roles and why.
 
+## How plans are made
+
+Statement text from `pg_stat_statements` contains `$1`, `$2`… in place of values.
+
+- **Direct connection to PostgreSQL 16+**: `EXPLAIN (GENERIC_PLAN, FORMAT JSON) <text>` plans the
+  text as it is. The finding says "generic plan".
+- **Metabase, or PostgreSQL below 16**: Metabase's JDBC driver uses the extended protocol, so the
+  server treats `$1` as a bind parameter that is never supplied (`bind message supplies 0
+  parameters`). Mirqab never sends `$n` through Metabase. Instead it reads the column types of the
+  tables involved, infers each `$n`'s type from where it is used (`col = $1`, `$2 = col`, `IN`,
+  `ANY`, `BETWEEN`, `LIKE`, `SET col = $1`, `INSERT … VALUES`, `$1::type`), and replaces it with
+  `(SELECT NULL::<type>)`. The planner treats that like a parameter (an InitPlan), so index
+  conditions stay usable; a bare `NULL` would be folded away. `LIMIT $n` becomes the statement's
+  rows per call (1 to 1,000; 50 when unknown), `OFFSET $n` becomes 0, a bare `SELECT $n` becomes
+  `1`, and a parameter used as a condition on its own becomes `true`. Literals, comments and
+  dollar-quoted strings are never changed. Then plain `EXPLAIN (FORMAT JSON)` runs. The finding
+  says "plan with placeholder values". If a type cannot be inferred and the plan fails, the
+  finding says "plan not available: could not infer the type of $n".
+
+## Other database users
+
+Roles that are not reviewed (BI tools, people running SQL) still slow the application down. The
+report lists every such role with at least 1% of all database time in the period: its share, its
+hours and its three heaviest statements (calls, mean seconds, blocks per call). Managed-service
+monitoring roles and mirqab's own reader role are left out.
+
 ## What a finding says
 
 Each finding has one diagnosis:
@@ -180,9 +207,10 @@ instead of the table names. `pg_stat_statements` keeps the comment of the first 
 ## Limitations
 
 - PostgreSQL only; v0.1 supports 13+ and works best on 16+/17.
-- Plans need PostgreSQL 16+ (`EXPLAIN GENERIC_PLAN`). Generic plans can differ from the plans real
-  parameter values get; some statements cannot be planned ("could not determine data type of
-  parameter", truncated text, missing privileges). The finding then says "plan not available".
+- Plans are made without real parameter values (generic plans on 16+, placeholder values
+  otherwise), so they can differ from the plans real values get. Some statements cannot be
+  planned (a parameter type that cannot be inferred, truncated text, missing privileges); the
+  finding then says "plan not available".
 - Suggestions are candidates, not verified fixes.
 - Index usage on read replicas is not visible: an index that is unused on the primary may serve
   replica traffic.

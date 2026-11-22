@@ -2,7 +2,9 @@ from pathlib import Path
 
 from mirqab import fmt
 from mirqab.analyze.indexes import UNUSED_CAUTION
+from mirqab.analyze.statements import SLOW_STATEMENT_MS
 from mirqab.models import Consequences, Finding, Review
+from mirqab.sqllex import split_comments
 
 CANDIDATE_LABEL = "candidate — test before applying"
 
@@ -81,6 +83,8 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
             out.append(f"- Also: {flag}")
         if f.plan_note:
             out.append(f"- Plan: {f.plan_note}")
+        if f.plan_shape:
+            out.append(f"- Plan nodes: {' → '.join(f.plan_shape)}")
         out += ["", f.explanation, ""]
         if f.candidate_index:
             out += [f"Suggested index ({CANDIDATE_LABEL}):", "", "```sql", f.candidate_index, "```", ""]
@@ -88,6 +92,7 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
             out += ["Consequences:", ""] + [f"- {line}" if not line.startswith("  ") else line
                                             for line in consequences_lines(f.consequences)] + [""]
         out += ["Statement:", "", "```sql", f.statement.query.strip(), "```", ""]
+    out += _other_users(review)
     out += _hygiene(review)
     out += _scope(review)
     if slack_preview:
@@ -95,6 +100,40 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
         for msg in slack_preview:
             out += ["```", msg, "```", ""]
     return "\n".join(out).rstrip() + "\n"
+
+
+def other_statement_line(s) -> str:
+    text = " ".join(split_comments(s.query)[1].split())
+    text = text if len(text) <= 120 else text[:120] + "…"
+    return (f"{text} — {s.calls:,} calls, mean {s.mean_ms / 1000:,.1f} s, "
+            f"{fmt.num(s.blocks_per_call)} blocks per call")
+
+
+def other_user_summary(review: Review) -> str:
+    parts = []
+    for u in review.other_users:
+        part = f"`{u.rolname}` used {fmt.pct(u.share_pct)} of database time"
+        limit = SLOW_STATEMENT_MS // 1000
+        if u.slow_statements == 1:
+            part += f"; 1 statement averages more than {limit} s"
+        elif u.slow_statements > 1:
+            part += f"; {u.slow_statements} statements average more than {limit} s each"
+        parts.append(part + ".")
+    return "Other database users: " + " ".join(parts) if parts else ""
+
+
+def _other_users(review: Review) -> list[str]:
+    if not review.other_users:
+        return []
+    out = ["## Other database users", "",
+           "These roles are not reviewed for index advice, but their load competes with the application. "
+           "Shares are of all database time in the period.", ""]
+    for u in review.other_users:
+        out.append(f"### {u.rolname}: {fmt.pct(u.share_pct)} of database time ({fmt.hours(u.hours)})")
+        out.append("")
+        out += [f"- {other_statement_line(s)}" for s in u.heaviest]
+        out.append("")
+    return out
 
 
 def last_scan(ix) -> str:

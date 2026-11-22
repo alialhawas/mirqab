@@ -2,6 +2,7 @@ import json
 
 import pytest
 from fakes import (
+    EVENTS_JOIN,
     EVENTS_SORT,
     ORDERS_SEQ,
     ORDERS_SUBPLANS,
@@ -10,15 +11,16 @@ from fakes import (
     PRESENCE_UPDATE,
     STAGES_UPDATE,
     USERS_PK,
+    index_row,
     plan_fixture,
     table_row,
 )
 
-from mirqab.analyze.plans import build_tree, normalize_plan, repeated_lookups
+from mirqab.analyze.plans import build_tree, normalize_plan, parse_condition, repeated_lookups
 from mirqab.analyze.statements import TableIndex, build_consequences, diagnose, select_scope
 from mirqab.collect import to_list
 from mirqab.config import ReviewSettings
-from mirqab.models import PeriodStatement, PlanResult, TableInfo
+from mirqab.models import PLACEHOLDER_PLAN, IndexInfo, PeriodStatement, PlanResult, TableInfo
 
 SETTINGS = ReviewSettings()
 DAYS = 14.0
@@ -167,6 +169,108 @@ def test_consequences_list_writers_and_readers_of_the_same_table():
     assert c.low_volume_statements == 1
     assert c.index_count == 4
     assert c.benefit_upper_bound_pct == pytest.approx(100 * finding.total_exec_time / total)
+
+
+def index_info(*args, **kw) -> IndexInfo:
+    row = index_row(*args, **kw)
+    return IndexInfo(**{**row, "columns": to_list(row["columns"]), "opclasses": to_list(row["opclasses"])})
+
+
+def join_tables():
+    return TableIndex(tables() + [TableInfo(**table_row(7, "TicketEvents", 8_000_000)),
+                                  TableInfo(**table_row(8, "Tickets", 1_500_000))])
+
+
+def join_indexes(unique: bool = True) -> dict[str, IndexInfo]:
+    found = [index_info(1, 7, "TicketEvents", "IX_TicketEvents_Channel_SourceType_Timeline",
+                        ["StoreId", "RegionId", "SourceType", "CreatedAt", "Id"]),
+             index_info(2, 8, "Tickets", "PK_Tickets", ["Id"], unique=unique, primary=unique)]
+    return {ix.name: ix for ix in found}
+
+
+def join_plan(**changes) -> PlanResult:
+    data = normalize_plan(plan_fixture("ticket_events_join.json"))
+    data["Plans"][4]["Plans"][1].update(changes)
+    return PlanResult(plan=data, method=PLACEHOLDER_PLAN)
+
+
+JOIN_EXPLANATION = (
+    "The plan walks TicketEvents through IX_TicketEvents_Channel_SourceType_Timeline and, for each "
+    "row, looks up its Tickets row by PK_Tickets. Only then does it apply the filter "
+    '("StoreId" = a parameter) AND ("Status" = a parameter), which is on Tickets. When few rows pass, '
+    "it keeps walking: each call reads 11,757 blocks to return 18 rows. No single-table index fixes this, "
+    "because the rows are chosen on one table and filtered on the other. Options: keep a copy of the filtered "
+    "column on TicketEvents so one index covers both, or rewrite the query to start from Tickets "
+    "when the filter is selective.")
+
+
+def test_join_lookup_by_primary_key_is_join_then_filter():
+    s = stmt(EVENTS_JOIN, 5_000, 30.0, 11_757, rows_per_call=18)
+    d = diagnose(s, "SELECT", join_plan(), join_tables(), SETTINGS, join_indexes())
+    assert d.code == "join_then_filter"
+    assert d.candidate_index is None and d.candidate_table is None
+    assert d.explanation == JOIN_EXPLANATION
+
+
+def test_join_lookup_on_unknown_index_falls_back_to_plan_rows():
+    s = stmt(EVENTS_JOIN, 5_000, 30.0, 11_757, rows_per_call=18)
+    assert diagnose(s, "SELECT", join_plan(), join_tables(), SETTINGS).code == "join_then_filter"
+    d = diagnose(s, "SELECT", join_plan(**{"Plan Rows": 40}), join_tables(), SETTINGS)
+    assert d.code == "index_then_filter"
+    assert "TicketId" not in d.candidate_index
+
+
+def test_join_lookup_on_non_unique_index_suggests_own_columns_only():
+    s = stmt(EVENTS_JOIN, 5_000, 30.0, 11_757, rows_per_call=18)
+    d = diagnose(s, "SELECT", join_plan(), join_tables(), SETTINGS, join_indexes(unique=False))
+    assert d.code == "index_then_filter"
+    assert d.candidate_index == ('CREATE INDEX CONCURRENTLY "Tickets_Id_StoreId_Status_idx" '
+                                 'ON "Tickets" ("Id", "StoreId", "Status");')
+    assert '"Id" = c."TicketId"' in d.explanation
+
+
+def test_join_explanation_without_a_known_outer_side():
+    data = normalize_plan(plan_fixture("ticket_events_join.json"))
+    inner = data["Plans"][4]["Plans"][1]
+    inner.pop("Parent Relationship")
+    s = stmt(EVENTS_JOIN, 5_000, 30.0, 11_757, rows_per_call=18)
+    d = diagnose(s, "SELECT", PlanResult(plan=inner, method=PLACEHOLDER_PLAN), join_tables(), SETTINGS,
+                 join_indexes())
+    assert d.code == "join_then_filter"
+    assert d.explanation.startswith("The plan walks the rows of another table and, for each row, looks up its "
+                                    "Tickets row by PK_Tickets.")
+    assert "keep a copy of the filtered column on that table" in d.explanation
+
+
+def test_unique_lookup_without_a_join_is_not_index_then_filter():
+    data = normalize_plan(plan_fixture("users_pk.json"))
+    data["Filter"] = '("IsActive" = $2)'
+    indexes = {"PK_Users": index_info(1, 6, "Users", "PK_Users", ["Id"], unique=True, primary=True)}
+    big = TableIndex([TableInfo(**table_row(6, "Users", 5_000_000))])
+    s = stmt(USERS_PK, 2_000, 50.0, 1_500)
+    d = diagnose(s, "SELECT", PlanResult(plan=data), big, SETTINGS, indexes)
+    assert d.code == "heavy_read"
+    assert d.candidate_index is None
+
+
+def test_outer_references_never_become_index_columns():
+    cond = parse_condition('(("Id" = c."TicketId") AND (c0."Kind" = 3) AND ("Score" > c."Score"))',
+                           "c0", "Tickets")
+    assert sorted(cond.columns) == ["Id", "Kind", "Score"]
+    assert sorted(cond.equality_columns) == ["Id", "Kind"]
+    assert cond.join_columns == ["Id"]
+    assert parse_condition('("Tickets"."Id" = c."TicketId")', None, "Tickets").columns == ["Id"]
+    assert parse_condition('("Id" = c."TicketId")').columns == ["Id", "TicketId"]
+
+
+def test_seq_scan_candidate_skips_outer_references():
+    data = normalize_plan(plan_fixture("orders_seq_scan.json"))
+    data["Filter"] = "((customer_id = c.id) AND (status = 'open'::text))"
+    s = stmt(ORDERS_SEQ, 9_000, 140.0, 25_000)
+    d = run(ORDERS_SEQ, s, PlanResult(plan=data))
+    assert d.code == "seq_scan_big_table"
+    assert d.candidate_index == ("CREATE INDEX CONCURRENTLY orders_customer_id_status_idx "
+                                 "ON orders (customer_id, status);")
 
 
 def test_to_list_accepts_json_text_and_lists():

@@ -191,6 +191,7 @@ Each finding has one diagnosis:
 | `repeated_subquery` | the plan runs the same lookup several times (SubPlans/InitPlans/lateral); rewrite the query |
 | `seq_scan_big_table` | a sequential scan with a filter on a big table; candidate index on the filter columns |
 | `index_then_filter` | an index finds many rows and a filter throws most away; candidate partial or composite index |
+| `join_then_filter` | a join looks up one row per outer row and filters after the lookup; no single-table index fixes it |
 | `sort_before_limit` | sorts all matching rows to return a few |
 | `high_frequency` | cheap per call but ≥ 50,000 calls/day; reduce the calls |
 | `heavy_read` | ≥ 1,000 blocks per call and no pattern matched; run `EXPLAIN (ANALYZE, BUFFERS)` yourself |

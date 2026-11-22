@@ -166,6 +166,7 @@ class Condition:
     equality_columns: list[str]
     simple: bool
     predicate_sql: str | None
+    join_columns: list[str] = field(default_factory=list)
 
 
 def _parse_condition(text: str):
@@ -244,24 +245,38 @@ def _quote_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def parse_condition(text: str | None) -> Condition:
+def _outer_column(node: exp.Expression, own: set[str]) -> bool:
+    while isinstance(node, (exp.Paren, exp.Cast)):
+        node = node.this
+    return bool(own) and isinstance(node, exp.Column) and bool(node.table) and node.table not in own
+
+
+def parse_condition(text: str | None, alias: str | None = None, relation: str | None = None) -> Condition:
+    """`alias`/`relation`: the scanned node; columns qualified with any other name are outer references."""
     if not text:
         return Condition([], [], True, None)
+    own = {n for n in (alias, relation) if n}
     tree = _parse_condition(text)
     if tree is None:
-        cols = _regex_columns(text)
+        cols = _regex_columns(_drop_outer_columns(text, own))
         return Condition(cols, [], False, None)
     columns: list[str] = []
     for col in tree.find_all(exp.Column):
         name = _column_name(col)
-        if name and name not in columns:
+        if name and name not in columns and not _outer_column(col, own):
             columns.append(name)
     equality: list[str] = []
+    joins: list[str] = []
     for eq in tree.find_all(exp.EQ):
         for side, other in ((eq.left, eq.right), (eq.right, eq.left)):
             name = _column_name(side)
-            if name and _column_name(other) is None and name not in equality:
+            if not name or _outer_column(side, own):
+                continue
+            outer = _outer_column(other, own)
+            if (outer or _column_name(other) is None) and name not in equality:
                 equality.append(name)
+            if outer and name not in joins:
+                joins.append(name)
     parts = _conjuncts(tree)
     simple = all(_simple_predicate(p) for p in parts)
     predicate = None
@@ -269,7 +284,22 @@ def parse_condition(text: str | None) -> Condition:
         rendered = [_clean_for_index(p).sql(dialect="postgres") for p in parts]
         predicate = " AND ".join(rendered)
         predicate = re.sub(r"^\((.*)\)$", r"\1", predicate) if len(parts) == 1 else predicate
-    return Condition(columns, equality, simple, predicate)
+    return Condition(columns, equality, simple, predicate, joins)
+
+
+_QUALIFIED = re.compile(r'(?<![\w"])("(?:[^"]|"")+"|[A-Za-z_]\w*)\.(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)')
+
+
+def _drop_outer_columns(text: str, own: set[str]) -> str:
+    if not own:
+        return text
+    out = list(text)
+    for m in _QUALIFIED.finditer(mask_sql(text, identifiers=False, comments=False)):
+        qualifier = m.group(1)
+        name = qualifier[1:-1].replace('""', '"') if qualifier.startswith('"') else qualifier
+        if name not in own:
+            out[m.start():m.end()] = " " * (m.end() - m.start())
+    return "".join(out)
 
 
 def _regex_columns(text: str) -> list[str]:

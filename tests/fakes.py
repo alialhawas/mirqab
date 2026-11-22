@@ -102,6 +102,11 @@ PRESENCE_INSERT = ('INSERT INTO "CheckoutSessions" ("Id", "UserId", "ConnectionI
                    'VALUES ($1, $2, $3, $4)')
 PRESENCE_READ = 'SELECT * FROM "CheckoutSessions" WHERE "UserId" = $1 AND "DisconnectedAt" IS NULL'
 REPORT_HEAVY = "SELECT tenant_id, sum(amount) FROM ledger_entries WHERE created_at > $1 GROUP BY tenant_id"
+EVENTS_JOIN = ('SELECT c."Id", c."TicketId", c."SourceId", c."Direction", c."CreatedAt" '
+               'FROM "TicketEvents" AS c INNER JOIN "Tickets" AS c0 ON c."TicketId" = c0."Id" '
+               'AND c."StoreId" = c0."StoreId" WHERE c."StoreId" = $1 AND c."SourceType" = $2 '
+               'AND c."RegionId" = $3 AND c0."Status" = $4 ORDER BY c."CreatedAt" DESC, c."Id" DESC '
+               'LIMIT $5 OFFSET $6')
 
 DAYS = 14
 

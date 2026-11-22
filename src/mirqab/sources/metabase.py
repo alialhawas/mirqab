@@ -30,6 +30,7 @@ class MetabaseSource(Source):
     def _execute(self, sql: str) -> list[dict]:
         if _BIND_MARKER.search(mask_sql(sql)):
             raise SourceError("Metabase cannot run SQL that contains $n placeholders")
+        self.last_truncated = False
         payload = {"database": self.database_id, "type": "native", "native": {"query": sql}}
         try:
             response = self._client.post("/api/dataset", json=payload)
@@ -49,6 +50,7 @@ class MetabaseSource(Source):
         if response.status_code >= 400:
             raise SourceError(f"Metabase returned HTTP {response.status_code}")
         data = body.get("data") or {}
+        self.last_truncated = bool(data.get("rows_truncated"))
         names = [c.get("name") for c in data.get("cols") or []]
         return [dict(zip(names, row, strict=False)) for row in data.get("rows") or []]
 

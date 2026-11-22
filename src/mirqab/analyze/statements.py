@@ -3,12 +3,20 @@ from dataclasses import dataclass
 
 from mirqab import fmt
 from mirqab.analyze import plans as P
-from mirqab.analyze.sqltext import WRITE_KINDS, analyze_sql, bare_name, extract_caller, is_utility
+from mirqab.analyze.sqltext import (
+    WRITE_KINDS,
+    analyze_sql,
+    bare_name,
+    extract_caller,
+    first_keyword,
+    is_utility,
+)
 from mirqab.config import ReviewSettings
 from mirqab.models import (
     PLACEHOLDER_PLAN,
     Consequences,
     Finding,
+    IndexInfo,
     OtherUser,
     PeriodStatement,
     PlanResult,
@@ -17,6 +25,7 @@ from mirqab.models import (
     StatementStat,
     TableInfo,
 )
+from mirqab.sqllex import split_comments
 
 MONITORING_MARKERS = ("pg_sleep", "rds internal", "rdsadmin", "cloudsqladmin", "azure_maintenance")
 
@@ -25,6 +34,7 @@ HEADLINES = {
     "repeated_subquery": "repeats the same lookup {n} times per run",
     "seq_scan_big_table": "reads a whole big table; likely missing index",
     "index_then_filter": "index finds many rows, filter discards most",
+    "join_then_filter": "joins row by row, filters after the join",
     "sort_before_limit": "sorts every matching row to return a few",
     "high_frequency": "cheap per call, but called very often",
     "heavy_read": "reads many blocks per call; needs manual EXPLAIN",
@@ -69,6 +79,9 @@ def preselect_roles(roles: list[RoleSummary]) -> list[RoleSummary]:
 
 SLOW_STATEMENT_MS = 30_000
 OTHER_USER_MIN_SHARE_PCT = 1.0
+OTHER_STATEMENT_MIN_ROLE_SHARE = 0.01
+SESSION_KEYWORDS = {"BEGIN", "START", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE", "SET", "RESET", "SHOW",
+                    "DISCARD", "DEALLOCATE", "PREPARE", "LISTEN", "UNLISTEN"}
 
 
 def is_monitoring(role: RoleSummary) -> bool:
@@ -92,7 +105,9 @@ def other_users(period: list[PeriodStatement], roles: list[RoleSummary], app_rol
         if share < OTHER_USER_MIN_SHARE_PCT:
             continue
         stmts.sort(key=lambda s: s.total_exec_time, reverse=True)
-        out.append(OtherUser(role.rolname, share, role_ms / 3_600_000, stmts[:3],
+        heaviest = [s for s in stmts if s.total_exec_time >= OTHER_STATEMENT_MIN_ROLE_SHARE * role_ms
+                    and first_keyword(split_comments(s.query)[1]) not in SESSION_KEYWORDS]
+        out.append(OtherUser(role.rolname, share, role_ms / 3_600_000, heaviest[:3],
                              sum(1 for s in stmts if s.mean_ms >= SLOW_STATEMENT_MS)))
     out.sort(key=lambda u: u.share_pct, reverse=True)
     return out
@@ -143,7 +158,7 @@ class Diagnosis:
 
 
 def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: TableIndex,
-             settings: ReviewSettings) -> Diagnosis:
+             settings: ReviewSettings, indexes: dict[str, IndexInfo] | None = None) -> Diagnosis:
     big = settings.big_table_rows
     if kind in WRITE_KINDS and stmt.mean_ms >= 100 and stmt.blocks_per_call < 200:
         return Diagnosis("lock_wait",
@@ -166,7 +181,7 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
             info = tables.get(node.relation)
             if info is None or info.reltuples < big:
                 continue
-            cond = P.parse_condition(node.data["Filter"])
+            cond = P.parse_condition(node.data["Filter"], node.data.get("Alias"), node.relation)
             cols = P.ordered_columns(cond)
             sql = P.candidate_index_sql(info.qualified, cols) if cols else None
             return Diagnosis("seq_scan_big_table",
@@ -182,8 +197,16 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                 info = tables.get(node.relation)
                 if not filt or not conds or info is None or info.reltuples < big:
                     continue
-                idx_cond = P.parse_condition(" AND ".join(conds))
-                filt_cond = P.parse_condition(filt)
+                alias = node.data.get("Alias")
+                idx_cond = P.parse_condition(" AND ".join(conds), alias, node.relation)
+                filt_cond = P.parse_condition(filt, alias, node.relation)
+                if node.type != "Bitmap Heap Scan":
+                    unique = _unique_lookup(node, idx_cond, indexes)
+                    if idx_cond.join_columns and (unique or (unique is None
+                                                             and float(node.data.get("Plan Rows") or 0) <= 1)):
+                        return Diagnosis("join_then_filter", _join_explanation(node, filt, stmt, ph))
+                    if unique:
+                        continue
                 key_cols = P.ordered_columns(idx_cond)
                 if filt_cond.simple and filt_cond.predicate_sql and key_cols:
                     sql = P.candidate_index_sql(info.qualified, key_cols, filt_cond.predicate_sql)
@@ -222,6 +245,50 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
     return Diagnosis("review_manually",
                      "No clear pattern in the statistics or the plan. It is listed because of its share of "
                      "database time.")
+
+
+def _unique_lookup(node: P.PlanNode, cond: P.Condition, indexes: dict[str, IndexInfo] | None) -> bool | None:
+    """Whether the index returns at most one row per lookup; None when the index is not known."""
+    ix = (indexes or {}).get(node.data.get("Index Name") or "")
+    if ix is None:
+        return None
+    return ((ix.is_unique or ix.is_primary) and not ix.has_expressions and bool(ix.columns)
+            and all(c in cond.equality_columns for c in ix.columns))
+
+
+def _outer_scan(node: P.PlanNode) -> P.PlanNode | None:
+    cur = node
+    while cur.parent is not None:
+        parent = cur.parent
+        if parent.type == "Nested Loop" and cur.relationship == "Inner":
+            queue = [c for c in P.main_children(parent) if c.relationship == "Outer"]
+            while queue:
+                candidate = queue.pop(0)
+                if candidate.type in P.SCAN_TYPES and candidate.relation:
+                    return candidate
+                queue.extend(P.main_children(candidate))
+            return None
+        cur = parent
+    return None
+
+
+def _join_explanation(node: P.PlanNode, filt: str, stmt: PeriodStatement, ph: bool) -> str:
+    inner = node.relation
+    lookup = ", ".join(P.index_names(node)) or "an index"
+    outer = _outer_scan(node)
+    if outer is not None:
+        through = ", ".join(P.index_names(outer))
+        walk = f"walks {outer.relation}" + (f" through {through}" if through else "")
+        copy_on = outer.relation
+    else:
+        walk, copy_on = "walks the rows of another table", "that table"
+    return (f"The plan {walk} and, for each row, looks up its {inner} row by {lookup}. Only then does it "
+            f"apply the filter {P.pretty_condition(filt, ph)}, which is on {inner}. When few rows pass, it "
+            f"keeps walking: each call reads {fmt.num(stmt.blocks_per_call)} blocks to return "
+            f"{_rows(stmt.rows_per_call)}. No single-table index fixes this, because the rows are chosen on "
+            f"one table and filtered on the other. Options: keep a copy of the filtered column on {copy_on} "
+            f"so one index covers both, or rewrite the query to start from {inner} when the filter is "
+            "selective.")
 
 
 def frequent(stmt: PeriodStatement) -> bool:

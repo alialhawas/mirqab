@@ -55,6 +55,7 @@ class Source(ABC):
     name: str = "source"
     max_rows: int | None = None
     supports_generic_plan: bool = True
+    last_truncated: bool = False
 
     def query(self, sql: str) -> list[dict]:
         check_read_only(sql)
@@ -74,7 +75,7 @@ class Source(ABC):
 
 
 def query_all(source: Source, sql: str, order_by: str) -> list[dict]:
-    """Run `sql`, paging with LIMIT/OFFSET when the source caps its result size."""
+    """Run `sql`, paging with LIMIT/OFFSET when the source caps its result size (possibly below `max_rows`)."""
     if not source.max_rows:
         return source.query(f"{sql}\nORDER BY {order_by}")
     page, offset, rows = source.max_rows, 0, []
@@ -83,6 +84,6 @@ def query_all(source: Source, sql: str, order_by: str) -> list[dict]:
             f"SELECT * FROM (\n{sql}\n) AS mirqab_page ORDER BY {order_by} LIMIT {page} OFFSET {offset}"
         )
         rows.extend(chunk)
-        if len(chunk) < page:
+        if not chunk or (len(chunk) < page and not source.last_truncated):
             return rows
-        offset += page
+        offset += len(chunk)

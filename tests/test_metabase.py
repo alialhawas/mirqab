@@ -92,3 +92,26 @@ def test_exact_multiple_of_page_size_stops_on_empty_page():
         return dataset(["id"], data[offset:offset + 2000])
 
     assert len(query_all(make(handler), "SELECT id FROM x", "id")) == 4000
+
+
+def test_paging_through_a_row_cap_below_the_page_size():
+    total, cap = 2500, 1000
+    data = [[i, f"q{i}"] for i in range(total)]
+    offsets = []
+
+    def handler(request):
+        sql = json.loads(request.content)["native"]["query"]
+        m = re.search(r"ORDER BY queryid LIMIT (\d+) OFFSET (\d+)$", sql)
+        limit, offset = int(m.group(1)), int(m.group(2))
+        offsets.append(offset)
+        rows = data[offset:offset + limit]
+        body = {"cols": [{"name": "queryid"}, {"name": "query"}], "rows": rows[:cap]}
+        if len(rows) > cap:
+            body["rows_truncated"] = cap
+        return httpx.Response(202, json={"data": body, "row_count": len(body["rows"]), "status": "completed"})
+
+    source = make(handler)
+    rows = query_all(source, "/* mirqab:statements */ SELECT queryid, query FROM x", "queryid")
+    assert [r["queryid"] for r in rows] == list(range(total))
+    assert offsets == [0, 1000, 2000]
+    assert source.last_truncated is False

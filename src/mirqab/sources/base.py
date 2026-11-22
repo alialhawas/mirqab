@@ -64,6 +64,9 @@ class Source(ABC):
     @abstractmethod
     def _execute(self, sql: str) -> list[dict]: ...
 
+    def access_problems(self) -> list[str]:
+        return []
+
     def close(self) -> None:
         return None
 

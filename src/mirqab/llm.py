@@ -1,0 +1,328 @@
+import json
+import re
+
+import httpx
+
+from mirqab import fmt
+from mirqab.config import Config
+from mirqab.models import Explanation, Finding, LlmExplanations, Review, StatementRef
+
+DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+MAX_FINDINGS = 8
+MAX_STATEMENT_CHARS = 3000
+MAX_FIELD_CHARS = 1200
+TIMEOUT_SECONDS = 180.0
+MAX_RETRIES = 2
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
+FIELDS = ("what_it_does", "why_slow", "what_to_try", "watch_out")
+INDEX_DDL = re.compile(r"\b(CREATE|DROP)\s+(UNIQUE\s+)?INDEX\b", re.IGNORECASE)
+
+SYSTEM_PROMPT = """You explain a PostgreSQL performance review to backend engineers who are not database specialists.
+
+You receive measurements that the review tool Mirqab took from pg_stat_statements, table and index statistics and \
+query plans. Mirqab already diagnosed each finding; your job is to explain it in plain language.
+
+Rules:
+- Use only the facts and numbers in the evidence. Do not invent indexes, numbers, table names, columns or causes.
+- Do not write CREATE INDEX or DROP INDEX statements. Mirqab shows its own candidate index below your text.
+- A suggestion is a candidate to test on a copy of the database, never a guaranteed improvement. Say so when \
+you suggest something.
+- If the evidence is not enough to say something, say that it is not known.
+- Write short, plain sentences. Put numbers before adjectives. No emoji, no exclamation marks, no headings, \
+no Markdown.
+- Each field is one short paragraph of 1 to 3 sentences.
+
+Answer with JSON only:
+- overview: 2 or 3 sentences for the top of the report about where database time goes.
+- findings: one entry per finding, using the finding's id from the evidence:
+  - what_it_does: what the statement does for the application.
+  - why_slow: why it costs time, based on the diagnosis and the numbers.
+  - what_to_try: what to try next, as a candidate to test.
+  - watch_out: side effects or risks of trying it (writes on the table, other statements that read it)."""
+
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "overview": {"type": "string"},
+        "findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}} | {name: {"type": "string"} for name in FIELDS},
+                "required": ["id", *FIELDS],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["overview", "findings"],
+    "additionalProperties": False,
+}
+
+OPENAI_FORMAT = """
+
+The JSON object must have exactly this shape (JSON Schema):
+""" + json.dumps(SCHEMA)
+
+
+class LlmError(Exception):
+    pass
+
+
+def _round(value: float, digits: int = 1) -> float:
+    return round(float(value), digits)
+
+
+def _ref(ref: StatementRef) -> dict:
+    return {"statement": ref.label, "kind": ref.kind, "calls_per_day": _round(ref.calls_per_day, 0),
+            "share_of_database_time_pct": _round(ref.share_pct)}
+
+
+def finding_evidence(f: Finding) -> dict:
+    s = f.statement
+    query = " ".join(s.query.split())
+    disk = s.disk_share
+    item = {
+        "id": f.rank,
+        "label": f.label,
+        "statement": query[:MAX_STATEMENT_CHARS] + ("…" if len(query) > MAX_STATEMENT_CHARS else ""),
+        "statement_kind": f.kind,
+        "role": s.rolname,
+        "calls_in_period": s.calls,
+        "calls_per_day": _round(s.calls_per_day, 0),
+        "share_of_database_time_pct": _round(f.share_pct),
+        "total_hours": _round(s.total_exec_time / 3_600_000, 2),
+        "mean_ms": _round(s.mean_ms, 2),
+        "rows_per_call": _round(s.rows_per_call, 2),
+        "blocks_per_call": _round(s.blocks_per_call, 1),
+        "disk_time_share_pct": None if disk is None else _round(100 * disk),
+        "diagnosis": f.diagnosis,
+        "headline": f.headline,
+        "builtin_explanation": f.explanation,
+        "other_flags": f.flags,
+        "plan": f.plan_note,
+        "plan_nodes": f.plan_shape,
+        "candidate_index": f.candidate_index,
+        "tables": [{"name": t.name, "rows": round(t.reltuples), "size": fmt.size(t.total_bytes),
+                    "existing_indexes": t.indexes} for t in f.table_facts],
+    }
+    c = f.consequences
+    if c is not None:
+        item["candidate_consequences"] = {
+            "table": c.table, "rows": round(c.reltuples), "size": fmt.size(c.total_bytes),
+            "existing_index_count": c.index_count,
+            "other_statements_writing_the_table": [_ref(w) for w in c.writers[:10]],
+            "other_statements_reading_the_table": [_ref(r) for r in c.readers[:10]],
+            "low_volume_statements_using_the_table": c.low_volume_statements,
+            "benefit_upper_bound_pct": _round(c.benefit_upper_bound_pct),
+        }
+    return item
+
+
+def evidence(review: Review) -> dict:
+    p = review.period
+    h = review.hygiene
+    return {
+        "database": review.database,
+        "postgres_version": review.server_version,
+        "period": None if p is None else {"days": _round(p.days), "start": fmt.day(p.start), "end": fmt.day(p.end),
+                                          "first_run": p.first_run},
+        "reviewed_roles": review.app_roles,
+        "finding_count": len(review.findings),
+        "findings_cover_pct_of_database_time": _round(review.covered_share_pct),
+        "notes": review.notes,
+        "index_hygiene": {"unused_indexes": len(h.unused), "unused_index_size": fmt.size(h.unused_bytes),
+                          "duplicate_indexes": len(h.duplicates), "invalid_indexes": len(h.invalid),
+                          "foreign_keys_without_index": len(h.fk_missing)},
+        "findings": [finding_evidence(f) for f in review.findings[:MAX_FINDINGS]],
+    }
+
+
+def user_message(review: Review) -> str:
+    return ("Explain these findings. Evidence (JSON):\n\n"
+            + json.dumps(evidence(review), ensure_ascii=False, indent=1, default=str))
+
+
+def _clean(text: str) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= MAX_FIELD_CHARS else text[: MAX_FIELD_CHARS - 1] + "…"
+
+
+def parse_answer(text: str, review: Review, model: str) -> LlmExplanations:
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        raise LlmError("the answer was not valid JSON") from None
+    if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
+        raise LlmError("the answer did not have the expected shape")
+    known = {f.rank for f in review.findings[:MAX_FINDINGS]}
+    result = LlmExplanations(model=model)
+    overview = data.get("overview")
+    if isinstance(overview, str) and not INDEX_DDL.search(overview):
+        result.overview = _clean(overview)
+    for item in data["findings"]:
+        if not isinstance(item, dict):
+            continue
+        try:
+            rank = int(item.get("id"))
+        except (TypeError, ValueError):
+            continue
+        values = [item.get(name) for name in FIELDS]
+        if rank not in known or rank in result.findings or not all(isinstance(v, str) and v.strip()
+                                                                    for v in values):
+            continue
+        if any(INDEX_DDL.search(v) for v in values):
+            continue
+        result.findings[rank] = Explanation(*(_clean(v) for v in values))
+    if not result.findings and not result.overview:
+        raise LlmError("the answer contained no usable explanation")
+    return result
+
+
+def anthropic_client(cfg: Config, http_client=None, timeout: float = TIMEOUT_SECONDS):
+    import anthropic
+
+    kwargs: dict = {"timeout": timeout, "max_retries": MAX_RETRIES}
+    if http_client is not None:
+        kwargs["http_client"] = http_client
+    if cfg.llm_api_key:
+        return anthropic.Anthropic(api_key=cfg.llm_api_key, **kwargs)
+    return anthropic.Anthropic(**kwargs)
+
+
+def _anthropic_call(call, model: str):
+    import anthropic
+
+    try:
+        return call()
+    except anthropic.AuthenticationError:
+        raise LlmError("the Anthropic API key was rejected (HTTP 401)") from None
+    except anthropic.PermissionDeniedError:
+        raise LlmError("the Anthropic API key is not allowed to make this request (HTTP 403)") from None
+    except anthropic.NotFoundError:
+        raise LlmError(f"model {model} was not found or is not available to this key (HTTP 404)") from None
+    except anthropic.RateLimitError:
+        raise LlmError("the Anthropic API rate limit or spend limit was reached (HTTP 429)") from None
+    except anthropic.APIStatusError as exc:
+        raise LlmError(f"the Anthropic API returned HTTP {exc.status_code}") from None
+    except anthropic.APITimeoutError:
+        raise LlmError("the Anthropic API did not answer in time") from None
+    except anthropic.APIConnectionError:
+        raise LlmError("could not reach the Anthropic API") from None
+    except TypeError as exc:
+        if "authentication" not in str(exc).lower():
+            raise
+        raise LlmError("no Anthropic API key was found (set MIRQAB_LLM_API_KEY or ANTHROPIC_API_KEY)") from None
+
+
+def _anthropic_explain(cfg: Config, review: Review, http_client=None) -> LlmExplanations:
+    model = cfg.llm_model or DEFAULT_ANTHROPIC_MODEL
+    client = anthropic_client(cfg, http_client)
+    response = _anthropic_call(lambda: client.beta.messages.create(
+        model=model,
+        max_tokens=16000,
+        system=SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": user_message(review)}],
+        output_config={"effort": "medium", "format": {"type": "json_schema", "schema": SCHEMA}},
+        betas=[FALLBACK_BETA],
+        fallbacks="default",
+    ), model)
+    if response.stop_reason == "refusal":
+        raise LlmError("the model declined the request")
+    if response.stop_reason == "max_tokens":
+        raise LlmError("the answer was cut off at the token limit")
+    text = next((b.text for b in response.content if b.type == "text"), None)
+    if text is None:
+        raise LlmError("the answer contained no text")
+    return parse_answer(text, review, response.model or model)
+
+
+def _openai_post(cfg: Config, payload: dict, transport: httpx.BaseTransport | None,
+                 timeout: float = TIMEOUT_SECONDS) -> dict:
+    base = (cfg.llm_base_url or DEFAULT_OPENAI_BASE_URL).rstrip("/")
+    headers = {"Authorization": f"Bearer {cfg.llm_api_key}"} if cfg.llm_api_key else {}
+    try:
+        with httpx.Client(timeout=timeout, transport=transport, headers=headers) as client:
+            response = client.post(f"{base}/chat/completions", json=payload)
+    except httpx.TimeoutException:
+        raise LlmError(f"{base} did not answer in time") from None
+    except httpx.HTTPError as exc:
+        raise LlmError(f"could not reach {base}: {type(exc).__name__}") from None
+    if response.status_code in (401, 403):
+        raise LlmError(f"the API key was rejected (HTTP {response.status_code})")
+    if response.status_code == 404:
+        raise LlmError(f"{base}/chat/completions or model {cfg.llm_model} was not found (HTTP 404)")
+    if response.status_code == 429:
+        raise LlmError("the rate limit or spend limit was reached (HTTP 429)")
+    if response.status_code >= 400:
+        raise LlmError(f"the endpoint returned HTTP {response.status_code}")
+    try:
+        body = response.json()
+    except ValueError:
+        raise LlmError("the endpoint did not return JSON") from None
+    return body if isinstance(body, dict) else {}
+
+
+def _openai_message(body: dict) -> tuple[dict, str]:
+    choices = body.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        raise LlmError("the endpoint returned no answer")
+    message = choices[0].get("message") or {}
+    if message.get("refusal"):
+        raise LlmError("the model declined the request")
+    if choices[0].get("finish_reason") == "length":
+        raise LlmError("the answer was cut off at the token limit")
+    return message, str(body.get("model") or "")
+
+
+def _openai_explain(cfg: Config, review: Review, transport: httpx.BaseTransport | None = None) -> LlmExplanations:
+    if not cfg.llm_model:
+        raise LlmError("no model is configured ([llm] model)")
+    payload = {
+        "model": cfg.llm_model,
+        "messages": [{"role": "system", "content": SYSTEM_PROMPT + OPENAI_FORMAT},
+                     {"role": "user", "content": user_message(review)}],
+        "response_format": {"type": "json_object"},
+    }
+    message, served_by = _openai_message(_openai_post(cfg, payload, transport))
+    return parse_answer(message.get("content") or "", review, served_by or cfg.llm_model)
+
+
+def explain(review: Review, cfg: Config, *, http_client=None,
+            transport: httpx.BaseTransport | None = None) -> tuple[LlmExplanations | None, str]:
+    """Return LLM explanations for the review's findings, or None and a plain reason."""
+    if not review.findings:
+        return None, "there are no findings to explain"
+    try:
+        if cfg.llm_provider == "anthropic":
+            return _anthropic_explain(cfg, review, http_client), ""
+        if cfg.llm_provider == "openai":
+            return _openai_explain(cfg, review, transport), ""
+    except LlmError as exc:
+        return None, str(exc)
+    return None, "no LLM is configured"
+
+
+def ping(cfg: Config, *, http_client=None, transport: httpx.BaseTransport | None = None) -> str:
+    """Send one tiny request; return "" on success or a plain reason."""
+    try:
+        if cfg.llm_provider == "anthropic":
+            model = cfg.llm_model or DEFAULT_ANTHROPIC_MODEL
+            client = anthropic_client(cfg, http_client, timeout=60)
+            response = _anthropic_call(lambda: client.messages.create(
+                model=model, max_tokens=256, output_config={"effort": "low"},
+                messages=[{"role": "user", "content": "Reply with the word OK."}]), model)
+            if response.stop_reason == "refusal":
+                raise LlmError("the model declined the request")
+            return ""
+        if cfg.llm_provider == "openai":
+            if not cfg.llm_model:
+                raise LlmError("no model is configured")
+            body = _openai_post(cfg, {"model": cfg.llm_model,
+                                      "messages": [{"role": "user", "content": "Reply with the word OK."}]},
+                                transport, timeout=60)
+            _openai_message(body)
+            return ""
+    except LlmError as exc:
+        return str(exc)
+    return "no LLM is configured"

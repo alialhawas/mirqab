@@ -139,6 +139,16 @@ def demo_statements(scale: float = 1.0) -> list[dict]:
     ]
 
 
+def readonly_row(**kw) -> dict:
+    row = {"role": "mirqab", "rolsuper": False, "rolcreatedb": False, "rolcreaterole": False,
+           "rolreplication": False, "rolbypassrls": False, "database": "shop", "version_num": 170002,
+           "write_roles": None,
+           "database_create": False, "create_schema_count": 0, "create_schemas": None, "writable_count": 0,
+           "writable": None, "owned_count": 0, "owned": None, "schemas": json.dumps(["public"])}
+    row.update(kw)
+    return row
+
+
 def demo_responses(now: datetime = NOW, scale: float = 1.0, stats_reset: datetime | None = None) -> dict:
     tables = [
         table_row(1, "CheckoutSessions", 3_100_000, total_mb=1_200, n_tup_upd=5_000_000,
@@ -185,6 +195,7 @@ def demo_responses(now: datetime = NOW, scale: float = 1.0, stats_reset: datetim
         "indexes": indexes,
         "foreign_keys": fks,
         "columns": demo_columns(),
+        "readonly": [readonly_row()],
     }
 
 

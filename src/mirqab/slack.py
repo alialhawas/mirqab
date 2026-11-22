@@ -1,8 +1,14 @@
+import json
+from dataclasses import dataclass, field
+from urllib.parse import quote
+
 import httpx
 
 from mirqab.report_slack import SLACK_LIMIT, SlackReport
 
 SLACK_API = "https://slack.com/api"
+CREATE_APP_URL = "https://api.slack.com/apps?new_app=1&manifest_json="
+BOT_SCOPES = ("chat:write",)
 
 HINTS = {
     "not_in_channel": "invite the bot to the channel first (/invite @your-bot)",
@@ -76,3 +82,55 @@ class WebhookTransport:
 
     def close(self) -> None:
         self._client.close()
+
+
+def app_manifest(name: str = "Mirqab") -> dict:
+    return {
+        "_metadata": {"major_version": 2, "minor_version": 1},
+        "display_information": {"name": name,
+                                "description": "Posts a read-only PostgreSQL performance review every two weeks."},
+        "features": {"bot_user": {"display_name": name, "always_online": False}},
+        "oauth_config": {"scopes": {"bot": list(BOT_SCOPES)}},
+        "settings": {"org_deploy_enabled": False, "socket_mode_enabled": False, "token_rotation_enabled": False},
+    }
+
+
+def create_app_url(manifest: dict | None = None) -> str:
+    text = json.dumps(manifest or app_manifest(), separators=(",", ":"))
+    return CREATE_APP_URL + quote(text, safe="")
+
+
+@dataclass
+class TokenCheck:
+    team: str
+    bot: str
+    scopes: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def check_token(token: str, *, transport: httpx.BaseTransport | None = None, base_url: str = SLACK_API) -> TokenCheck:
+    try:
+        with httpx.Client(base_url=base_url, timeout=30, transport=transport,
+                          headers={"Authorization": f"Bearer {token}"}) as client:
+            response = client.post("/auth.test")
+    except httpx.HTTPError as exc:
+        raise SlackError(f"could not reach Slack: {type(exc).__name__}") from None
+    try:
+        body = response.json()
+    except ValueError:
+        raise SlackError(f"Slack returned HTTP {response.status_code}") from None
+    if not body.get("ok"):
+        error = body.get("error", f"HTTP {response.status_code}")
+        hint = HINTS.get(error)
+        raise SlackError(f"Slack rejected the token: {error}" + (f" ({hint})" if hint else ""))
+    scopes = [s.strip() for s in response.headers.get("x-oauth-scopes", "").split(",") if s.strip()]
+    warnings = []
+    if token.startswith("xoxp-"):
+        warnings.append("This is a user token (xoxp-), not a bot token (xoxb-). Messages would be posted as you.")
+    extra = sorted(set(scopes) - set(BOT_SCOPES))
+    if extra:
+        noun = "scope" if len(extra) == 1 else "scopes"
+        warnings.append(f"The token has {len(extra)} more {noun} than Mirqab needs ({', '.join(extra)}). "
+                        "Mirqab only needs chat:write.")
+    return TokenCheck(team=str(body.get("team") or ""), bot=str(body.get("user") or ""), scopes=scopes,
+                      warnings=warnings)

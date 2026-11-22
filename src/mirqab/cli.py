@@ -1,5 +1,6 @@
 import os
 import shutil
+import webbrowser
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
@@ -9,12 +10,14 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from mirqab import __version__, fmt
+from mirqab import __version__, fmt, readonly
 from mirqab import collect as collect_mod
+from mirqab import llm as llm_mod
 from mirqab.analyze import statements as S
 from mirqab.analyze.sqltext import short_query
 from mirqab.config import (
     ENV_SECRETS,
+    LLM_PROVIDERS,
     Config,
     ConfigError,
     default_config_path,
@@ -26,11 +29,13 @@ from mirqab.config import (
     to_toml,
 )
 from mirqab.pipeline import build_review, source_key, take_snapshot
+from mirqab.readonly import ReadOnlyReport
 from mirqab.report_markdown import write_markdown
 from mirqab.report_slack import render_slack
-from mirqab.slack import BotTransport, SlackError, WebhookTransport
+from mirqab.slack import BotTransport, SlackError, WebhookTransport, check_token, create_app_url
 from mirqab.sources import make_source
 from mirqab.sources.base import Source, SourceError
+from mirqab.sources.postgres import build_dsn
 from mirqab.state import StateStore
 
 app = typer.Typer(add_completion=False, no_args_is_help=True,
@@ -46,7 +51,7 @@ StateOpt = Annotated[Path | None, typer.Option("--state", envvar="MIRQAB_STATE",
 
 def _fail(message: str, cfg: Config | None = None, code: int = 1) -> None:
     text = redact(message, cfg.secrets()) if cfg else message
-    err.print(f"[red]error:[/red] {escape(text)}")
+    err.print(f"[red]error:[/red] {escape(text)}", soft_wrap=True)
     raise typer.Exit(code)
 
 
@@ -68,6 +73,25 @@ def _store(state: Path | None) -> StateStore:
     return StateStore(state or default_state_path())
 
 
+def _assess(source: Source, cfg: Config) -> ReadOnlyReport:
+    try:
+        return readonly.assess(source)
+    except SourceError as exc:
+        _fail(f"could not check the privileges of the database role: {exc}", cfg)
+
+
+def _print_guidance(report: ReadOnlyReport, cfg: Config) -> None:
+    err.print(escape(redact(readonly.guidance(report, cfg.source_type), cfg.secrets())), soft_wrap=True)
+
+
+def _require_read_only(source: Source, cfg: Config) -> ReadOnlyReport:
+    report = _assess(source, cfg)
+    if not report.ok:
+        _print_guidance(report, cfg)
+        _fail("refusing to continue: Mirqab needs access that cannot change data.", cfg)
+    return report
+
+
 @app.command()
 def version() -> None:
     """Print the version."""
@@ -86,16 +110,21 @@ def check(config: ConfigOpt = None, state: StateOpt = None) -> None:
                 _, hidden = collect_mod.statements(source, info)
         except SourceError as exc:
             _fail(str(exc), cfg)
+        access = _assess(source, cfg)
     store = _store(state)
     snapshots = len(store.list(source_key(source, info)))
     store.close()
-    console.print(_check_table(source, info, hidden, cfg, snapshots))
+    console.print(_check_table(source, info, hidden, cfg, snapshots, access))
+    if not access.ok:
+        _print_guidance(access, cfg)
+        raise typer.Exit(1)
     if not info.has_pss:
         err.print("pg_stat_statements is missing; `mirqab run` will explain how to enable it.")
         raise typer.Exit(1)
 
 
-def _check_table(source: Source, info, hidden: int | None, cfg: Config | None, snapshots: int | None) -> Table:
+def _check_table(source: Source, info, hidden: int | None, cfg: Config | None, snapshots: int | None,
+                 access: ReadOnlyReport | None = None) -> Table:
     table = Table(show_header=False, box=None, pad_edge=False)
     table.add_column(style="bold")
     table.add_column()
@@ -125,6 +154,9 @@ def _check_table(source: Source, info, hidden: int | None, cfg: Config | None, s
     else:
         plans = "placeholder values (this source cannot send $n parameters)"
     table.add_row("Plans", escape(plans))
+    if access is not None:
+        table.add_row("Read-only access", f"yes (role {escape(access.role)} cannot change data)" if access.ok
+                      else f"[red]no[/red]: {fmt.plural(len(access.problems), 'problem')}, see below")
     if snapshots is not None:
         table.add_row("Snapshots stored", str(snapshots))
     if cfg is not None:
@@ -134,7 +166,19 @@ def _check_table(source: Source, info, hidden: int | None, cfg: Config | None, s
             table.add_row("Slack", f"incoming webhook {mask(cfg.slack_webhook_url)}")
         else:
             table.add_row("Slack", "not configured")
+        table.add_row("LLM", escape(_llm_text(cfg)))
     return table
+
+
+def _llm_text(cfg: Config) -> str:
+    if not cfg.llm_enabled():
+        return "none (built-in explanations only)"
+    if cfg.llm_provider == "anthropic":
+        key = f"API key {mask(cfg.llm_api_key)}" if cfg.llm_api_key else "credentials from the Anthropic SDK"
+        return f"anthropic, model {cfg.llm_model or llm_mod.DEFAULT_ANTHROPIC_MODEL}, {key}"
+    key = f"API key {mask(cfg.llm_api_key)}" if cfg.llm_api_key else "no API key"
+    base = cfg.llm_base_url or llm_mod.DEFAULT_OPENAI_BASE_URL
+    return f"openai-compatible {base}, model {cfg.llm_model or '(none)'}, {key}"
 
 
 @app.command()
@@ -143,6 +187,7 @@ def snapshot(config: ConfigOpt = None, state: StateOpt = None) -> None:
     cfg = _load(config)
     store = _store(state)
     with _source(cfg) as source:
+        _require_read_only(source, cfg)
         try:
             info = collect_mod.server_info(source)
             if not info.has_pss:
@@ -160,6 +205,7 @@ def run(
     period_days: Annotated[int | None, typer.Option("--period-days", min=1, help="Review window in days.")] = None,
     output: Annotated[Path | None, typer.Option("--output", help="Markdown report path.")] = None,
     no_slack: Annotated[bool, typer.Option("--no-slack", help="Write the report only.")] = False,
+    no_llm: Annotated[bool, typer.Option("--no-llm", help="Use the built-in explanations only.")] = False,
     config: ConfigOpt = None,
     state: StateOpt = None,
 ) -> None:
@@ -170,11 +216,16 @@ def run(
               "or use --dry-run / --no-slack.", cfg, code=2)
     store = _store(state)
     with _source(cfg) as source:
+        _require_read_only(source, cfg)
         try:
             review = build_review(source, cfg, store, period_days=period_days)
         except SourceError as exc:
             _fail(str(exc), cfg)
     store.close()
+    if cfg.llm_enabled() and not no_llm and review.findings and not review.stopped:
+        review.llm, reason = llm_mod.explain(review, cfg)
+        if review.llm is None:
+            err.print(escape(redact(f"LLM explanations skipped: {reason}", cfg.secrets())))
     report = render_slack(review)
     path = output or Path(f"mirqab-{datetime.now(UTC):%Y-%m-%d}.md")
     write_markdown(review, path)
@@ -242,6 +293,7 @@ jobs:
       MIRQAB_METABASE_API_KEY: ${{{{ secrets.MIRQAB_METABASE_API_KEY }}}}
       MIRQAB_SLACK_TOKEN: ${{{{ secrets.MIRQAB_SLACK_TOKEN }}}}
       MIRQAB_SLACK_WEBHOOK_URL: ${{{{ secrets.MIRQAB_SLACK_WEBHOOK_URL }}}}
+      MIRQAB_LLM_API_KEY: ${{{{ secrets.MIRQAB_LLM_API_KEY }}}}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -270,6 +322,40 @@ jobs:
     typer.echo(to_toml(cfg, include_secrets=False).rstrip())
 
 
+METABASE_HOWTO = """Mirqab reads through Metabase's API with a native (SQL) query.
+- Metabase URL: the address you open in the browser, for example https://metabase.example.com.
+- API key: Admin → Settings → Authentication → API keys → Create API key.
+  Put the key in a group that has native query (SQL) permission on the database. Do not use the Administrators group.
+- The database connection inside Metabase runs the queries, so it must use a read-only role.
+  This SQL creates one (run it as an administrator; replace the database, schema and password):"""
+
+POSTGRES_HOWTO = """Mirqab connects directly with a role that cannot change data. To create one, run this as an
+administrator (replace the database, schema and password):"""
+
+SLACK_WEBHOOK_HOWTO = """Create an incoming webhook: open your Slack app at https://api.slack.com/apps →
+Incoming Webhooks → turn them on → Add New Webhook → pick the channel → copy the webhook URL.
+A webhook posts one message per review; details that do not fit are left in the Markdown report."""
+
+SLACK_BOT_STEPS = """1. Sign in and pick the workspace.
+2. Check the summary (one bot scope: chat:write) and click Create.
+3. Click Install to Workspace and allow it.
+4. Open OAuth & Permissions and copy the "Bot User OAuth Token" (it starts with xoxb-)."""
+
+SLACK_TARGET_HOWTO = """Where should Mirqab post?
+- A channel: use the channel id (C…, at the bottom of the channel details). Run /invite @Mirqab in that channel first.
+- A direct message to one person: use their member id (U…): open their profile → ⋮ → Copy member ID."""
+
+LLM_EXPLAINER = """An LLM can rewrite each finding in plain language for engineers who are not database specialists.
+Mirqab sends the statement texts as PostgreSQL stores them (values already replaced by placeholders), table,
+column and index names, sizes, counters and plan shapes. It never sends table rows. Choose none to keep everything
+local; the report then uses the built-in explanations."""
+
+
+def _step(title: str) -> None:
+    console.print()
+    console.rule(f"[bold]{escape(title)}[/bold]", align="left")
+
+
 @app.command()
 def init(
     config: ConfigOpt = None,
@@ -279,10 +365,15 @@ def init(
     database_id: Annotated[int | None, typer.Option("--database-id")] = None,
     slack_method: Annotated[str | None, typer.Option("--slack-method", help="bot, webhook or none")] = None,
     slack_channel: Annotated[str | None, typer.Option("--slack-channel", help="Channel id or user id")] = None,
+    no_browser: Annotated[bool, typer.Option("--no-browser", help="Do not open the Slack app page.")] = False,
+    llm_provider: Annotated[str | None, typer.Option("--llm-provider", help="anthropic, openai or none")] = None,
+    llm_model: Annotated[str | None, typer.Option("--llm-model", help="Model id")] = None,
+    llm_base_url: Annotated[str | None, typer.Option("--llm-base-url",
+                                                     help="OpenAI-compatible base URL")] = None,
     app_roles: Annotated[str | None, typer.Option("--app-roles", help="Comma-separated role names")] = None,
     period_days: Annotated[int | None, typer.Option("--period-days", min=1)] = None,
 ) -> None:
-    """Interactive set-up: database, application roles, Slack. Writes the config file (mode 0600)."""
+    """Guided set-up: database (read-only), Slack, LLM. Writes the config file (mode 0600)."""
     path = config or default_config_path()
     cfg = _load(path)
 
@@ -294,14 +385,26 @@ def init(
         return typer.prompt(text, default=default, hide_input=hide, type=type_,
                             show_default=not hide)
 
+    def ask_optional(text: str, default: str = "", hide: bool = True) -> str:
+        if yes:
+            return default
+        return typer.prompt(text, default=default, hide_input=hide, show_default=False)
+
     def confirm(text: str, default: bool) -> bool:
         return default if yes else typer.confirm(text, default=default)
 
+    def offer(text: str) -> bool:
+        return not yes and typer.confirm(text, default=True)
+
+    _step("1. Database")
     cfg.source_type = source_type or ask("Read the database through [metabase] or a direct [postgres] "
                                          "connection?", default=cfg.source_type or "postgres")
     if cfg.source_type not in ("metabase", "postgres"):
         _fail("source must be metabase or postgres", cfg, code=2)
     if cfg.source_type == "metabase":
+        if not yes:
+            console.print(escape(METABASE_HOWTO), soft_wrap=True)
+            console.print(escape(readonly.reader_role_sql()), soft_wrap=True, style="cyan")
         cfg.metabase_url = metabase_url or ask("Metabase URL", default=cfg.metabase_url or None)
         cfg.metabase_api_key = ask("Metabase API key (hidden)", default=cfg.metabase_api_key or None, hide=True)
         if not database_id and not yes and not cfg.metabase_database_id:
@@ -309,10 +412,20 @@ def init(
         cfg.metabase_database_id = database_id or ask("Metabase database id",
                                                       default=cfg.metabase_database_id or None, type_=int)
     else:
-        cfg.postgres_dsn = ask("PostgreSQL DSN, e.g. postgresql://mirqab@host:5432/app (hidden)",
-                               default=cfg.postgres_dsn or None, hide=True)
-    keep_secret = confirm("Store the database secret in the config file (mode 0600)? "
-                          "Answer no to supply it by environment variable instead", True)
+        if not yes:
+            console.print(escape(POSTGRES_HOWTO), soft_wrap=True)
+            console.print(escape(readonly.reader_role_sql()), soft_wrap=True, style="cyan")
+        if yes:
+            cfg.postgres_dsn = ask("PostgreSQL DSN", default=cfg.postgres_dsn or None, hide=True)
+        else:
+            dsn = typer.prompt("PostgreSQL DSN, e.g. postgresql://mirqab_reader@host:5432/app (hidden). "
+                               "Leave empty to enter the parts one by one", default=cfg.postgres_dsn or "",
+                               hide_input=True, show_default=False)
+            if not dsn:
+                dsn = build_dsn(typer.prompt("Host"), typer.prompt("Port", default=5432, type=int),
+                                typer.prompt("Database"), typer.prompt("User", default=readonly.READER_ROLE),
+                                typer.prompt("Password (hidden)", default="", hide_input=True, show_default=False))
+            cfg.postgres_dsn = dsn
 
     console.print("\nTesting the database connection…")
     with _source(cfg) as source:
@@ -321,7 +434,11 @@ def init(
             stmts, hidden = collect_mod.statements(source, info) if info.has_pss else ([], None)
         except SourceError as exc:
             _fail(str(exc), cfg)
-    console.print(_check_table(source, info, hidden, None, None))
+        access = _assess(source, cfg)
+    console.print(_check_table(source, info, hidden, None, None, access))
+    if not access.ok:
+        _print_guidance(access, cfg)
+        _fail("refusing to continue: Mirqab needs access that cannot change data. No config was written.", cfg)
     if not info.has_pss:
         console.print("[yellow]pg_stat_statements is not installed; reviews will explain how to enable it."
                       "[/yellow]")
@@ -335,23 +452,68 @@ def init(
         or None)
     cfg.review.app_roles = [r.strip() for r in (chosen or "").split(",") if r.strip()]
 
+    _step("2. Slack")
     method = slack_method or ask("Post to Slack with a [bot] token, an incoming [webhook], or [none]?",
                                  default=cfg.slack_method or "bot")
     cfg.slack_method = "" if method == "none" else method
     if cfg.slack_method == "bot":
-        cfg.slack_token = ask("Slack bot token xoxb-… (hidden)", default=cfg.slack_token or None, hide=True)
-        cfg.slack_channel = slack_channel or ask("Channel id (C…) or user id (U…) for direct messages",
+        if not yes:
+            _slack_app_guide(no_browser)
+        cfg.slack_token = _ask_slack_token(cfg, ask, yes)
+        if not yes and not slack_channel:
+            console.print(escape(SLACK_TARGET_HOWTO), soft_wrap=True)
+        cfg.slack_channel = slack_channel or ask("Channel id (C…) or member id (U…)",
                                                  default=cfg.slack_channel or None)
     elif cfg.slack_method == "webhook":
+        if not yes:
+            console.print(escape(SLACK_WEBHOOK_HOWTO), soft_wrap=True)
         cfg.slack_webhook_url = ask("Incoming webhook URL (hidden)", default=cfg.slack_webhook_url or None,
                                     hide=True)
     elif cfg.slack_method:
         _fail("Slack method must be bot, webhook or none", cfg, code=2)
-    if cfg.slack_method and confirm("Send a test message now?", False):
+    if cfg.slack_method and offer("Send a test message now?"):
         _send_test(cfg)
 
+    _step("3. LLM")
+    if not yes:
+        console.print(escape(LLM_EXPLAINER), soft_wrap=True)
+    previous = cfg.llm_provider
+    provider = llm_provider or ask("Explain findings with [anthropic], [openai] (any OpenAI-compatible Chat "
+                                   "Completions endpoint) or [none]?",
+                                   default=previous or ("none" if yes else "anthropic"))
+    if provider not in LLM_PROVIDERS:
+        _fail("LLM provider must be anthropic, openai or none", cfg, code=2)
+    same = provider == previous
+    key_default = cfg.llm_api_key if same or os.environ.get(ENV_SECRETS["llm_api_key"]) else ""
+    cfg.llm_provider = provider
+    if provider == "anthropic":
+        cfg.llm_base_url = ""
+        cfg.llm_model = llm_model or ask("Model", default=(cfg.llm_model if same else "")
+                                         or llm_mod.DEFAULT_ANTHROPIC_MODEL)
+        cfg.llm_api_key = ask_optional("Anthropic API key (hidden). Leave empty to let the Anthropic SDK find "
+                                       "credentials (ANTHROPIC_API_KEY)", key_default)
+    elif provider == "openai":
+        cfg.llm_base_url = llm_base_url or ask("Base URL", default=(cfg.llm_base_url if same else "")
+                                               or llm_mod.DEFAULT_OPENAI_BASE_URL)
+        cfg.llm_model = llm_model or ask("Model name (as your endpoint expects it)",
+                                         default=(cfg.llm_model if same else "") or None)
+        cfg.llm_api_key = ask_optional("API key (hidden). Leave empty for a local server without keys",
+                                       key_default)
+    else:
+        cfg.llm_model = cfg.llm_base_url = cfg.llm_api_key = ""
+    if cfg.llm_enabled() and offer("Test the LLM now?"):
+        console.print("Sending one short request…")
+        reason = llm_mod.ping(cfg)
+        if reason:
+            err.print(f"[yellow]LLM test failed:[/yellow] {escape(redact(reason, cfg.secrets()))}")
+        else:
+            console.print("The LLM answered.")
+
+    _step("Review period")
     cfg.review.period_days = period_days or ask("Review period in days", default=cfg.review.period_days,
                                                 type_=int)
+    keep_secret = confirm("Store the secrets (database, Slack, LLM key) in the config file (mode 0600)? "
+                          "Answer no to supply them by environment variable instead", True)
     file_cfg = load_config(path, env={})
     to_write = Config(**{**cfg.__dict__})
     from_env = []
@@ -359,16 +521,51 @@ def init(
         if os.environ.get(var) and getattr(cfg, attr) == os.environ[var]:
             setattr(to_write, attr, getattr(file_cfg, attr))
             from_env.append(var)
+    needed = []
     if not keep_secret:
-        to_write.metabase_api_key = to_write.postgres_dsn = ""
+        for attr, var in ENV_SECRETS.items():
+            if getattr(to_write, attr):
+                setattr(to_write, attr, "")
+                needed.append(var)
     saved = save_config(to_write, path)
     console.print(f"\nWrote {saved} (mode 0600).")
     for var in from_env:
         console.print(f"{var} is read from the environment and was not written to the file.")
-    if not keep_secret:
-        var = "MIRQAB_METABASE_API_KEY" if cfg.source_type == "metabase" else "MIRQAB_POSTGRES_DSN"
+    for var in needed:
         console.print(f"Set {var} in the environment that runs mirqab.")
     console.print("Next: `mirqab run --dry-run`, then `mirqab schedule`.")
+
+
+def _slack_app_guide(no_browser: bool) -> None:
+    url = create_app_url()
+    console.print("Create a Slack app for Mirqab from this link. It is prefilled with one bot scope, chat:write:")
+    console.print(url, soft_wrap=True, markup=False)
+    if not no_browser:
+        try:
+            webbrowser.open(url)
+        except webbrowser.Error:
+            pass
+    console.print(escape(SLACK_BOT_STEPS), soft_wrap=True)
+
+
+def _ask_slack_token(cfg: Config, ask, yes: bool) -> str:
+    default = cfg.slack_token or None
+    while True:
+        token = ask("Bot User OAuth Token xoxb-… (hidden)", default=default, hide=True)
+        if yes:
+            return token
+        try:
+            result = check_token(token)
+        except SlackError as exc:
+            err.print(f"[yellow]{escape(redact(str(exc), [token]))}[/yellow]")
+            if not typer.confirm("Enter the token again?", default=True):
+                _fail("Slack bot token not accepted. No config was written.", cfg)
+            default = None
+            continue
+        console.print(f"Token works: workspace {escape(result.team)}, bot {escape(result.bot)}.")
+        for warning in result.warnings:
+            err.print(f"[yellow]warning:[/yellow] {escape(warning)}")
+        return token
 
 
 def _print_metabase_databases(cfg: Config) -> None:
@@ -402,7 +599,7 @@ def _print_roles(roles, min_calls: int) -> None:
 
 
 def _send_test(cfg: Config) -> None:
-    text = "mirqab is connected. Database reviews will be posted here."
+    text = "Mirqab is connected. Database reviews will be posted here."
     try:
         if cfg.slack_method == "bot":
             BotTransport(cfg.slack_token, cfg.slack_channel).post(text)

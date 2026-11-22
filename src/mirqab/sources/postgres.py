@@ -1,3 +1,5 @@
+from urllib.parse import quote
+
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
@@ -52,3 +54,9 @@ def _message(exc: psycopg.Error) -> str:
     diag = getattr(exc, "diag", None)
     text = ((diag.message_primary if diag is not None else None) or str(exc)).strip()
     return text.splitlines()[0] if text else type(exc).__name__
+
+
+def build_dsn(host: str, port: int, database: str, user: str, password: str) -> str:
+    netloc = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    auth = quote(user, safe="") + (f":{quote(password, safe='')}" if password else "")
+    return f"postgresql://{auth}@{netloc}:{int(port)}/{quote(database, safe='')}"

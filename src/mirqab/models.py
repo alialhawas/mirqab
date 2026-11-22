@@ -219,6 +219,14 @@ class Consequences:
 
 
 @dataclass
+class TableFact:
+    name: str
+    reltuples: float
+    total_bytes: int
+    indexes: list[str] = field(default_factory=list)
+
+
+@dataclass
 class Finding:
     rank: int
     statement: PeriodStatement
@@ -234,6 +242,7 @@ class Finding:
     flags: list[str] = field(default_factory=list)
     plan_note: str = ""
     plan_shape: list[str] = field(default_factory=list)
+    table_facts: list[TableFact] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -301,6 +310,21 @@ class OtherUser:
 
 
 @dataclass
+class Explanation:
+    what_it_does: str
+    why_slow: str
+    what_to_try: str
+    watch_out: str
+
+
+@dataclass
+class LlmExplanations:
+    model: str
+    overview: str = ""
+    findings: dict[int, Explanation] = field(default_factory=dict)
+
+
+@dataclass
 class Review:
     database: str
     source_name: str
@@ -320,6 +344,7 @@ class Review:
     notes: list[str] = field(default_factory=list)
     stopped: str = ""
     other_users: list[OtherUser] = field(default_factory=list)
+    llm: LlmExplanations | None = None
 
     @property
     def covered_share_pct(self) -> float:

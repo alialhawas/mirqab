@@ -11,7 +11,10 @@ ENV_SECRETS = {
     "postgres_dsn": "MIRQAB_POSTGRES_DSN",
     "slack_token": "MIRQAB_SLACK_TOKEN",
     "slack_webhook_url": "MIRQAB_SLACK_WEBHOOK_URL",
+    "llm_api_key": "MIRQAB_LLM_API_KEY",
 }
+
+LLM_PROVIDERS = ("anthropic", "openai", "none")
 
 
 class ConfigError(Exception):
@@ -55,11 +58,18 @@ class Config:
     slack_token: str = ""
     slack_channel: str = ""
     slack_webhook_url: str = ""
+    llm_provider: str = ""
+    llm_model: str = ""
+    llm_base_url: str = ""
+    llm_api_key: str = ""
     review: ReviewSettings = field(default_factory=ReviewSettings)
 
     def secrets(self) -> list[str]:
         return [s for s in (self.metabase_api_key, self.postgres_dsn, self.slack_token,
-                            self.slack_webhook_url, dsn_password(self.postgres_dsn)) if s]
+                            self.slack_webhook_url, self.llm_api_key, dsn_password(self.postgres_dsn)) if s]
+
+    def llm_enabled(self) -> bool:
+        return self.llm_provider in ("anthropic", "openai")
 
     def slack_configured(self) -> bool:
         if self.slack_method == "bot":
@@ -80,11 +90,15 @@ def load_config(path: Path | None = None, *, env: dict[str, str] | None = None) 
             raise ConfigError(f"{path} is not valid TOML: {exc}") from None
     source = raw.get("source", {})
     slack = raw.get("slack", {})
+    llm = raw.get("llm", {})
     review_raw = raw.get("review", {})
     known = ReviewSettings.__dataclass_fields__
     unknown = sorted(set(review_raw) - set(known))
     if unknown:
         raise ConfigError(f"unknown [review] settings in {path}: {', '.join(unknown)}")
+    provider = llm.get("provider", "")
+    if provider and provider not in LLM_PROVIDERS:
+        raise ConfigError(f"[llm] provider in {path} must be one of {', '.join(LLM_PROVIDERS)}")
     cfg = Config(
         source_type=source.get("type", ""),
         metabase_url=source.get("url", ""),
@@ -95,6 +109,10 @@ def load_config(path: Path | None = None, *, env: dict[str, str] | None = None) 
         slack_token=slack.get("token", ""),
         slack_channel=slack.get("channel", ""),
         slack_webhook_url=slack.get("webhook_url", ""),
+        llm_provider=provider,
+        llm_model=llm.get("model", ""),
+        llm_base_url=llm.get("base_url", ""),
+        llm_api_key=llm.get("api_key", ""),
         review=ReviewSettings(**review_raw),
     )
     for attr, var in ENV_SECRETS.items():
@@ -128,7 +146,15 @@ def to_toml(cfg: Config, *, include_secrets: bool = True) -> str:
         slack |= {"token": keep(cfg.slack_token), "channel": cfg.slack_channel}
     elif cfg.slack_method == "webhook":
         slack |= {"webhook_url": keep(cfg.slack_webhook_url)}
-    doc = {"source": _drop_empty(source), "slack": _drop_empty(slack), "review": asdict(cfg.review)}
+    doc = {"source": _drop_empty(source), "slack": _drop_empty(slack)}
+    if cfg.llm_provider:
+        llm: dict = {"provider": cfg.llm_provider}
+        if cfg.llm_enabled():
+            llm |= {"model": cfg.llm_model, "api_key": keep(cfg.llm_api_key)}
+        if cfg.llm_provider == "openai":
+            llm["base_url"] = cfg.llm_base_url
+        doc["llm"] = _drop_empty(llm)
+    doc["review"] = asdict(cfg.review)
     return tomli_w.dumps(doc)
 
 

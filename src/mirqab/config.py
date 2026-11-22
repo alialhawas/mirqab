@@ -7,10 +7,10 @@ from pathlib import Path
 import tomli_w
 
 ENV_SECRETS = {
-    "metabase_api_key": "DBREVIEW_METABASE_API_KEY",
-    "postgres_dsn": "DBREVIEW_POSTGRES_DSN",
-    "slack_token": "DBREVIEW_SLACK_TOKEN",
-    "slack_webhook_url": "DBREVIEW_SLACK_WEBHOOK_URL",
+    "metabase_api_key": "MIRQAB_METABASE_API_KEY",
+    "postgres_dsn": "MIRQAB_POSTGRES_DSN",
+    "slack_token": "MIRQAB_SLACK_TOKEN",
+    "slack_webhook_url": "MIRQAB_SLACK_WEBHOOK_URL",
 }
 
 
@@ -19,17 +19,17 @@ class ConfigError(Exception):
 
 
 def default_config_path() -> Path:
-    if env := os.environ.get("DBREVIEW_CONFIG"):
+    if env := os.environ.get("MIRQAB_CONFIG"):
         return Path(env).expanduser()
     base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return base / "dbreview" / "config.toml"
+    return base / "mirqab" / "config.toml"
 
 
 def default_state_path() -> Path:
-    if env := os.environ.get("DBREVIEW_STATE"):
+    if env := os.environ.get("MIRQAB_STATE"):
         return Path(env).expanduser()
     base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
-    return base / "dbreview" / "state.db"
+    return base / "mirqab" / "state.db"
 
 
 @dataclass

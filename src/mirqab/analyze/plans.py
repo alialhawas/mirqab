@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 import sqlglot
 from sqlglot import exp
 
-from dbreview.sqllex import mask_sql, split_comments
+from mirqab.sqllex import mask_sql, split_comments
 
 SCAN_TYPES = {"Seq Scan", "Index Scan", "Index Only Scan", "Bitmap Heap Scan", "Tid Scan", "Tid Range Scan"}
 SUBTREE_RELATIONSHIPS = {"SubPlan", "InitPlan"}

@@ -7,12 +7,12 @@ from datetime import UTC, datetime
 
 import pytest
 
-from dbreview.config import Config, ReviewSettings
-from dbreview.pipeline import build_review
-from dbreview.report_markdown import render_markdown
-from dbreview.report_slack import render_slack
-from dbreview.sources.postgres import PostgresSource
-from dbreview.state import StateStore
+from mirqab.config import Config, ReviewSettings
+from mirqab.pipeline import build_review
+from mirqab.report_markdown import render_markdown
+from mirqab.report_slack import render_slack
+from mirqab.sources.postgres import PostgresSource
+from mirqab.state import StateStore
 
 pytestmark = pytest.mark.integration
 
@@ -23,10 +23,10 @@ UPDATE = ('UPDATE "CheckoutSessions" AS u SET "EndReason" = %s, "DisconnectedAt"
 SETUP = [
     "CREATE EXTENSION pg_stat_statements",
     "CREATE ROLE app LOGIN PASSWORD 'app'",
-    "CREATE ROLE dbreview_reader LOGIN PASSWORD 'reader'",
-    "GRANT pg_read_all_stats TO dbreview_reader",
-    "GRANT pg_read_all_data TO dbreview_reader",
-    "GRANT CONNECT ON DATABASE postgres TO dbreview_reader",
+    "CREATE ROLE mirqab_reader LOGIN PASSWORD 'reader'",
+    "GRANT pg_read_all_stats TO mirqab_reader",
+    "GRANT pg_read_all_data TO mirqab_reader",
+    "GRANT CONNECT ON DATABASE postgres TO mirqab_reader",
     """CREATE TABLE "CheckoutSessions" (
            "Id" bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
            "UserId" uuid NOT NULL,
@@ -71,7 +71,7 @@ def postgres():
         pytest.skip("Docker is not available")
     import psycopg
 
-    name = f"dbreview-it-{uuid.uuid4().hex[:8]}"
+    name = f"mirqab-it-{uuid.uuid4().hex[:8]}"
     port = free_port()
     try:
         subprocess.run(
@@ -97,7 +97,7 @@ def postgres():
             for k in range(1200):
                 app.execute(UPDATE, ("Disconnected", datetime.now(UTC), f"conn-{k % 1000}"))
                 app.rollback()
-        yield f"postgresql://dbreview_reader:reader@127.0.0.1:{port}/postgres"
+        yield f"postgresql://mirqab_reader:reader@127.0.0.1:{port}/postgres"
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
 

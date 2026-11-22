@@ -14,11 +14,11 @@ from fakes import (
     table_row,
 )
 
-from dbreview.analyze.plans import build_tree, normalize_plan, repeated_lookups
-from dbreview.analyze.statements import TableIndex, build_consequences, diagnose, select_scope
-from dbreview.collect import to_list
-from dbreview.config import ReviewSettings
-from dbreview.models import PeriodStatement, PlanResult, TableInfo
+from mirqab.analyze.plans import build_tree, normalize_plan, repeated_lookups
+from mirqab.analyze.statements import TableIndex, build_consequences, diagnose, select_scope
+from mirqab.collect import to_list
+from mirqab.config import ReviewSettings
+from mirqab.models import PeriodStatement, PlanResult, TableInfo
 
 SETTINGS = ReviewSettings()
 DAYS = 14.0
@@ -42,7 +42,7 @@ def plan(name):
 
 
 def kind_of(query):
-    from dbreview.analyze.sqltext import analyze_sql
+    from mirqab.analyze.sqltext import analyze_sql
 
     return analyze_sql(query).kind
 

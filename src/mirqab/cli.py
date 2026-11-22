@@ -9,11 +9,11 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from dbreview import __version__, fmt
-from dbreview import collect as collect_mod
-from dbreview.analyze import statements as S
-from dbreview.analyze.sqltext import short_query
-from dbreview.config import (
+from mirqab import __version__, fmt
+from mirqab import collect as collect_mod
+from mirqab.analyze import statements as S
+from mirqab.analyze.sqltext import short_query
+from mirqab.config import (
     ENV_SECRETS,
     Config,
     ConfigError,
@@ -25,23 +25,23 @@ from dbreview.config import (
     save_config,
     to_toml,
 )
-from dbreview.pipeline import build_review, source_key, take_snapshot
-from dbreview.report_markdown import write_markdown
-from dbreview.report_slack import render_slack
-from dbreview.slack import BotTransport, SlackError, WebhookTransport
-from dbreview.sources import make_source
-from dbreview.sources.base import Source, SourceError
-from dbreview.state import StateStore
+from mirqab.pipeline import build_review, source_key, take_snapshot
+from mirqab.report_markdown import write_markdown
+from mirqab.report_slack import render_slack
+from mirqab.slack import BotTransport, SlackError, WebhookTransport
+from mirqab.sources import make_source
+from mirqab.sources.base import Source, SourceError
+from mirqab.state import StateStore
 
 app = typer.Typer(add_completion=False, no_args_is_help=True,
                   help="Read-only PostgreSQL performance review, posted to Slack.")
 console = Console(highlight=False)
 err = Console(stderr=True, highlight=False)
 
-ConfigOpt = Annotated[Path | None, typer.Option("--config", envvar="DBREVIEW_CONFIG",
-                                                help="Config file (default ~/.config/dbreview/config.toml).")]
-StateOpt = Annotated[Path | None, typer.Option("--state", envvar="DBREVIEW_STATE",
-                                               help="State database (default ~/.local/state/dbreview/state.db).")]
+ConfigOpt = Annotated[Path | None, typer.Option("--config", envvar="MIRQAB_CONFIG",
+                                                help="Config file (default ~/.config/mirqab/config.toml).")]
+StateOpt = Annotated[Path | None, typer.Option("--state", envvar="MIRQAB_STATE",
+                                               help="State database (default ~/.local/state/mirqab/state.db).")]
 
 
 def _fail(message: str, cfg: Config | None = None, code: int = 1) -> None:
@@ -91,7 +91,7 @@ def check(config: ConfigOpt = None, state: StateOpt = None) -> None:
     store.close()
     console.print(_check_table(source, info, hidden, cfg, snapshots))
     if not info.has_pss:
-        err.print("pg_stat_statements is missing; `dbreview run` will explain how to enable it.")
+        err.print("pg_stat_statements is missing; `mirqab run` will explain how to enable it.")
         raise typer.Exit(1)
 
 
@@ -141,7 +141,7 @@ def snapshot(config: ConfigOpt = None, state: StateOpt = None) -> None:
         try:
             info = collect_mod.server_info(source)
             if not info.has_pss:
-                _fail("pg_stat_statements is not installed; run `dbreview check`.", cfg)
+                _fail("pg_stat_statements is not installed; run `mirqab check`.", cfg)
             snap, _ = take_snapshot(source, info, store)
         except SourceError as exc:
             _fail(str(exc), cfg)
@@ -161,7 +161,7 @@ def run(
     """Collect statistics, analyse them, write the Markdown report and post to Slack."""
     cfg = _load(config)
     if not (dry_run or no_slack) and not cfg.slack_configured():
-        _fail("Slack is not configured: run `dbreview init`, set DBREVIEW_SLACK_TOKEN and a channel, "
+        _fail("Slack is not configured: run `mirqab init`, set MIRQAB_SLACK_TOKEN and a channel, "
               "or use --dry-run / --no-slack.", cfg, code=2)
     store = _store(state)
     with _source(cfg) as source:
@@ -171,7 +171,7 @@ def run(
             _fail(str(exc), cfg)
     store.close()
     report = render_slack(review)
-    path = output or Path(f"dbreview-{datetime.now(UTC):%Y-%m-%d}.md")
+    path = output or Path(f"mirqab-{datetime.now(UTC):%Y-%m-%d}.md")
     write_markdown(review, path)
     if dry_run:
         if cfg.slack_method == "webhook":
@@ -204,7 +204,7 @@ def run(
 def schedule(config: ConfigOpt = None) -> None:
     """Print a cron line and a GitHub Actions workflow."""
     cfg = _load(config)
-    exe = shutil.which("dbreview") or "dbreview"
+    exe = shutil.which("mirqab") or "mirqab"
     cfg_path = config or default_config_path()
     log = default_state_path().parent / "cron.log"
     typer.echo(f"""# --- crontab (crontab -e) -------------------------------------------------
@@ -212,12 +212,12 @@ def schedule(config: ConfigOpt = None) -> None:
 # Secrets can live in the config file ({cfg_path}) or in the environment of the cron job.
 0 6 * * * {exe} snapshot --config {cfg_path} >> {log} 2>&1
 30 6 * * 1 [ $(( $(date +\\%s) / 604800 \\% 2 )) -eq 0 ] && {exe} run --config {cfg_path} --output \
-{log.parent}/dbreview-latest.md >> {log} 2>&1
+{log.parent}/mirqab-latest.md >> {log} 2>&1
 # Simpler alternative (1st and 15th of each month):
 # 30 6 1,15 * * {exe} run --config {cfg_path} >> {log} 2>&1
 
-# --- .github/workflows/dbreview.yml ----------------------------------------
-name: dbreview
+# --- .github/workflows/mirqab.yml ----------------------------------------
+name: mirqab
 on:
   schedule:
     - cron: "0 6 * * *"
@@ -228,40 +228,40 @@ on:
         type: boolean
         default: false
 jobs:
-  dbreview:
+  mirqab:
     runs-on: ubuntu-latest  # use a self-hosted runner if the database is not reachable from GitHub
     env:
-      DBREVIEW_CONFIG: .github/dbreview.toml
-      DBREVIEW_STATE: .dbreview/state.db
-      DBREVIEW_POSTGRES_DSN: ${{{{ secrets.DBREVIEW_POSTGRES_DSN }}}}
-      DBREVIEW_METABASE_API_KEY: ${{{{ secrets.DBREVIEW_METABASE_API_KEY }}}}
-      DBREVIEW_SLACK_TOKEN: ${{{{ secrets.DBREVIEW_SLACK_TOKEN }}}}
-      DBREVIEW_SLACK_WEBHOOK_URL: ${{{{ secrets.DBREVIEW_SLACK_WEBHOOK_URL }}}}
+      MIRQAB_CONFIG: .github/mirqab.toml
+      MIRQAB_STATE: .mirqab/state.db
+      MIRQAB_POSTGRES_DSN: ${{{{ secrets.MIRQAB_POSTGRES_DSN }}}}
+      MIRQAB_METABASE_API_KEY: ${{{{ secrets.MIRQAB_METABASE_API_KEY }}}}
+      MIRQAB_SLACK_TOKEN: ${{{{ secrets.MIRQAB_SLACK_TOKEN }}}}
+      MIRQAB_SLACK_WEBHOOK_URL: ${{{{ secrets.MIRQAB_SLACK_WEBHOOK_URL }}}}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - name: Restore snapshots
         uses: actions/cache@v4
         with:
-          path: .dbreview
-          key: dbreview-state-${{{{ github.run_id }}}}
-          restore-keys: dbreview-state-
-      - run: uv tool install dbreview
+          path: .mirqab
+          key: mirqab-state-${{{{ github.run_id }}}}
+          restore-keys: mirqab-state-
+      - run: uv tool install mirqab
       - name: Snapshot, and review every 14 days
         run: |
           if [ "${{{{ inputs.review }}}}" = "true" ] || [ $(( $(date +%s) / 86400 % 14 )) -eq 0 ]; then
-            dbreview run --output dbreview-report.md
+            mirqab run --output mirqab-report.md
           else
-            dbreview snapshot
+            mirqab snapshot
           fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dbreview-report
-          path: dbreview-report.md
+          name: mirqab-report
+          path: mirqab-report.md
           if-no-files-found: ignore
 
-# --- .github/dbreview.toml (commit this; secrets come from repository secrets) ---""")
+# --- .github/mirqab.toml (commit this; secrets come from repository secrets) ---""")
     typer.echo(to_toml(cfg, include_secrets=False).rstrip())
 
 
@@ -304,7 +304,7 @@ def init(
         cfg.metabase_database_id = database_id or ask("Metabase database id",
                                                       default=cfg.metabase_database_id or None, type_=int)
     else:
-        cfg.postgres_dsn = ask("PostgreSQL DSN, e.g. postgresql://dbreview@host:5432/app (hidden)",
+        cfg.postgres_dsn = ask("PostgreSQL DSN, e.g. postgresql://mirqab@host:5432/app (hidden)",
                                default=cfg.postgres_dsn or None, hide=True)
     keep_secret = confirm("Store the database secret in the config file (mode 0600)? "
                           "Answer no to supply it by environment variable instead", True)
@@ -361,13 +361,13 @@ def init(
     for var in from_env:
         console.print(f"{var} is read from the environment and was not written to the file.")
     if not keep_secret:
-        var = "DBREVIEW_METABASE_API_KEY" if cfg.source_type == "metabase" else "DBREVIEW_POSTGRES_DSN"
-        console.print(f"Set {var} in the environment that runs dbreview.")
-    console.print("Next: `dbreview run --dry-run`, then `dbreview schedule`.")
+        var = "MIRQAB_METABASE_API_KEY" if cfg.source_type == "metabase" else "MIRQAB_POSTGRES_DSN"
+        console.print(f"Set {var} in the environment that runs mirqab.")
+    console.print("Next: `mirqab run --dry-run`, then `mirqab schedule`.")
 
 
 def _print_metabase_databases(cfg: Config) -> None:
-    from dbreview.sources.metabase import MetabaseSource
+    from mirqab.sources.metabase import MetabaseSource
 
     probe = MetabaseSource(cfg.metabase_url, cfg.metabase_api_key, 0)
     dbs = [d for d in probe.list_databases() if d.get("engine") == "postgres"]
@@ -397,7 +397,7 @@ def _print_roles(roles, min_calls: int) -> None:
 
 
 def _send_test(cfg: Config) -> None:
-    text = "dbreview is connected. Database reviews will be posted here."
+    text = "mirqab is connected. Database reviews will be posted here."
     try:
         if cfg.slack_method == "bot":
             BotTransport(cfg.slack_token, cfg.slack_channel).post(text)

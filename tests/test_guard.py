@@ -1,12 +1,12 @@
 import pytest
 from fakes import FakeSource
 
-from dbreview.sources.base import UnsafeQueryError, check_read_only
+from mirqab.sources.base import UnsafeQueryError, check_read_only
 
 ALLOWED = [
     "SELECT 1",
     "  select * from pg_stat_statements;",
-    "/* dbreview:x */ SELECT 1",
+    "/* mirqab:x */ SELECT 1",
     "-- leading comment\nSELECT 1",
     "WITH a AS (SELECT 1) SELECT * FROM a",
     "SHOW server_version",

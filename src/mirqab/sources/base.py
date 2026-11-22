@@ -1,7 +1,7 @@
 import re
 from abc import ABC, abstractmethod
 
-from dbreview.sqllex import mask_sql
+from mirqab.sqllex import mask_sql
 
 
 class SourceError(Exception):
@@ -79,7 +79,7 @@ def query_all(source: Source, sql: str, order_by: str) -> list[dict]:
     page, offset, rows = source.max_rows, 0, []
     while True:
         chunk = source.query(
-            f"SELECT * FROM (\n{sql}\n) AS dbreview_page ORDER BY {order_by} LIMIT {page} OFFSET {offset}"
+            f"SELECT * FROM (\n{sql}\n) AS mirqab_page ORDER BY {order_by} LIMIT {page} OFFSET {offset}"
         )
         rows.extend(chunk)
         if len(chunk) < page:

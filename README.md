@@ -1,8 +1,8 @@
-# dbreview
+# Mirqab
 
-A read-only PostgreSQL performance review, posted to Slack every two weeks.
+Mirqab (مرقاب, a lookout post) keeps watch on your PostgreSQL database and reports what to fix, every two weeks, in Slack.
 
-dbreview reads `pg_stat_statements`, the table and index statistics and (on PostgreSQL 16+) generic
+Mirqab reads `pg_stat_statements`, the table and index statistics and (on PostgreSQL 16+) generic
 query plans, works out which statements cost your application the most database time, says *why*
 in plain sentences, and suggests a fix when one is likely. It also reports index hygiene: unused,
 duplicate and invalid indexes, foreign keys without an index, and vacuum state.
@@ -21,7 +21,7 @@ message.
 
 ## Read-only guarantee
 
-dbreview never writes to your database.
+Mirqab never writes to your database.
 
 - Every query passes a guard before it is sent: the first keyword must be `SELECT`, `WITH`,
   `EXPLAIN` or `SHOW`; more than one statement is refused; `EXPLAIN ANALYZE` is refused (it
@@ -29,7 +29,7 @@ dbreview never writes to your database.
   that change server state (`pg_stat_statements_reset`, `pg_terminate_backend`, `set_config`,
   `nextval`, …) are refused.
 - A direct connection also sets `default_transaction_read_only = on`, `statement_timeout = '60s'`
-  and `application_name = 'dbreview'`.
+  and `application_name = 'mirqab'`.
 - Plans use `EXPLAIN (GENERIC_PLAN, FORMAT JSON)`, which plans a statement without running it.
 
 The guard is a second line of defence. The first is a reader role that cannot write (below).
@@ -45,44 +45,44 @@ The guard is a second line of defence. The first is a reader role that cannot wr
 ### Reader role (direct connection)
 
 ```sql
-CREATE ROLE dbreview LOGIN PASSWORD '…';
-GRANT pg_read_all_stats TO dbreview;            -- other roles' statement text and statistics
-GRANT CONNECT ON DATABASE app TO dbreview;
+CREATE ROLE mirqab LOGIN PASSWORD '…';
+GRANT pg_read_all_stats TO mirqab;            -- other roles' statement text and statistics
+GRANT CONNECT ON DATABASE app TO mirqab;
 -- So EXPLAIN can plan statements on your tables (PostgreSQL 14+):
-GRANT pg_read_all_data TO dbreview;
--- or, before 14:  GRANT USAGE ON SCHEMA public TO dbreview;
---                 GRANT SELECT ON ALL TABLES IN SCHEMA public TO dbreview;
-ALTER ROLE dbreview SET default_transaction_read_only = on;
+GRANT pg_read_all_data TO mirqab;
+-- or, before 14:  GRANT USAGE ON SCHEMA public TO mirqab;
+--                 GRANT SELECT ON ALL TABLES IN SCHEMA public TO mirqab;
+ALTER ROLE mirqab SET default_transaction_read_only = on;
 ```
 
 `pg_monitor` also works instead of `pg_read_all_stats`. Without either, statements of other roles
 show up as `<insufficient privilege>` and the report tells you so.
 
 PostgreSQL checks write privileges even for a plain `EXPLAIN` of `UPDATE`/`DELETE`. When planning
-fails with "permission denied", dbreview plans the equivalent `SELECT 1 FROM <table> WHERE <same
+fails with "permission denied", mirqab plans the equivalent `SELECT 1 FROM <table> WHERE <same
 condition>` instead and says so in the finding. The scan part of the plan is the same.
 
 ### Metabase
 
-dbreview can read through Metabase instead of connecting directly. It calls
+Mirqab can read through Metabase instead of connecting directly. It calls
 `POST /api/dataset` with a native query, so the API key needs a Metabase group with **native query
 (SQL) access** to the database. The database connection configured in Metabase is what runs the
 queries, so give *that* connection the privileges above. Metabase returns at most 2,000 rows per
-query; dbreview pages with `ORDER BY … LIMIT 2000 OFFSET n`.
+query; mirqab pages with `ORDER BY … LIMIT 2000 OFFSET n`.
 
 ## Quick start
 
 ```bash
-uv tool install dbreview      # or: pipx install dbreview
-dbreview init                 # database, application roles, Slack; writes ~/.config/dbreview/config.toml (0600)
-dbreview run --dry-run        # prints the Slack messages and writes dbreview-YYYY-MM-DD.md; sends nothing
-dbreview run                  # collect, analyse, post
-dbreview schedule             # prints a crontab and a GitHub Actions workflow
+uv tool install mirqab      # or: pipx install mirqab
+mirqab init                 # database, application roles, Slack; writes ~/.config/mirqab/config.toml (0600)
+mirqab run --dry-run        # prints the Slack messages and writes mirqab-YYYY-MM-DD.md; sends nothing
+mirqab run                  # collect, analyse, post
+mirqab schedule             # prints a crontab and a GitHub Actions workflow
 ```
 
-Other commands: `dbreview check` (connection, privileges, Slack settings), `dbreview snapshot`
+Other commands: `mirqab check` (connection, privileges, Slack settings), `mirqab snapshot`
 (store counters; run daily). Every command runs without prompts when the config file or the
-environment provides what it needs; `dbreview init --yes` accepts defaults.
+environment provides what it needs; `mirqab init --yes` accepts defaults.
 
 ### Secrets
 
@@ -91,11 +91,11 @@ precedence and are never written to the file by `init`:
 
 | Variable | Meaning |
 |---|---|
-| `DBREVIEW_POSTGRES_DSN` | direct connection string |
-| `DBREVIEW_METABASE_API_KEY` | Metabase API key |
-| `DBREVIEW_SLACK_TOKEN` | Slack bot token (`chat:write` scope) |
-| `DBREVIEW_SLACK_WEBHOOK_URL` | Slack incoming webhook |
-| `DBREVIEW_CONFIG`, `DBREVIEW_STATE` | config and state paths |
+| `MIRQAB_POSTGRES_DSN` | direct connection string |
+| `MIRQAB_METABASE_API_KEY` | Metabase API key |
+| `MIRQAB_SLACK_TOKEN` | Slack bot token (`chat:write` scope) |
+| `MIRQAB_SLACK_WEBHOOK_URL` | Slack incoming webhook |
+| `MIRQAB_CONFIG`, `MIRQAB_STATE` | config and state paths |
 
 Secrets are masked in all output.
 
@@ -122,8 +122,8 @@ Secrets are masked in all output.
 ## How the two-week window works
 
 `pg_stat_statements` counters only ever grow until someone resets them, so a review needs two
-points in time. Each `dbreview run` and `dbreview snapshot` stores a snapshot of the counters in
-SQLite (`~/.local/state/dbreview/state.db`). A review compares the newest snapshot with the stored
+points in time. Each `mirqab run` and `mirqab snapshot` stores a snapshot of the counters in
+SQLite (`~/.local/state/mirqab/state.db`). A review compares the newest snapshot with the stored
 one closest to `period_days` ago (anything from half to twice the period is accepted).
 
 - **First run** (no usable snapshot): the figures are totals since the statistics were last reset,
@@ -133,7 +133,7 @@ one closest to `period_days` ago (anything from half to twice the period is acce
   per-day rate uses its own age.
 - Snapshots taken before the latest statistics reset are ignored.
 
-Run `dbreview snapshot` daily (see `dbreview schedule`) so a baseline of the right age exists.
+Run `mirqab snapshot` daily (see `mirqab schedule`) so a baseline of the right age exists.
 On GitHub Actions, the workflow keeps `state.db` in the Actions cache between runs.
 
 ## Who is "the application"?
@@ -175,7 +175,7 @@ instead of the table names. `pg_stat_statements` keeps the comment of the first 
 - **EF Core**: `query.TagWith("GetOpenSessions")` or `TagWithCallSite()` adds `-- …` lines.
 - **sqlcommenter** (`/* route='…',controller='…' */`): available for Django, Rails (`marginalia` /
   Rails 7 `query_log_tags`), Node (Knex, Sequelize, TypeORM), Go, Java (Hibernate) and
-  OpenTelemetry instrumentations. dbreview shows `route`, `controller` and `action` when present.
+  OpenTelemetry instrumentations. mirqab shows `route`, `controller` and `action` when present.
 
 ## Limitations
 

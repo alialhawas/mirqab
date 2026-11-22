@@ -1,6 +1,6 @@
-from dbreview.analyze.statements import preselect_roles, role_overview, select_scope
-from dbreview.config import ReviewSettings
-from dbreview.models import PeriodStatement, StatementStat
+from mirqab.analyze.statements import preselect_roles, role_overview, select_scope
+from mirqab.config import ReviewSettings
+from mirqab.models import PeriodStatement, StatementStat
 
 
 def ps(role, qid, calls, total, query="SELECT * FROM t WHERE id = $1", days=14.0):

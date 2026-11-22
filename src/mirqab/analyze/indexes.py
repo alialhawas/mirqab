@@ -1,8 +1,8 @@
 from collections import defaultdict
 from datetime import datetime, timedelta
 
-from dbreview.config import ReviewSettings
-from dbreview.models import (
+from mirqab.config import ReviewSettings
+from mirqab.models import (
     DuplicateIndex,
     ForeignKeyInfo,
     Hygiene,

@@ -1,6 +1,6 @@
 import httpx
 
-from dbreview.sources.base import Source, SourceError
+from mirqab.sources.base import Source, SourceError
 
 METABASE_MAX_ROWS = 2000
 

@@ -1,28 +1,28 @@
 import json
 from datetime import UTC, datetime
 
-from dbreview.analyze.plans import normalize_plan, rewrite_as_select
-from dbreview.analyze.sqltext import PLANNABLE_KINDS, analyze_sql
-from dbreview.models import ForeignKeyInfo, IndexInfo, PlanResult, ServerInfo, StatementStat, TableInfo
-from dbreview.sources.base import Source, SourceError, UnsafeQueryError, query_all
-from dbreview.sqllex import split_comments
+from mirqab.analyze.plans import normalize_plan, rewrite_as_select
+from mirqab.analyze.sqltext import PLANNABLE_KINDS, analyze_sql
+from mirqab.models import ForeignKeyInfo, IndexInfo, PlanResult, ServerInfo, StatementStat, TableInfo
+from mirqab.sources.base import Source, SourceError, UnsafeQueryError, query_all
+from mirqab.sqllex import split_comments
 
 INSUFFICIENT_PRIVILEGE = "<insufficient privilege>"
 
-VERSION_SQL = """/* dbreview:version */
+VERSION_SQL = """/* mirqab:version */
 SELECT current_setting('server_version_num')::int AS version_num,
        current_setting('server_version') AS version,
        current_database() AS database,
        current_user AS reader"""
 
-SETTINGS_SQL = """/* dbreview:settings */
+SETTINGS_SQL = """/* mirqab:settings */
 SELECT current_setting('track_io_timing') AS track_io_timing,
        pg_has_role(current_user, 'pg_read_all_stats', 'USAGE') AS can_read_all_stats,
        now() AS now,
        (SELECT stats_reset FROM pg_stat_database WHERE datname = current_database()) AS db_stats_reset,
        pg_postmaster_start_time() AS postmaster_start"""
 
-EXTENSION_SQL = """/* dbreview:extension */
+EXTENSION_SQL = """/* mirqab:extension */
 SELECT n.nspname AS schema,
        e.extversion AS version,
        (SELECT json_agg(a.attname ORDER BY a.attnum)::text
@@ -34,10 +34,10 @@ SELECT n.nspname AS schema,
   JOIN pg_namespace n ON n.oid = e.extnamespace
  WHERE e.extname = 'pg_stat_statements'"""
 
-PSS_INFO_SQL = """/* dbreview:statements_info */
+PSS_INFO_SQL = """/* mirqab:statements_info */
 SELECT stats_reset, dealloc FROM {schema}.pg_stat_statements_info"""
 
-STATEMENTS_SQL = """/* dbreview:statements */
+STATEMENTS_SQL = """/* mirqab:statements */
 SELECT r.rolname,
        s.queryid::text AS queryid,
        sum(s.calls)::bigint AS calls,
@@ -55,7 +55,7 @@ SELECT r.rolname,
  WHERE d.datname = current_database()
  GROUP BY r.rolname, s.queryid"""
 
-TABLES_SQL = """/* dbreview:tables */
+TABLES_SQL = """/* mirqab:tables */
 SELECT t.relid::bigint AS relid,
        t.schemaname AS schema,
        t.relname AS name,
@@ -71,7 +71,7 @@ SELECT t.relid::bigint AS relid,
   FROM pg_stat_user_tables t
   JOIN pg_class c ON c.oid = t.relid"""
 
-INDEXES_SQL = """/* dbreview:indexes */
+INDEXES_SQL = """/* mirqab:indexes */
 SELECT i.indexrelid::bigint AS index_id,
        i.indrelid::bigint AS table_id,
        s.schemaname AS schema,
@@ -100,7 +100,7 @@ SELECT i.indexrelid::bigint AS index_id,
   JOIN pg_class ic ON ic.oid = i.indexrelid
   JOIN pg_am am ON am.oid = ic.relam"""
 
-FOREIGN_KEYS_SQL = """/* dbreview:foreign_keys */
+FOREIGN_KEYS_SQL = """/* mirqab:foreign_keys */
 SELECT c.oid::bigint AS constraint_id,
        c.conname AS name,
        c.conrelid::bigint AS table_id,

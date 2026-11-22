@@ -1,6 +1,6 @@
 import httpx
 
-from dbreview.report_slack import SLACK_LIMIT, SlackReport
+from mirqab.report_slack import SLACK_LIMIT, SlackReport
 
 SLACK_API = "https://slack.com/api"
 

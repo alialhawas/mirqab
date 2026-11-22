@@ -1,7 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
-from dbreview.models import Snapshot, StatementStat
-from dbreview.state import SnapshotMeta, StateStore, compute_period, pick_baseline
+from mirqab.models import Snapshot, StatementStat
+from mirqab.state import SnapshotMeta, StateStore, compute_period, pick_baseline
 
 T0 = datetime(2026, 11, 1, tzinfo=UTC)
 

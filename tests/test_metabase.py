@@ -4,8 +4,8 @@ import re
 import httpx
 import pytest
 
-from dbreview.sources.base import SourceError, UnsafeQueryError, query_all
-from dbreview.sources.metabase import MetabaseSource
+from mirqab.sources.base import SourceError, UnsafeQueryError, query_all
+from mirqab.sources.metabase import MetabaseSource
 
 KEY = "test-mb-key"
 
@@ -76,11 +76,11 @@ def test_paging_past_2000_rows():
         assert limit == 2000
         return dataset(["queryid", "query"], data[offset:offset + limit])
 
-    rows = query_all(make(handler), "/* dbreview:statements */ SELECT queryid, query FROM x", "queryid")
+    rows = query_all(make(handler), "/* mirqab:statements */ SELECT queryid, query FROM x", "queryid")
     assert len(rows) == total
     assert rows[-1] == {"queryid": total - 1, "query": f"q{total - 1}"}
     assert len(sent) == 3
-    assert all(s.startswith("SELECT * FROM (\n/* dbreview:statements */") for s in sent)
+    assert all(s.startswith("SELECT * FROM (\n/* mirqab:statements */") for s in sent)
 
 
 def test_exact_multiple_of_page_size_stops_on_empty_page():

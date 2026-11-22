@@ -2,7 +2,7 @@ import stat
 
 import pytest
 
-from dbreview.config import (
+from mirqab.config import (
     Config,
     ConfigError,
     ReviewSettings,
@@ -28,14 +28,14 @@ def test_save_is_mode_0600_and_round_trips(tmp_path):
 def test_env_secrets_take_precedence(tmp_path):
     path = tmp_path / "c.toml"
     save_config(Config(source_type="postgres", postgres_dsn="postgresql://file@db/app"), path)
-    env = {"DBREVIEW_POSTGRES_DSN": "postgresql://env@db/app", "DBREVIEW_SLACK_WEBHOOK_URL": "https://hooks/x"}
+    env = {"MIRQAB_POSTGRES_DSN": "postgresql://env@db/app", "MIRQAB_SLACK_WEBHOOK_URL": "https://hooks/x"}
     cfg = load_config(path, env=env)
     assert cfg.postgres_dsn == "postgresql://env@db/app"
     assert cfg.slack_method == "webhook"
 
 
 def test_env_only_configuration(tmp_path):
-    cfg = load_config(tmp_path / "missing.toml", env={"DBREVIEW_POSTGRES_DSN": "host=db dbname=app"})
+    cfg = load_config(tmp_path / "missing.toml", env={"MIRQAB_POSTGRES_DSN": "host=db dbname=app"})
     assert cfg.source_type == "postgres"
     assert cfg.review == ReviewSettings()
 

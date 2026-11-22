@@ -1,11 +1,11 @@
 [project]
-name = "dbreview"
+name = "mirqab"
 version = "0.1.0"
 description = "Periodic, read-only PostgreSQL performance review posted to Slack"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-authors = [{ name = "dbreview contributors" }]
+authors = [{ name = "mirqab contributors" }]
 requires-python = ">=3.11"
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -22,7 +22,7 @@ dependencies = [
 ]
 
 [project.scripts]
-dbreview = "dbreview.cli:app"
+mirqab = "mirqab.cli:app"
 
 [build-system]
 requires = ["hatchling"]

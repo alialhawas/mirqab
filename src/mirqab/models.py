@@ -178,11 +178,16 @@ class ForeignKeyInfo:
     columns: list[str]
 
 
+GENERIC_PLAN = "generic plan"
+PLACEHOLDER_PLAN = "plan with placeholder values"
+
+
 @dataclass
 class PlanResult:
     plan: dict | None = None
     error: str = ""
     note: str = ""
+    method: str = ""
 
 
 @dataclass
@@ -228,6 +233,7 @@ class Finding:
     consequences: Consequences | None = None
     flags: list[str] = field(default_factory=list)
     plan_note: str = ""
+    plan_shape: list[str] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -286,6 +292,15 @@ class Hygiene:
 
 
 @dataclass
+class OtherUser:
+    rolname: str
+    share_pct: float
+    hours: float
+    heaviest: list[PeriodStatement]
+    slow_statements: int
+
+
+@dataclass
 class Review:
     database: str
     source_name: str
@@ -304,6 +319,7 @@ class Review:
     scope_total_ms: float = 0.0
     notes: list[str] = field(default_factory=list)
     stopped: str = ""
+    other_users: list[OtherUser] = field(default_factory=list)
 
     @property
     def covered_share_pct(self) -> float:

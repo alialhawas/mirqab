@@ -54,6 +54,7 @@ def check_read_only(sql: str) -> None:
 class Source(ABC):
     name: str = "source"
     max_rows: int | None = None
+    supports_generic_plan: bool = True
 
     def query(self, sql: str) -> list[dict]:
         check_read_only(sql)

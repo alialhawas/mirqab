@@ -17,11 +17,12 @@ class FakeSource(Source):
     """Answers mirqab's tagged collection queries from canned rows and records every query."""
 
     def __init__(self, responses: dict, explains: list[tuple[str, object]] | None = None, *,
-                 name: str = "fake://demo", max_rows: int | None = None):
+                 name: str = "fake://demo", max_rows: int | None = None, supports_generic_plan: bool = True):
         self.responses = responses
         self.explains = explains or []
         self.name = name
         self.max_rows = max_rows
+        self.supports_generic_plan = supports_generic_plan
         self.queries: list[str] = []
 
     def _execute(self, sql: str) -> list[dict]:
@@ -178,7 +179,27 @@ def demo_responses(now: datetime = NOW, scale: float = 1.0, stats_reset: datetim
         "tables": tables,
         "indexes": indexes,
         "foreign_keys": fks,
+        "columns": demo_columns(),
     }
+
+
+DEMO_COLUMNS = {
+    "CheckoutSessions": [("Id", "uuid"), ("UserId", "uuid"), ("ConnectionId", "text"),
+                             ("ConnectedAt", "timestamp without time zone"),
+                             ("DisconnectedAt", "timestamp without time zone"), ("EndReason", "text")],
+    "Stages": [("Id", "uuid"), ("LastModificationTime", "timestamp without time zone")],
+    "orders": [("id", "bigint"), ("customer_id", "bigint"), ("status", "character varying(20)"),
+               ("created_at", "timestamp with time zone")],
+    "order_items": [("id", "bigint"), ("order_id", "bigint"), ("price", "numeric(12,2)")],
+    "events": [("id", "bigint"), ("tenant_id", "integer"), ("created_at", "timestamp with time zone")],
+    "Users": [("Id", "uuid")],
+    "ledger_entries": [("tenant_id", "integer"), ("amount", "numeric"), ("created_at", "timestamp with time zone")],
+}
+
+
+def demo_columns() -> list[dict]:
+    return [{"schema": "public", "table_name": table, "position": i + 1, "column_name": col, "data_type": type_}
+            for table, cols in DEMO_COLUMNS.items() for i, (col, type_) in enumerate(cols)]
 
 
 def demo_explains() -> list[tuple[str, object]]:
@@ -188,10 +209,12 @@ def demo_explains() -> list[tuple[str, object]]:
         ("status = 'open'", plan_fixture("orders_seq_scan.json")),
         ("FROM order_items i", plan_fixture("orders_repeated_subplans.json")),
         ("ORDER BY created_at DESC", plan_fixture("events_sort_limit.json")),
-        ('u."Id" = $1', plan_fixture("users_pk.json")),
+        ('"Users" AS u', plan_fixture("users_pk.json")),
         ("ledger_entries", SourceError("permission denied for table ledger_entries")),
     ]
 
 
-def demo_source(now: datetime = NOW, scale: float = 1.0, **kw) -> FakeSource:
-    return FakeSource(demo_responses(now, scale, **kw), demo_explains())
+def demo_source(now: datetime = NOW, scale: float = 1.0, *, supports_generic_plan: bool = True,
+                **kw) -> FakeSource:
+    return FakeSource(demo_responses(now, scale, **kw), demo_explains(),
+                      supports_generic_plan=supports_generic_plan)

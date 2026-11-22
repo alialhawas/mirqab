@@ -118,8 +118,13 @@ def _check_table(source: Source, info, hidden: int | None, cfg: Config | None, s
         detail = "unknown"
     table.add_row("Other roles' query text", detail)
     table.add_row("track_io_timing", "on" if info.track_io_timing else "off (disk time not tracked)")
-    table.add_row("Generic plans", "yes (PostgreSQL 16+)" if info.supports_generic_plan
-                  else "no (needs PostgreSQL 16+); statistics only")
+    if collect_mod.uses_generic_plan(source, info):
+        plans = "generic plans (EXPLAIN GENERIC_PLAN)"
+    elif not info.supports_generic_plan:
+        plans = "placeholder values (PostgreSQL < 16 has no GENERIC_PLAN)"
+    else:
+        plans = "placeholder values (this source cannot send $n parameters)"
+    table.add_row("Plans", escape(plans))
     if snapshots is not None:
         table.add_row("Snapshots stored", str(snapshots))
     if cfg is not None:

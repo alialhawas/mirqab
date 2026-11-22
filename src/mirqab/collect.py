@@ -1,9 +1,19 @@
 import json
 from datetime import UTC, datetime
 
+from mirqab.analyze.params import ColumnTypes, substitute_params
 from mirqab.analyze.plans import normalize_plan, rewrite_as_select
-from mirqab.analyze.sqltext import PLANNABLE_KINDS, analyze_sql
-from mirqab.models import ForeignKeyInfo, IndexInfo, PlanResult, ServerInfo, StatementStat, TableInfo
+from mirqab.analyze.sqltext import PLANNABLE_KINDS, analyze_sql, bare_name
+from mirqab.models import (
+    GENERIC_PLAN,
+    PLACEHOLDER_PLAN,
+    ForeignKeyInfo,
+    IndexInfo,
+    PlanResult,
+    ServerInfo,
+    StatementStat,
+    TableInfo,
+)
 from mirqab.sources.base import Source, SourceError, UnsafeQueryError, query_all
 from mirqab.sqllex import split_comments
 
@@ -117,7 +127,23 @@ SELECT c.oid::bigint AS constraint_id,
    AND n.nspname NOT IN ('pg_catalog', 'information_schema')
    AND n.nspname NOT LIKE 'pg\\_toast%'"""
 
-EXPLAIN_PREFIX = "EXPLAIN (GENERIC_PLAN, FORMAT JSON) "
+EXPLAIN_GENERIC = "EXPLAIN (GENERIC_PLAN, FORMAT JSON) "
+EXPLAIN_PLAIN = "EXPLAIN (FORMAT JSON) "
+
+COLUMNS_SQL = """/* mirqab:columns */
+SELECT n.nspname AS schema,
+       c.relname AS table_name,
+       a.attnum::int AS position,
+       a.attname AS column_name,
+       format_type(a.atttypid, a.atttypmod) AS data_type
+  FROM pg_attribute a
+  JOIN pg_class c ON c.oid = a.attrelid
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE a.attnum > 0
+   AND NOT a.attisdropped
+   AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+   AND c.relname IN ({names})"""
 
 
 class CollectionError(Exception):
@@ -263,21 +289,39 @@ def foreign_keys(source: Source) -> list[ForeignKeyInfo]:
     ) for r in rows]
 
 
-def generic_plan(source: Source, info: ServerInfo, query: str) -> PlanResult:
-    if not info.supports_generic_plan:
-        return PlanResult(error="plans need PostgreSQL 16 or newer (EXPLAIN GENERIC_PLAN)")
+def uses_generic_plan(source: Source, info: ServerInfo) -> bool:
+    return source.supports_generic_plan and info.supports_generic_plan
+
+
+def plan_statement(source: Source, info: ServerInfo, query: str, column_types: ColumnTypes | None = None,
+                   rows_per_call: float | None = None) -> PlanResult:
     kind = analyze_sql(query).kind
     if kind not in PLANNABLE_KINDS:
         return PlanResult(error=f"{kind} statements are not planned")
     _, body, _ = split_comments(query)
     body = body.rstrip().rstrip(";")
-    result = _explain(source, body)
+    generic = uses_generic_plan(source, info)
+
+    def attempt(text: str) -> PlanResult:
+        if generic:
+            result = _explain(source, EXPLAIN_GENERIC + text)
+            result.method = GENERIC_PLAN
+            return result
+        sub = substitute_params(text, column_types or {}, rows_per_call)
+        result = _explain(source, EXPLAIN_PLAIN + sub.sql)
+        result.method = PLACEHOLDER_PLAN
+        if result.error and sub.untyped:
+            names = ", ".join(f"${n}" for n in sub.untyped)
+            result.error = f"could not infer the type of {names} ({result.error})"
+        return result
+
+    result = attempt(body)
     if result.error and kind in ("UPDATE", "DELETE") and _privilege_error(result.error):
         rewritten = rewrite_as_select(body)
         if rewritten:
-            retry = _explain(source, rewritten)
+            retry = attempt(rewritten)
             if retry.plan is not None:
-                retry.note = ("plan of the equivalent SELECT: the reader role may not plan "
+                retry.note = ("of the equivalent SELECT: the reader role may not plan "
                               f"{kind} directly ({result.error})")
                 return retry
     return result
@@ -287,9 +331,23 @@ def _privilege_error(message: str) -> bool:
     return "permission denied" in message.lower() or "read-only" in message.lower()
 
 
+def columns(source: Source, table_names: list[str]) -> ColumnTypes:
+    names = sorted({bare_name(t) for t in table_names if t})
+    if not names:
+        return {}
+    literal = ", ".join("'" + n.replace("'", "''") + "'" for n in names)
+    rows = query_all(source, COLUMNS_SQL.format(names=literal), "schema, table_name, position")
+    types: ColumnTypes = {}
+    for r in rows:
+        key = (str(r["table_name"]), str(r["column_name"]))
+        if r["schema"] == "public" or key not in types:
+            types[key] = str(r["data_type"])
+    return types
+
+
 def _explain(source: Source, body: str) -> PlanResult:
     try:
-        rows = source.query(EXPLAIN_PREFIX + body)
+        rows = source.query(body)
     except UnsafeQueryError as exc:
         return PlanResult(error=str(exc))
     except SourceError as exc:

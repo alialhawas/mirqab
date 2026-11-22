@@ -56,3 +56,45 @@ def test_share_is_relative_to_app_roles_only():
                          settings, ["app"])
     assert scope.total_ms == 100.0
     assert [s.queryid for s in scope.candidates] == ["a", "b"]
+
+
+def test_other_database_users():
+    from mirqab.analyze.statements import other_users
+
+    def heavy(role, qid, calls, mean_ms, query, blocks=1000.0):
+        s = ps(role, qid, calls, calls * mean_ms, query)
+        s.shared_blks_hit = int(calls * blocks)
+        return s
+
+    period = [
+        ps("app", "a1", 100_000, 8_000_000.0),
+        heavy("metabase_user", "m1", 10, 120_000.0, "SELECT region, sum(total) FROM orders GROUP BY 1 " + "x" * 200,
+              blocks=900_000),
+        heavy("metabase_user", "m2", 8, 60_000.0, "SELECT count(*) FROM events"),
+        heavy("metabase_user", "m3", 5, 45_000.0, "SELECT * FROM ledger_entries"),
+        heavy("metabase_user", "m4", 400, 10.0, "SELECT 1"),
+        heavy("rdsadmin", "r1", 50_000, 100.0, "SELECT pg_sleep($1)"),
+        heavy("mirqab", "q1", 30, 10_000.0, "SELECT * FROM pg_stat_statements"),
+        heavy("tiny_bi", "t1", 3, 1_000.0, "SELECT 2"),
+    ]
+    roles = preselect_roles(role_overview(period, min_calls=1000))
+    users = other_users(period, roles, ["app"], reader="mirqab")
+    assert [u.rolname for u in users] == ["metabase_user"]
+    u = users[0]
+    total = sum(s.total_exec_time for s in period)
+    assert round(u.share_pct, 3) == round(100 * (1_200_000 + 480_000 + 225_000 + 4_000) / total, 3)
+    assert [s.queryid for s in u.heaviest] == ["m1", "m2", "m3"]
+    assert u.slow_statements == 3
+
+    from mirqab.fmt import pct
+    from mirqab.models import Review
+    from mirqab.report_markdown import other_statement_line, other_user_summary
+
+    review = Review(database="db", source_name="s", server_version="17", generated_at=None, period=None,
+                    other_users=users)
+    assert other_user_summary(review) == (f"Other database users: `metabase_user` used {pct(u.share_pct)} of "
+                                          "database time; 3 statements average more than 30 s each.")
+    line = other_statement_line(u.heaviest[0])
+    assert line.startswith("SELECT region, sum(total) FROM orders GROUP BY 1 ")
+    assert "… — 10 calls, mean 120.0 s, 900,000 blocks per call" in line
+    assert len(line.split(" — ")[0]) == 121

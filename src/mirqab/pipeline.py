@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 from mirqab import collect, fmt
 from mirqab.analyze import indexes as hygiene_rules
 from mirqab.analyze import statements as S
+from mirqab.analyze.plans import build_tree, plan_shape
 from mirqab.analyze.sqltext import analyze_sql
 from mirqab.config import Config, ReviewSettings
 from mirqab.models import Review, ServerInfo, Snapshot, StatementStat
@@ -78,6 +79,7 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
         for r in review.roles if r.rolname not in app_roles
     }
 
+    review.other_users = S.other_users(period.statements, review.roles, app_roles, info.reader)
     scope = S.select_scope(period.statements, settings, app_roles)
     review.scope_statements = len(scope.statements)
     review.scope_total_ms = scope.total_ms
@@ -96,15 +98,20 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
     app_statements = [s for s in period.statements if s.rolname in set(app_roles)]
     referenced = []
     plan_failures = 0
+    column_types = {}
+    if scope.candidates and not collect.uses_generic_plan(source, info):
+        names = [t for s in scope.candidates for t in analyze_sql(s.query).tables]
+        column_types = collect.columns(source, names)
     for rank, stmt in enumerate(scope.candidates, start=1):
-        plan = collect.generic_plan(source, info, stmt.query)
+        plan = collect.plan_statement(source, info, stmt.query, column_types, stmt.rows_per_call)
         if plan.plan is None:
             plan_failures += 1
         kind = analyze_sql(stmt.query).kind
         diag = S.diagnose(stmt, kind, plan, tindex, settings)
         flags = S.secondary_flags(stmt, diag.code, info.track_io_timing)
-        plan_note = plan.note or (f"plan not available: {plan.error}" if plan.error else "")
-        finding = S.make_finding(rank, stmt, diag, share_of(stmt), flags, plan_note)
+        finding = S.make_finding(rank, stmt, diag, share_of(stmt), flags, _plan_note(plan))
+        if plan.plan is not None:
+            finding.plan_shape = plan_shape(build_tree(plan.plan))
         if diag.candidate_index and diag.candidate_table:
             table = tindex.get(diag.candidate_table)
             if table is not None:
@@ -115,15 +122,23 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
             if t is not None and t not in referenced:
                 referenced.append(t)
         review.findings.append(finding)
-    if not info.supports_generic_plan:
-        review.notes.append(f"PostgreSQL {info.version} cannot produce generic plans (needs 16+); "
-                            "diagnoses use statistics only.")
-    elif plan_failures:
+    if scope.candidates and not collect.uses_generic_plan(source, info):
+        why = (f"PostgreSQL {info.version} has no EXPLAIN GENERIC_PLAN" if not info.supports_generic_plan
+               else "this source cannot send $n parameters")
+        review.notes.append(f"Plans use placeholder values ({why}): each $n is replaced by a typed "
+                            "value the planner treats like a parameter.")
+    if plan_failures:
         review.notes.append(f"{plan_failures} of {len(scope.candidates)} findings have no plan; "
                             "see each finding for the reason.")
     review.hygiene = hygiene_rules.build_hygiene(index_list, table_list, fk_list, settings,
                                                  review.generated_at, info.has_last_idx_scan, referenced)
     return review
+
+
+def _plan_note(plan) -> str:
+    if plan.plan is None:
+        return f"plan not available: {plan.error}" if plan.error else ""
+    return f"{plan.method} {plan.note}".strip() if plan.note else plan.method
 
 
 def statements_for_overview(source: Source, info: ServerInfo) -> list[StatementStat]:

@@ -123,3 +123,28 @@ def test_pipeline_against_real_postgres(postgres, tmp_path):
     assert "CheckoutSessions_pkey" not in unused
     assert "index_then_filter" in markdown
     assert "IX_CheckoutSessions_DeviceInfo" in slack.summary + "\n".join(slack.details)
+
+
+class PlaceholderOnlySource(PostgresSource):
+    supports_generic_plan = False
+
+
+def test_placeholder_plans_give_the_same_finding(postgres, tmp_path):
+    cfg = Config(source_type="postgres", postgres_dsn=postgres, review=ReviewSettings(app_roles=["app"]))
+    with PostgresSource(postgres) as source:
+        generic = build_review(source, cfg, StateStore(tmp_path / "generic.db"))
+    with PlaceholderOnlySource(postgres) as source:
+        substituted = build_review(source, cfg, StateStore(tmp_path / "substituted.db"))
+
+    def presence(review):
+        return next(f for f in review.findings if "CheckoutSessions" in f.tables)
+
+    a, b = presence(generic), presence(substituted)
+    print(f"\ngeneric plan:     {a.plan_note}\n  nodes: {a.plan_shape}")
+    print(f"placeholder plan: {b.plan_note}\n  nodes: {b.plan_shape}\n  why: {b.explanation}")
+    assert a.plan_note.startswith("generic plan")
+    assert b.plan_note.startswith("plan with placeholder values")
+    assert b.diagnosis == a.diagnosis == "index_then_filter"
+    assert b.candidate_index == a.candidate_index
+    assert 'ON "CheckoutSessions" ("ConnectionId") WHERE "DisconnectedAt" IS NULL' in b.candidate_index
+    assert "InitPlan" not in b.explanation

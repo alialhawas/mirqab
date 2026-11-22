@@ -1,0 +1,310 @@
+from dataclasses import dataclass, field
+from datetime import datetime
+
+
+@dataclass
+class StatementStat:
+    rolname: str
+    queryid: str
+    calls: int
+    total_exec_time: float
+    rows: int
+    shared_blks_hit: int
+    shared_blks_read: int
+    read_time: float
+    query: str
+    stats_since: datetime | None = None
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.rolname, self.queryid)
+
+
+@dataclass
+class Snapshot:
+    taken_at: datetime
+    stats_reset: datetime | None
+    statements: list[StatementStat]
+    source_key: str = ""
+    server_version: int = 0
+    id: int | None = None
+
+
+@dataclass
+class PeriodStatement:
+    rolname: str
+    queryid: str
+    calls: int
+    total_exec_time: float
+    rows: int
+    shared_blks_hit: int
+    shared_blks_read: int
+    read_time: float
+    query: str
+    days: float
+
+    @property
+    def mean_ms(self) -> float:
+        return self.total_exec_time / self.calls if self.calls else 0.0
+
+    @property
+    def calls_per_day(self) -> float:
+        return self.calls / self.days if self.days > 0 else float(self.calls)
+
+    @property
+    def blocks_per_call(self) -> float:
+        return (self.shared_blks_hit + self.shared_blks_read) / self.calls if self.calls else 0.0
+
+    @property
+    def rows_per_call(self) -> float:
+        return self.rows / self.calls if self.calls else 0.0
+
+    @property
+    def disk_share(self) -> float | None:
+        if self.read_time <= 0 or self.total_exec_time <= 0:
+            return None
+        return min(1.0, self.read_time / self.total_exec_time)
+
+
+@dataclass
+class Period:
+    statements: list[PeriodStatement]
+    start: datetime
+    end: datetime
+    first_run: bool
+    reason: str = ""
+
+    @property
+    def days(self) -> float:
+        return max((self.end - self.start).total_seconds() / 86400, 1e-6)
+
+
+@dataclass
+class ServerInfo:
+    version_num: int
+    version: str
+    database: str
+    reader: str
+    has_pss: bool
+    pss_schema: str = "public"
+    pss_version: str = ""
+    pss_columns: list[str] = field(default_factory=list)
+    has_pss_info: bool = False
+    track_io_timing: bool = False
+    can_read_all_stats: bool = False
+    stats_reset: datetime | None = None
+    stats_reset_source: str = ""
+    now: datetime | None = None
+
+    @property
+    def supports_generic_plan(self) -> bool:
+        return self.version_num >= 160000
+
+    @property
+    def has_last_idx_scan(self) -> bool:
+        return self.version_num >= 160000
+
+
+@dataclass
+class TableInfo:
+    relid: int
+    schema: str
+    name: str
+    reltuples: float
+    relpages: int
+    relallvisible: int
+    table_bytes: int
+    total_bytes: int
+    index_bytes: int
+    n_live_tup: int
+    n_dead_tup: int
+    n_tup_ins: int
+    n_tup_upd: int
+    n_tup_hot_upd: int
+    n_tup_del: int
+    seq_scan: int
+    seq_tup_read: int
+    idx_scan: int
+    last_autovacuum: datetime | None = None
+
+    @property
+    def qualified(self) -> str:
+        return self.name if self.schema == "public" else f"{self.schema}.{self.name}"
+
+    @property
+    def dead_ratio(self) -> float:
+        return self.n_dead_tup / self.n_live_tup if self.n_live_tup else (1.0 if self.n_dead_tup else 0.0)
+
+    @property
+    def all_visible_ratio(self) -> float | None:
+        return min(1.0, self.relallvisible / self.relpages) if self.relpages else None
+
+    @property
+    def writes(self) -> int:
+        return self.n_tup_ins + (self.n_tup_upd - self.n_tup_hot_upd) + self.n_tup_del
+
+
+@dataclass
+class IndexInfo:
+    index_id: int
+    table_id: int
+    schema: str
+    table_name: str
+    name: str
+    definition: str
+    bytes: int
+    idx_scan: int
+    last_idx_scan: datetime | None
+    is_unique: bool
+    is_primary: bool
+    is_valid: bool
+    backs_constraint: bool
+    method: str
+    predicate: str | None
+    columns: list[str]
+    opclasses: list[str]
+    has_expressions: bool
+    covers_fk: bool = False
+
+
+@dataclass
+class ForeignKeyInfo:
+    constraint_id: int
+    name: str
+    table_id: int
+    schema: str
+    table_name: str
+    referenced_table: str
+    columns: list[str]
+
+
+@dataclass
+class PlanResult:
+    plan: dict | None = None
+    error: str = ""
+    note: str = ""
+
+
+@dataclass
+class StatementRef:
+    label: str
+    kind: str
+    calls_per_day: float
+    share_pct: float
+    calls: int = 0
+    days: float = 1.0
+
+    @property
+    def rate(self) -> str:
+        from dbreview.fmt import calls_rate
+
+        return calls_rate(self.calls, self.days)
+
+
+@dataclass
+class Consequences:
+    table: str
+    reltuples: float
+    total_bytes: int
+    index_count: int
+    writers: list[StatementRef]
+    readers: list[StatementRef]
+    low_volume_statements: int
+    benefit_upper_bound_pct: float
+
+
+@dataclass
+class Finding:
+    rank: int
+    statement: PeriodStatement
+    kind: str
+    tables: list[str]
+    caller: str
+    share_pct: float
+    diagnosis: str
+    headline: str
+    explanation: str
+    candidate_index: str | None = None
+    consequences: Consequences | None = None
+    flags: list[str] = field(default_factory=list)
+    plan_note: str = ""
+
+    @property
+    def label(self) -> str:
+        return self.caller or (f"{self.kind} on {', '.join(self.tables)}" if self.tables else self.kind)
+
+
+@dataclass
+class RoleSummary:
+    rolname: str
+    entries: int
+    calls: int
+    hours: float
+    share_pct: float
+    low_volume_hours: float
+    heaviest_query: str
+    preselected: bool = False
+    reason: str = ""
+
+
+@dataclass
+class UnusedIndex:
+    index: IndexInfo
+    table_writes: int
+
+
+@dataclass
+class DuplicateIndex:
+    redundant: IndexInfo
+    covered_by: IndexInfo
+
+
+@dataclass
+class MissingFkIndex:
+    fk: ForeignKeyInfo
+    reltuples: float
+
+
+@dataclass
+class VacuumStatus:
+    table: TableInfo
+    flagged: bool
+    reason: str
+
+
+@dataclass
+class Hygiene:
+    unused: list[UnusedIndex] = field(default_factory=list)
+    duplicates: list[DuplicateIndex] = field(default_factory=list)
+    invalid: list[IndexInfo] = field(default_factory=list)
+    fk_missing: list[MissingFkIndex] = field(default_factory=list)
+    vacuum: list[VacuumStatus] = field(default_factory=list)
+
+    @property
+    def unused_bytes(self) -> int:
+        return sum(u.index.bytes for u in self.unused)
+
+
+@dataclass
+class Review:
+    database: str
+    source_name: str
+    server_version: str
+    generated_at: datetime
+    period: Period | None
+    findings: list[Finding] = field(default_factory=list)
+    hygiene: Hygiene = field(default_factory=Hygiene)
+    roles: list[RoleSummary] = field(default_factory=list)
+    app_roles: list[str] = field(default_factory=list)
+    ignored_roles: dict[str, str] = field(default_factory=dict)
+    roles_auto_selected: bool = False
+    min_calls: int = 1000
+    min_share_pct: float = 1.0
+    scope_statements: int = 0
+    scope_total_ms: float = 0.0
+    notes: list[str] = field(default_factory=list)
+    stopped: str = ""
+
+    @property
+    def covered_share_pct(self) -> float:
+        return sum(f.share_pct for f in self.findings)

@@ -1,0 +1,96 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Index Scan",
+      "Scan Direction": "Forward",
+      "Index Name": "orders_customer_id_idx",
+      "Relation Name": "orders",
+      "Alias": "o",
+      "Startup Cost": 0.43,
+      "Total Cost": 1520.11,
+      "Plan Rows": 40,
+      "Plan Width": 48,
+      "Index Cond": "(customer_id = $1)",
+      "Plans": [
+        {
+          "Node Type": "Aggregate",
+          "Strategy": "Plain",
+          "Partial Mode": "Simple",
+          "Parent Relationship": "SubPlan",
+          "Subplan Name": "SubPlan 1",
+          "Startup Cost": 18.6,
+          "Total Cost": 18.61,
+          "Plan Rows": 1,
+          "Plan Width": 8,
+          "Plans": [
+            {
+              "Node Type": "Index Only Scan",
+              "Parent Relationship": "Outer",
+              "Scan Direction": "Forward",
+              "Index Name": "order_items_order_id_idx",
+              "Relation Name": "order_items",
+              "Alias": "i",
+              "Startup Cost": 0.43,
+              "Total Cost": 18.55,
+              "Plan Rows": 20,
+              "Plan Width": 0,
+              "Index Cond": "(order_id = o.id)"
+            }
+          ]
+        },
+        {
+          "Node Type": "Aggregate",
+          "Strategy": "Plain",
+          "Partial Mode": "Simple",
+          "Parent Relationship": "SubPlan",
+          "Subplan Name": "SubPlan 2",
+          "Startup Cost": 30.1,
+          "Total Cost": 30.11,
+          "Plan Rows": 1,
+          "Plan Width": 32,
+          "Plans": [
+            {
+              "Node Type": "Index Scan",
+              "Parent Relationship": "Outer",
+              "Scan Direction": "Forward",
+              "Index Name": "order_items_order_id_idx",
+              "Relation Name": "order_items",
+              "Alias": "i_1",
+              "Startup Cost": 0.43,
+              "Total Cost": 30.05,
+              "Plan Rows": 20,
+              "Plan Width": 6,
+              "Index Cond": "(order_id = o.id)"
+            }
+          ]
+        },
+        {
+          "Node Type": "Aggregate",
+          "Strategy": "Plain",
+          "Partial Mode": "Simple",
+          "Parent Relationship": "SubPlan",
+          "Subplan Name": "SubPlan 3",
+          "Startup Cost": 30.1,
+          "Total Cost": 30.11,
+          "Plan Rows": 1,
+          "Plan Width": 32,
+          "Plans": [
+            {
+              "Node Type": "Index Scan",
+              "Parent Relationship": "Outer",
+              "Scan Direction": "Forward",
+              "Index Name": "order_items_order_id_idx",
+              "Relation Name": "order_items",
+              "Alias": "i_2",
+              "Startup Cost": 0.43,
+              "Total Cost": 30.05,
+              "Plan Rows": 20,
+              "Plan Width": 6,
+              "Index Cond": "(order_id = o.id)"
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

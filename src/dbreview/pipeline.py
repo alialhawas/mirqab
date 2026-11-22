@@ -1,0 +1,131 @@
+from datetime import UTC, datetime
+
+from dbreview import collect, fmt
+from dbreview.analyze import indexes as hygiene_rules
+from dbreview.analyze import statements as S
+from dbreview.analyze.sqltext import analyze_sql
+from dbreview.config import Config, ReviewSettings
+from dbreview.models import Review, ServerInfo, Snapshot, StatementStat
+from dbreview.sources.base import Source, SourceError
+from dbreview.state import StateStore, compute_period, pick_baseline
+
+PSS_HELP = ("pg_stat_statements is not installed in this database. Enable it: add pg_stat_statements to "
+            "shared_preload_libraries (managed services: the parameter group / server flags), restart, "
+            "then run CREATE EXTENSION pg_stat_statements; in this database.")
+
+
+def take_snapshot(source: Source, info: ServerInfo, store: StateStore,
+                  now: datetime | None = None) -> tuple[Snapshot, int]:
+    stmts, hidden = collect.statements(source, info)
+    snap = Snapshot(taken_at=now or info.now or datetime.now(UTC), stats_reset=info.stats_reset,
+                    statements=stmts, source_key=source_key(source, info), server_version=info.version_num)
+    store.save(snap)
+    return snap, hidden
+
+
+def source_key(source: Source, info: ServerInfo) -> str:
+    return f"{source.name}#{info.database}"
+
+
+def build_review(source: Source, cfg: Config, store: StateStore, *, period_days: int | None = None,
+                 now: datetime | None = None) -> Review:
+    settings: ReviewSettings = cfg.review
+    period_days = period_days or settings.period_days
+    info = collect.server_info(source)
+    review = Review(database=info.database, source_name=source.name, server_version=info.version,
+                    generated_at=now or info.now or datetime.now(UTC), period=None,
+                    min_calls=settings.min_calls, min_share_pct=settings.min_time_share_pct)
+    if not info.has_pss:
+        review.stopped = PSS_HELP
+        return review
+    try:
+        snap, hidden = take_snapshot(source, info, store, now=review.generated_at)
+    except SourceError as exc:
+        if "shared_preload_libraries" in str(exc):
+            review.stopped = f"{exc}. {PSS_HELP}"
+            return review
+        raise
+    if hidden:
+        review.notes.append(f"{hidden} statement entries show <insufficient privilege>: the reader role needs "
+                            "pg_read_all_stats (or pg_monitor) to see other roles' query text.")
+    if not info.track_io_timing:
+        review.notes.append("track_io_timing is off, so disk time is not tracked.")
+
+    candidates = [m for m in store.list(snap.source_key) if m.id != snap.id]
+    meta = pick_baseline(candidates, snap.taken_at, period_days, stats_reset=info.stats_reset)
+    baseline = store.load(meta.id) if meta else None
+    reason = ""
+    if baseline is None:
+        days = (snap.taken_at - info.stats_reset).total_seconds() / 86400 if info.stats_reset else 0
+        older = [m for m in candidates if info.stats_reset and m.taken_at < info.stats_reset]
+        prefix = "no snapshot since the statistics were last reset" if older else "first run"
+        reason = f"{prefix}: figures cover {fmt.duration(days)} since the statistics were last reset"
+    period = compute_period(snap, baseline, reason=reason)
+    review.period = period
+    if reason:
+        review.notes.insert(0, f"{reason} ({fmt.day(info.stats_reset)}, from {info.stats_reset_source or 'unknown'})")
+
+    review.roles = S.preselect_roles(S.role_overview(period.statements, settings.min_calls))
+    if settings.app_roles:
+        app_roles = list(settings.app_roles)
+    else:
+        app_roles = [r.rolname for r in review.roles if r.preselected]
+        review.roles_auto_selected = True
+    review.app_roles = app_roles
+    review.ignored_roles = {
+        r.rolname: ("this tool's reader role" if r.rolname == info.reader
+                    else r.reason or "not listed in app_roles")
+        for r in review.roles if r.rolname not in app_roles
+    }
+
+    scope = S.select_scope(period.statements, settings, app_roles)
+    review.scope_statements = len(scope.statements)
+    review.scope_total_ms = scope.total_ms
+
+    table_list = collect.tables(source)
+    index_list = collect.indexes(source, info)
+    fk_list = collect.foreign_keys(source)
+    tindex = S.TableIndex(table_list)
+    index_counts: dict[int, int] = {}
+    for ix in index_list:
+        index_counts[ix.table_id] = index_counts.get(ix.table_id, 0) + 1
+
+    def share_of(stmt) -> float:
+        return 100 * stmt.total_exec_time / scope.total_ms if scope.total_ms else 0.0
+
+    app_statements = [s for s in period.statements if s.rolname in set(app_roles)]
+    referenced = []
+    plan_failures = 0
+    for rank, stmt in enumerate(scope.candidates, start=1):
+        plan = collect.generic_plan(source, info, stmt.query)
+        if plan.plan is None:
+            plan_failures += 1
+        kind = analyze_sql(stmt.query).kind
+        diag = S.diagnose(stmt, kind, plan, tindex, settings)
+        flags = S.secondary_flags(stmt, diag.code, info.track_io_timing)
+        plan_note = plan.note or (f"plan not available: {plan.error}" if plan.error else "")
+        finding = S.make_finding(rank, stmt, diag, share_of(stmt), flags, plan_note)
+        if diag.candidate_index and diag.candidate_table:
+            table = tindex.get(diag.candidate_table)
+            if table is not None:
+                finding.consequences = S.build_consequences(table, index_counts.get(table.relid, 0), stmt,
+                                                            scope, app_statements, share_of)
+        for name in finding.tables:
+            t = tindex.get(name)
+            if t is not None and t not in referenced:
+                referenced.append(t)
+        review.findings.append(finding)
+    if not info.supports_generic_plan:
+        review.notes.append(f"PostgreSQL {info.version} cannot produce generic plans (needs 16+); "
+                            "diagnoses use statistics only.")
+    elif plan_failures:
+        review.notes.append(f"{plan_failures} of {len(scope.candidates)} findings have no plan; "
+                            "see each finding for the reason.")
+    review.hygiene = hygiene_rules.build_hygiene(index_list, table_list, fk_list, settings,
+                                                 review.generated_at, info.has_last_idx_scan, referenced)
+    return review
+
+
+def statements_for_overview(source: Source, info: ServerInfo) -> list[StatementStat]:
+    stmts, _ = collect.statements(source, info)
+    return stmts

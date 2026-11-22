@@ -1,0 +1,28 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Gather",
+      "Parallel Aware": false,
+      "Startup Cost": 1000.0,
+      "Total Cost": 61230.77,
+      "Plan Rows": 12,
+      "Plan Width": 96,
+      "Workers Planned": 2,
+      "Single Copy": false,
+      "Plans": [
+        {
+          "Node Type": "Seq Scan",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": true,
+          "Relation Name": "orders",
+          "Alias": "orders",
+          "Startup Cost": 0.0,
+          "Total Cost": 60229.57,
+          "Plan Rows": 5,
+          "Plan Width": 96,
+          "Filter": "((customer_id = $1) AND ((status)::text = 'open'::text))"
+        }
+      ]
+    }
+  }
+]

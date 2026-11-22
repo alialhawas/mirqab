@@ -1,0 +1,251 @@
+from collections import defaultdict
+from dataclasses import dataclass
+
+from dbreview import fmt
+from dbreview.analyze import plans as P
+from dbreview.analyze.sqltext import WRITE_KINDS, analyze_sql, bare_name, extract_caller, is_utility
+from dbreview.config import ReviewSettings
+from dbreview.models import (
+    Consequences,
+    Finding,
+    PeriodStatement,
+    PlanResult,
+    RoleSummary,
+    StatementRef,
+    StatementStat,
+    TableInfo,
+)
+
+MONITORING_MARKERS = ("pg_sleep", "rds internal", "rdsadmin", "cloudsqladmin", "azure_maintenance")
+
+HEADLINES = {
+    "lock_wait": "waits on locks, not on reading data",
+    "repeated_subquery": "repeats the same lookup {n} times per run",
+    "seq_scan_big_table": "reads a whole big table; likely missing index",
+    "index_then_filter": "index finds many rows, filter discards most",
+    "sort_before_limit": "sorts every matching row to return a few",
+    "high_frequency": "cheap per call, but called very often",
+    "heavy_read": "reads many blocks per call; needs manual EXPLAIN",
+    "review_manually": "no clear pattern; review manually",
+}
+
+
+def role_overview(statements: list[StatementStat] | list[PeriodStatement], min_calls: int) -> list[RoleSummary]:
+    by_role: dict[str, list] = defaultdict(list)
+    for s in statements:
+        by_role[s.rolname].append(s)
+    grand = sum(s.total_exec_time for s in statements) or 1.0
+    out = []
+    for role, items in by_role.items():
+        total = sum(s.total_exec_time for s in items)
+        heaviest = max(items, key=lambda s: s.total_exec_time)
+        out.append(RoleSummary(
+            rolname=role,
+            entries=len(items),
+            calls=sum(s.calls for s in items),
+            hours=total / 3_600_000,
+            share_pct=100 * total / grand,
+            low_volume_hours=sum(s.total_exec_time for s in items if s.calls < min_calls) / 3_600_000,
+            heaviest_query=heaviest.query,
+        ))
+    out.sort(key=lambda r: r.hours, reverse=True)
+    return out
+
+
+def preselect_roles(roles: list[RoleSummary]) -> list[RoleSummary]:
+    for r in roles:
+        heaviest = (r.heaviest_query or "").lower()
+        if any(marker in heaviest for marker in MONITORING_MARKERS):
+            r.preselected, r.reason = False, "managed-service monitoring"
+        elif r.hours > 0 and r.low_volume_hours > r.hours / 2:
+            r.preselected, r.reason = False, "mostly ad-hoc queries by people or BI tools"
+        elif r.calls == 0:
+            r.preselected, r.reason = False, "no activity"
+        else:
+            r.preselected, r.reason = True, ""
+    return roles
+
+
+@dataclass
+class Scope:
+    statements: list[PeriodStatement]
+    total_ms: float
+    candidates: list[PeriodStatement]
+
+
+def select_scope(period: list[PeriodStatement], settings: ReviewSettings, app_roles: list[str]) -> Scope:
+    roles = set(app_roles)
+    in_roles = [s for s in period if s.rolname in roles and s.calls > 0 and s.total_exec_time > 0]
+    total = sum(s.total_exec_time for s in in_roles)
+    scoped = [s for s in in_roles if s.calls >= settings.min_calls]
+    candidates = [s for s in scoped if not is_utility(s.query)
+                  and total > 0 and 100 * s.total_exec_time / total >= settings.min_time_share_pct]
+    candidates.sort(key=lambda s: s.total_exec_time, reverse=True)
+    return Scope(scoped, total, candidates[: settings.max_findings])
+
+
+class TableIndex:
+    def __init__(self, tables: list[TableInfo]):
+        self.by_name: dict[str, list[TableInfo]] = defaultdict(list)
+        for t in tables:
+            self.by_name[t.name].append(t)
+            self.by_name[f"{t.schema}.{t.name}"].append(t)
+
+    def get(self, name: str | None) -> TableInfo | None:
+        if not name:
+            return None
+        found = self.by_name.get(name) or self.by_name.get(bare_name(name)) \
+            or self.by_name.get(name.lower()) or self.by_name.get(bare_name(name).lower())
+        if not found:
+            return None
+        return next((t for t in found if t.schema == "public"), None) or max(found, key=lambda t: t.reltuples)
+
+
+@dataclass
+class Diagnosis:
+    code: str
+    explanation: str
+    candidate_table: str | None = None
+    candidate_index: str | None = None
+    n: int = 0
+
+
+def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: TableIndex,
+             settings: ReviewSettings) -> Diagnosis:
+    big = settings.big_table_rows
+    if kind in WRITE_KINDS and stmt.mean_ms >= 100 and stmt.blocks_per_call < 200:
+        return Diagnosis("lock_wait",
+                         f"Each call takes {stmt.mean_ms:,.0f} ms on average but reads only "
+                         f"{stmt.blocks_per_call:,.0f} blocks. It spends its time waiting (locks), not reading; "
+                         "an index will not help. Look for long transactions or concurrent writers "
+                         "touching the same rows.")
+    root = P.build_tree(plan.plan) if plan and plan.plan else None
+    if root is not None:
+        if rep := P.repeated_lookups(root):
+            n, sig = rep
+            return Diagnosis("repeated_subquery",
+                             f"The plan runs the same lookup on {sig[0]} {n} times "
+                             f"({P.pretty_condition(sig[1] or sig[2])}). Rewrite the query (one join or one subquery); "
+                             "no index needed.", n=n)
+        for node in root.walk():
+            if node.type != "Seq Scan" or not node.data.get("Filter"):
+                continue
+            info = tables.get(node.relation)
+            if info is None or info.reltuples < big:
+                continue
+            cond = P.parse_condition(node.data["Filter"])
+            cols = P.ordered_columns(cond)
+            sql = P.candidate_index_sql(info.qualified, cols) if cols else None
+            return Diagnosis("seq_scan_big_table",
+                             f"The plan reads all of {info.qualified} (~{fmt.rows(info.reltuples)} rows) and "
+                             f"keeps only rows matching {P.pretty_condition(node.data['Filter'])}. An index on "
+                             "the filtered columns is the likely fix.", info.qualified, sql)
+        if stmt.blocks_per_call >= 100:
+            for node in root.walk():
+                if node.type not in ("Index Scan", "Index Only Scan", "Bitmap Heap Scan"):
+                    continue
+                filt = node.data.get("Filter")
+                conds = P.index_conditions(node)
+                info = tables.get(node.relation)
+                if not filt or not conds or info is None or info.reltuples < big:
+                    continue
+                idx_cond = P.parse_condition(" AND ".join(conds))
+                filt_cond = P.parse_condition(filt)
+                key_cols = P.ordered_columns(idx_cond)
+                if filt_cond.simple and filt_cond.predicate_sql and key_cols:
+                    sql = P.candidate_index_sql(info.qualified, key_cols, filt_cond.predicate_sql)
+                    shape = "a partial index"
+                else:
+                    cols = P.ordered_columns(idx_cond, filt_cond)
+                    sql = P.candidate_index_sql(info.qualified, cols) if cols else None
+                    shape = "a composite index"
+                used = ", ".join(P.index_names(node)) or "an index"
+                found_by = " AND ".join(P.pretty_condition(c) for c in conds)
+                return Diagnosis("index_then_filter",
+                                 f"The index {used} finds rows by {found_by}, then most of them are thrown "
+                                 f"away by the filter {P.pretty_condition(filt)}. Each call reads "
+                                 f"{fmt.num(stmt.blocks_per_call)} blocks to return {_rows(stmt.rows_per_call)}. "
+                                 f"{shape.capitalize()} that already applies the filter lets it read only the "
+                                 "rows it keeps.", info.qualified, sql)
+        for _limit, sort in P.limit_sorts(root):
+            scans = [n for n in sort.walk() if n.type in P.SCAN_TYPES and n.relation]
+            big_scan = any((t := tables.get(n.relation)) is not None and t.reltuples >= big for n in scans)
+            if big_scan or float(sort.data.get("Plan Rows") or 0) >= 10_000:
+                keys = ", ".join(sort.data.get("Sort Key") or [])
+                return Diagnosis("sort_before_limit",
+                                 f"It sorts all matching rows by {keys or 'the ORDER BY columns'} and then "
+                                 "returns only the first few. An index that matches the WHERE columns followed "
+                                 "by the ORDER BY columns lets it stop early.")
+    if frequent(stmt):
+        return Diagnosis("high_frequency",
+                         f"Each call is cheap ({stmt.mean_ms:,.1f} ms) but it runs "
+                         f"{stmt.calls_per_day:,.0f} times a day. Reduce the number of calls: cache the result, "
+                         "poll less often, or batch.")
+    if stmt.blocks_per_call >= 1000:
+        why = "no plan was available" if root is None else "no known pattern matched the plan"
+        return Diagnosis("heavy_read",
+                         f"It reads {stmt.blocks_per_call:,.0f} blocks per call and {why}. "
+                         "Run EXPLAIN (ANALYZE, BUFFERS) on a copy with real parameter values.")
+    return Diagnosis("review_manually",
+                     "No clear pattern in the statistics or the plan. It is listed because of its share of "
+                     "database time.")
+
+
+def frequent(stmt: PeriodStatement) -> bool:
+    """Calls per day are only meaningful when the statement was observed for at least a day."""
+    return stmt.days >= 1 and stmt.calls_per_day >= 50_000 and stmt.mean_ms < 50
+
+
+def _rows(n: float) -> str:
+    return f"{fmt.num(n)} row" if round(n, 2) == 1 else f"{fmt.num(n)} rows"
+
+
+def secondary_flags(stmt: PeriodStatement, code: str, track_io_timing: bool) -> list[str]:
+    flags = []
+    share = stmt.disk_share
+    if share is not None and share >= 0.5:
+        flags.append(f"disk-bound: {share:.0%} of its time is reading from disk")
+    if code != "high_frequency" and frequent(stmt):
+        flags.append(f"called very often ({stmt.calls_per_day:,.0f} calls/day)")
+    if code != "heavy_read" and stmt.blocks_per_call >= 1000:
+        flags.append(f"reads {stmt.blocks_per_call:,.0f} blocks per call")
+    return flags
+
+
+def build_consequences(table: TableInfo, index_count: int, finding_stmt: PeriodStatement,
+                       scope: Scope, all_app: list[PeriodStatement], share_of) -> Consequences:
+    writers, readers = [], []
+    names = {table.name, table.qualified, f"{table.schema}.{table.name}"}
+    for s in scope.statements:
+        if s is finding_stmt:
+            continue
+        info = analyze_sql(s.query)
+        if not names.intersection(info.tables):
+            continue
+        ref = StatementRef(extract_caller(s.query) or _label(info), info.kind, s.calls_per_day, share_of(s),
+                           s.calls, s.days)
+        if info.kind in WRITE_KINDS and info.target in names:
+            writers.append(ref)
+        else:
+            readers.append(ref)
+    in_scope = {id(s) for s in scope.statements}
+    low = sum(1 for s in all_app if id(s) not in in_scope and s.calls > 0
+              and names.intersection(analyze_sql(s.query).tables))
+    writers.sort(key=lambda r: r.calls_per_day, reverse=True)
+    readers.sort(key=lambda r: r.calls_per_day, reverse=True)
+    return Consequences(table.qualified, table.reltuples, table.total_bytes, index_count, writers, readers,
+                        low, share_of(finding_stmt))
+
+
+def _label(info) -> str:
+    return f"{info.kind} on {', '.join(info.tables[:3])}" if info.tables else info.kind
+
+
+def make_finding(rank: int, stmt: PeriodStatement, diag: Diagnosis, share_pct: float,
+                 flags: list[str], plan_note: str) -> Finding:
+    info = analyze_sql(stmt.query)
+    headline = HEADLINES[diag.code].format(n=diag.n)
+    return Finding(rank=rank, statement=stmt, kind=info.kind, tables=info.tables,
+                   caller=extract_caller(stmt.query), share_pct=share_pct, diagnosis=diag.code,
+                   headline=headline, explanation=diag.explanation, candidate_index=diag.candidate_index,
+                   flags=flags, plan_note=plan_note)

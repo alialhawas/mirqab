@@ -1,0 +1,47 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Limit",
+      "Startup Cost": 21433.1,
+      "Total Cost": 21433.15,
+      "Plan Rows": 20,
+      "Plan Width": 120,
+      "Plans": [
+        {
+          "Node Type": "Sort",
+          "Parent Relationship": "Outer",
+          "Startup Cost": 21433.1,
+          "Total Cost": 21495.6,
+          "Plan Rows": 25000,
+          "Plan Width": 120,
+          "Sort Key": ["created_at DESC"],
+          "Plans": [
+            {
+              "Node Type": "Bitmap Heap Scan",
+              "Parent Relationship": "Outer",
+              "Relation Name": "events",
+              "Alias": "events",
+              "Startup Cost": 280.3,
+              "Total Cost": 20768.3,
+              "Plan Rows": 25000,
+              "Plan Width": 120,
+              "Recheck Cond": "(tenant_id = $1)",
+              "Plans": [
+                {
+                  "Node Type": "Bitmap Index Scan",
+                  "Parent Relationship": "Outer",
+                  "Index Name": "events_tenant_id_idx",
+                  "Startup Cost": 0.0,
+                  "Total Cost": 274.05,
+                  "Plan Rows": 25000,
+                  "Plan Width": 0,
+                  "Index Cond": "(tenant_id = $1)"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

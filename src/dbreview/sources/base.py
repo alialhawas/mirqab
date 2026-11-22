@@ -1,0 +1,87 @@
+import re
+from abc import ABC, abstractmethod
+
+from dbreview.sqllex import mask_sql
+
+
+class SourceError(Exception):
+    pass
+
+
+class UnsafeQueryError(SourceError):
+    pass
+
+
+ALLOWED_FIRST_KEYWORDS = {"SELECT", "WITH", "EXPLAIN", "SHOW"}
+
+_DATA_MODIFYING = re.compile(r"\b(INSERT|UPDATE|DELETE|MERGE|TRUNCATE|INTO|COPY)\b", re.IGNORECASE)
+_LOCKING = re.compile(r"\bFOR\s+(NO\s+KEY\s+UPDATE|UPDATE|KEY\s+SHARE|SHARE)\b", re.IGNORECASE)
+# Functions that change state even inside a read-only transaction.
+_SIDE_EFFECT_FUNCTIONS = re.compile(
+    r"\b(pg_stat_statements_reset|pg_stat_reset\w*|pg_terminate_backend|pg_cancel_backend|pg_reload_conf"
+    r"|pg_rotate_logfile|pg_switch_wal|pg_create_restore_point|pg_promote|set_config|nextval|setval"
+    r"|lo_\w+|dblink\w*|pg_advisory\w*|pg_notify|pg_file_write|pg_logical_emit_message"
+    r"|pg_create_\w+_replication_slot|pg_drop_replication_slot)\s*\(",
+    re.IGNORECASE,
+)
+
+
+def check_read_only(sql: str) -> None:
+    masked = mask_sql(sql).strip()
+    body = masked.rstrip().rstrip(";").rstrip()
+    if not body:
+        raise UnsafeQueryError("refusing to run an empty query")
+    if ";" in body:
+        raise UnsafeQueryError("refusing to run more than one statement")
+    match = re.match(r"\(*\s*([A-Za-z]+)", body)
+    first = match.group(1).upper() if match else ""
+    if first not in ALLOWED_FIRST_KEYWORDS:
+        raise UnsafeQueryError(f"refusing to run a {first or 'non-SELECT'} statement: only SELECT, WITH, "
+                               "EXPLAIN and SHOW are allowed")
+    if first == "EXPLAIN":
+        if re.search(r"\bANALY[SZ]E\b", body, re.IGNORECASE):
+            raise UnsafeQueryError("refusing to run EXPLAIN ANALYZE: it executes the statement")
+        return
+    if first in ("SELECT", "WITH"):
+        if m := _DATA_MODIFYING.search(body):
+            raise UnsafeQueryError(f"refusing to run a query containing {m.group(1).upper()}")
+        if _LOCKING.search(body):
+            raise UnsafeQueryError("refusing to run a query that locks rows (FOR UPDATE/SHARE)")
+        if m := _SIDE_EFFECT_FUNCTIONS.search(body):
+            raise UnsafeQueryError(f"refusing to call {m.group(1)}(): it changes server state")
+
+
+class Source(ABC):
+    name: str = "source"
+    max_rows: int | None = None
+
+    def query(self, sql: str) -> list[dict]:
+        check_read_only(sql)
+        return self._execute(sql)
+
+    @abstractmethod
+    def _execute(self, sql: str) -> list[dict]: ...
+
+    def close(self) -> None:
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def query_all(source: Source, sql: str, order_by: str) -> list[dict]:
+    """Run `sql`, paging with LIMIT/OFFSET when the source caps its result size."""
+    if not source.max_rows:
+        return source.query(f"{sql}\nORDER BY {order_by}")
+    page, offset, rows = source.max_rows, 0, []
+    while True:
+        chunk = source.query(
+            f"SELECT * FROM (\n{sql}\n) AS dbreview_page ORDER BY {order_by} LIMIT {page} OFFSET {offset}"
+        )
+        rows.extend(chunk)
+        if len(chunk) < page:
+            return rows
+        offset += page

@@ -1,0 +1,46 @@
+[
+  {
+    "Plan": {
+      "Node Type": "ModifyTable",
+      "Operation": "Update",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Relation Name": "UserPresenceSessions",
+      "Alias": "u",
+      "Startup Cost": 6.76,
+      "Total Cost": 1191.44,
+      "Plan Rows": 0,
+      "Plan Width": 0,
+      "Plans": [
+        {
+          "Node Type": "Bitmap Heap Scan",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Relation Name": "UserPresenceSessions",
+          "Alias": "u",
+          "Startup Cost": 6.76,
+          "Total Cost": 1191.44,
+          "Plan Rows": 1,
+          "Plan Width": 22,
+          "Recheck Cond": "((\"ConnectionId\")::text = ($3)::text)",
+          "Filter": "(\"DisconnectedAt\" IS NULL)",
+          "Plans": [
+            {
+              "Node Type": "Bitmap Index Scan",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Index Name": "IX_UserPresenceSessions_ConnectionId",
+              "Startup Cost": 0.0,
+              "Total Cost": 6.68,
+              "Plan Rows": 312,
+              "Plan Width": 0,
+              "Index Cond": "((\"ConnectionId\")::text = ($3)::text)"
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

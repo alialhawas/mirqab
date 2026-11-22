@@ -1,0 +1,63 @@
+import httpx
+
+from dbreview.sources.base import Source, SourceError
+
+METABASE_MAX_ROWS = 2000
+
+
+class MetabaseSource(Source):
+    max_rows = METABASE_MAX_ROWS
+
+    def __init__(self, base_url: str, api_key: str, database_id: int, *, timeout: float = 120.0,
+                 transport: httpx.BaseTransport | None = None):
+        self.base_url = base_url.rstrip("/")
+        self.database_id = int(database_id)
+        self.name = f"metabase:{self.base_url}/db/{self.database_id}"
+        self._client = httpx.Client(
+            base_url=self.base_url,
+            headers={"x-api-key": api_key, "Content-Type": "application/json"},
+            timeout=timeout,
+            transport=transport,
+        )
+
+    def _execute(self, sql: str) -> list[dict]:
+        payload = {"database": self.database_id, "type": "native", "native": {"query": sql}}
+        try:
+            response = self._client.post("/api/dataset", json=payload)
+        except httpx.HTTPError as exc:
+            raise SourceError(f"could not reach Metabase at {self.base_url}: {type(exc).__name__}") from None
+        if response.status_code in (401, 403):
+            raise SourceError(f"Metabase rejected the API key (HTTP {response.status_code})")
+        try:
+            body = response.json()
+        except ValueError:
+            raise SourceError(f"Metabase returned HTTP {response.status_code} without a JSON body") from None
+        if not isinstance(body, dict):
+            raise SourceError(f"Metabase returned an unexpected response (HTTP {response.status_code})")
+        error = body.get("error")
+        if error or body.get("status") == "failed":
+            raise SourceError(f"query failed: {_first_line(error) or 'unknown error'}")
+        if response.status_code >= 400:
+            raise SourceError(f"Metabase returned HTTP {response.status_code}")
+        data = body.get("data") or {}
+        names = [c.get("name") for c in data.get("cols") or []]
+        return [dict(zip(names, row, strict=False)) for row in data.get("rows") or []]
+
+    def list_databases(self) -> list[dict]:
+        try:
+            response = self._client.get("/api/database")
+            body = response.json()
+        except (httpx.HTTPError, ValueError):
+            return []
+        items = body.get("data", body) if isinstance(body, dict) else body
+        return [{"id": d.get("id"), "name": d.get("name"), "engine": d.get("engine")}
+                for d in items or [] if isinstance(d, dict)]
+
+    def close(self) -> None:
+        self._client.close()
+
+
+def _first_line(error) -> str:
+    text = error if isinstance(error, str) else str(error or "")
+    text = text.strip()
+    return text.splitlines()[0] if text else ""

@@ -1,0 +1,176 @@
+import os
+import re
+import tomllib
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import tomli_w
+
+ENV_SECRETS = {
+    "metabase_api_key": "DBREVIEW_METABASE_API_KEY",
+    "postgres_dsn": "DBREVIEW_POSTGRES_DSN",
+    "slack_token": "DBREVIEW_SLACK_TOKEN",
+    "slack_webhook_url": "DBREVIEW_SLACK_WEBHOOK_URL",
+}
+
+
+class ConfigError(Exception):
+    pass
+
+
+def default_config_path() -> Path:
+    if env := os.environ.get("DBREVIEW_CONFIG"):
+        return Path(env).expanduser()
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "dbreview" / "config.toml"
+
+
+def default_state_path() -> Path:
+    if env := os.environ.get("DBREVIEW_STATE"):
+        return Path(env).expanduser()
+    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    return base / "dbreview" / "state.db"
+
+
+@dataclass
+class ReviewSettings:
+    period_days: int = 14
+    app_roles: list[str] = field(default_factory=list)
+    min_calls: int = 1000
+    min_time_share_pct: float = 1.0
+    max_findings: int = 8
+    unused_index_min_mb: float = 10
+    unused_index_days: int = 30
+    big_table_rows: int = 100_000
+
+
+@dataclass
+class Config:
+    source_type: str = ""
+    metabase_url: str = ""
+    metabase_api_key: str = ""
+    metabase_database_id: int = 0
+    postgres_dsn: str = ""
+    slack_method: str = ""
+    slack_token: str = ""
+    slack_channel: str = ""
+    slack_webhook_url: str = ""
+    review: ReviewSettings = field(default_factory=ReviewSettings)
+
+    def secrets(self) -> list[str]:
+        return [s for s in (self.metabase_api_key, self.postgres_dsn, self.slack_token,
+                            self.slack_webhook_url, dsn_password(self.postgres_dsn)) if s]
+
+    def slack_configured(self) -> bool:
+        if self.slack_method == "bot":
+            return bool(self.slack_token and self.slack_channel)
+        if self.slack_method == "webhook":
+            return bool(self.slack_webhook_url)
+        return False
+
+
+def load_config(path: Path | None = None, *, env: dict[str, str] | None = None) -> Config:
+    env = os.environ if env is None else env
+    path = path or default_config_path()
+    raw: dict = {}
+    if path.exists():
+        try:
+            raw = tomllib.loads(path.read_text())
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(f"{path} is not valid TOML: {exc}") from None
+    source = raw.get("source", {})
+    slack = raw.get("slack", {})
+    review_raw = raw.get("review", {})
+    known = ReviewSettings.__dataclass_fields__
+    unknown = sorted(set(review_raw) - set(known))
+    if unknown:
+        raise ConfigError(f"unknown [review] settings in {path}: {', '.join(unknown)}")
+    cfg = Config(
+        source_type=source.get("type", ""),
+        metabase_url=source.get("url", ""),
+        metabase_api_key=source.get("api_key", ""),
+        metabase_database_id=int(source.get("database_id", 0) or 0),
+        postgres_dsn=source.get("dsn", ""),
+        slack_method=slack.get("method", ""),
+        slack_token=slack.get("token", ""),
+        slack_channel=slack.get("channel", ""),
+        slack_webhook_url=slack.get("webhook_url", ""),
+        review=ReviewSettings(**review_raw),
+    )
+    for attr, var in ENV_SECRETS.items():
+        if env.get(var):
+            setattr(cfg, attr, env[var])
+    if not cfg.source_type:
+        if cfg.postgres_dsn:
+            cfg.source_type = "postgres"
+        elif cfg.metabase_url and cfg.metabase_api_key:
+            cfg.source_type = "metabase"
+    if not cfg.slack_method:
+        if cfg.slack_token and cfg.slack_channel:
+            cfg.slack_method = "bot"
+        elif cfg.slack_webhook_url:
+            cfg.slack_method = "webhook"
+    return cfg
+
+
+def to_toml(cfg: Config, *, include_secrets: bool = True) -> str:
+    def keep(value):
+        return value if include_secrets else ""
+
+    source: dict = {"type": cfg.source_type}
+    if cfg.source_type == "metabase":
+        source |= {"url": cfg.metabase_url, "database_id": cfg.metabase_database_id,
+                   "api_key": keep(cfg.metabase_api_key)}
+    elif cfg.source_type == "postgres":
+        source |= {"dsn": keep(cfg.postgres_dsn)}
+    slack: dict = {"method": cfg.slack_method}
+    if cfg.slack_method == "bot":
+        slack |= {"token": keep(cfg.slack_token), "channel": cfg.slack_channel}
+    elif cfg.slack_method == "webhook":
+        slack |= {"webhook_url": keep(cfg.slack_webhook_url)}
+    doc = {"source": _drop_empty(source), "slack": _drop_empty(slack), "review": asdict(cfg.review)}
+    return tomli_w.dumps(doc)
+
+
+def save_config(cfg: Config, path: Path | None = None) -> Path:
+    path = path or default_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(to_toml(cfg))
+    os.chmod(path, 0o600)
+    return path
+
+
+def _drop_empty(d: dict) -> dict:
+    return {k: v for k, v in d.items() if v not in ("", None)}
+
+
+def dsn_password(dsn: str) -> str:
+    if not dsn:
+        return ""
+    if m := re.match(r"^[a-z]+://[^:/@]*:([^@]*)@", dsn):
+        return m.group(1)
+    if m := re.search(r"\bpassword\s*=\s*('(?:[^'\\]|\\.)*'|\S+)", dsn):
+        return m.group(1).strip("'")
+    return ""
+
+
+def mask(secret: str) -> str:
+    if not secret:
+        return "(not set)"
+    if len(secret) <= 12:
+        return "****"
+    return f"{secret[:4]}…{secret[-4:]}"
+
+
+def mask_dsn(dsn: str) -> str:
+    dsn = re.sub(r"^([a-z]+://[^:/@]*:)[^@]*@", r"\1****@", dsn)
+    return re.sub(r"\b(password\s*=\s*)('(?:[^'\\]|\\.)*'|\S+)", r"\1****", dsn)
+
+
+def redact(text: str, secrets: list[str]) -> str:
+    for secret in sorted(set(secrets), key=len, reverse=True):
+        if secret and len(secret) >= 4:
+            text = text.replace(secret, "****")
+    return text

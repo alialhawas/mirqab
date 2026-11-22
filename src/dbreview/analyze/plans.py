@@ -1,0 +1,392 @@
+import json
+import re
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+
+import sqlglot
+from sqlglot import exp
+
+from dbreview.sqllex import mask_sql, split_comments
+
+SCAN_TYPES = {"Seq Scan", "Index Scan", "Index Only Scan", "Bitmap Heap Scan", "Tid Scan", "Tid Range Scan"}
+SUBTREE_RELATIONSHIPS = {"SubPlan", "InitPlan"}
+PASS_THROUGH = {"Gather Merge", "Gather", "Result", "Subquery Scan", "Unique"}
+
+_PARAM = re.compile(r"\$(\d+)")
+_QUOTED = re.compile(r'"((?:[^"]|"")+)"')
+_BARE = re.compile(r"(?<![\w$'.\"])([a-z_][a-z0-9_]*)(?![\w$'\"(])")
+_SQL_WORDS = {"and", "or", "not", "is", "null", "true", "false", "any", "all", "in", "like", "ilike", "text",
+              "integer", "bigint", "uuid", "boolean", "numeric", "timestamp", "with", "without", "time",
+              "zone", "date", "interval", "character", "varying", "hashed", "subplan", "initplan", "array",
+              "between", "distinct", "from", "jsonb", "json", "smallint", "double", "precision", "real",
+              "bpchar", "name", "oid", "regclass", "now", "current_timestamp", "lower", "upper", "coalesce",
+              "case", "when", "then", "else", "end", "some", "similar", "to", "collate", "escape", "row"}
+
+
+@dataclass
+class PlanNode:
+    data: dict
+    parent: "PlanNode | None" = None
+    children: list["PlanNode"] = field(default_factory=list)
+
+    @property
+    def type(self) -> str:
+        return self.data.get("Node Type", "")
+
+    @property
+    def relation(self) -> str | None:
+        return self.data.get("Relation Name")
+
+    @property
+    def relationship(self) -> str:
+        return self.data.get("Parent Relationship", "")
+
+    def walk(self) -> Iterator["PlanNode"]:
+        yield self
+        for child in self.children:
+            yield from child.walk()
+
+
+def normalize_plan(value) -> dict | None:
+    """Accept EXPLAIN (FORMAT JSON) output as a parsed list, a JSON string, or a one-row result."""
+    if isinstance(value, list) and value and isinstance(value[0], dict) and "QUERY PLAN" in value[0]:
+        value = value[0]["QUERY PLAN"]
+    if isinstance(value, list) and value and isinstance(value[0], dict) and len(value[0]) == 1 \
+            and "Plan" not in value[0]:
+        value = next(iter(value[0].values()))
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode()
+    if isinstance(value, str):
+        value = json.loads(value)
+    if isinstance(value, list):
+        value = value[0] if value else None
+    if isinstance(value, dict) and "Plan" in value:
+        return value["Plan"]
+    if isinstance(value, dict) and "Node Type" in value:
+        return value
+    return None
+
+
+def build_tree(plan: dict, parent: PlanNode | None = None) -> PlanNode:
+    node = PlanNode(plan, parent)
+    node.children = [build_tree(child, node) for child in plan.get("Plans", []) or []]
+    return node
+
+
+def strip_qualifier(cond: str) -> str:
+    return re.sub(r'(?<![\w"])(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z_0-9]*)\.(?="|[A-Za-z_])', "", cond)
+
+
+_CAST = re.compile(
+    r"::(?:timestamp(?:\(\d\))? with(?:out)? time zone|time with(?:out)? time zone|character varying"
+    r"|double precision|bit varying|\"(?:[^\"]|\"\")+\"|[a-z_][a-z0-9_]*)(?:\(\d+(?:,\d+)?\))?(?:\[\])?"
+)
+_ATOM_IN_PARENS = re.compile(
+    r"(?<!ANY )(?<!ALL )(?<!IN )\((\"(?:[^\"]|\"\")+\"|\$\d+|[A-Za-z_][\w.]*|'(?:[^']|'')*')\)"
+)
+
+
+def pretty_condition(cond: str) -> str:
+    text = _CAST.sub("", cond)
+    previous = None
+    while previous != text:
+        previous = text
+        text = _ATOM_IN_PARENS.sub(r"\1", text)
+    while text.startswith("(") and text.endswith(")") and _balanced(text[1:-1]):
+        text = text[1:-1]
+    return text
+
+
+def _balanced(text: str) -> bool:
+    depth = 0
+    for ch in mask_sql(text):
+        depth += (ch == "(") - (ch == ")")
+        if depth < 0:
+            return False
+    return depth == 0
+
+
+def signature(node: PlanNode) -> tuple:
+    d = node.data
+    return (node.relation, strip_qualifier(d.get("Index Cond") or d.get("Recheck Cond") or ""),
+            strip_qualifier(d.get("Filter") or ""))
+
+
+def index_conditions(node: PlanNode) -> list[str]:
+    conds = []
+    if node.data.get("Index Cond"):
+        conds.append(node.data["Index Cond"])
+    if node.type == "Bitmap Heap Scan":
+        for child in node.walk():
+            if child is not node and child.type == "Bitmap Index Scan" and child.data.get("Index Cond"):
+                conds.append(child.data["Index Cond"])
+        if not conds and node.data.get("Recheck Cond"):
+            conds.append(node.data["Recheck Cond"])
+    return conds
+
+
+def index_names(node: PlanNode) -> list[str]:
+    return [n.data["Index Name"] for n in node.walk() if n.data.get("Index Name")]
+
+
+@dataclass
+class Condition:
+    columns: list[str]
+    equality_columns: list[str]
+    simple: bool
+    predicate_sql: str | None
+
+
+def _parse_condition(text: str):
+    prepared = _PARAM.sub(lambda m: f" :p{m.group(1)} ", text)
+    try:
+        return sqlglot.parse_one(prepared, read="postgres")
+    except Exception:
+        return None
+
+
+def _column_name(node: exp.Expression) -> str | None:
+    while isinstance(node, (exp.Paren, exp.Cast)):
+        node = node.this
+    if isinstance(node, exp.Column) and isinstance(node.this, exp.Identifier):
+        ident = node.this
+        return ident.this if ident.quoted else ident.this.lower()
+    return None
+
+
+def _is_constant(node: exp.Expression) -> bool:
+    while isinstance(node, (exp.Paren, exp.Cast)):
+        node = node.this
+    if isinstance(node, exp.Neg):
+        node = node.this
+    return isinstance(node, (exp.Literal, exp.Boolean))
+
+
+def _conjuncts(node: exp.Expression) -> list[exp.Expression]:
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.And):
+        return _conjuncts(node.left) + _conjuncts(node.right)
+    return [node]
+
+
+def _simple_predicate(node: exp.Expression) -> bool:
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.Not):
+        inner = node.this
+        while isinstance(inner, exp.Paren):
+            inner = inner.this
+        return _column_name(inner) is not None or (isinstance(inner, exp.Is) and _simple_predicate(inner))
+    if _column_name(node) is not None:
+        return True
+    if isinstance(node, exp.Is):
+        return _column_name(node.this) is not None and isinstance(node.expression, (exp.Null, exp.Boolean))
+    if isinstance(node, (exp.EQ, exp.NEQ)):
+        return (_column_name(node.left) is not None and _is_constant(node.right)) or \
+               (_column_name(node.right) is not None and _is_constant(node.left))
+    return False
+
+
+def _clean_for_index(node: exp.Expression) -> exp.Expression:
+    def transform(n: exp.Expression) -> exp.Expression:
+        if isinstance(n, exp.Column) and n.table:
+            return exp.Column(this=n.this.copy())
+        if isinstance(n, exp.Cast) and n.to.this in (exp.DataType.Type.TEXT, exp.DataType.Type.VARCHAR):
+            return n.this.copy()
+        if isinstance(n, exp.Paren) and isinstance(n.this, (exp.Column, exp.Literal, exp.Paren)):
+            return n.this.copy()
+        return n
+
+    result = node.copy()
+    for _ in range(6):
+        before = result.sql(dialect="postgres")
+        result = result.transform(transform)
+        if result.sql(dialect="postgres") == before:
+            break
+    return result
+
+
+def _quote_ident(name: str) -> str:
+    if re.fullmatch(r"[a-z_][a-z0-9_]*", name) and name not in _SQL_WORDS:
+        return name
+    return '"' + name.replace('"', '""') + '"'
+
+
+def parse_condition(text: str | None) -> Condition:
+    if not text:
+        return Condition([], [], True, None)
+    tree = _parse_condition(text)
+    if tree is None:
+        cols = _regex_columns(text)
+        return Condition(cols, [], False, None)
+    columns: list[str] = []
+    for col in tree.find_all(exp.Column):
+        name = _column_name(col)
+        if name and name not in columns:
+            columns.append(name)
+    equality: list[str] = []
+    for eq in tree.find_all(exp.EQ):
+        for side, other in ((eq.left, eq.right), (eq.right, eq.left)):
+            name = _column_name(side)
+            if name and _column_name(other) is None and name not in equality:
+                equality.append(name)
+    parts = _conjuncts(tree)
+    simple = all(_simple_predicate(p) for p in parts)
+    predicate = None
+    if simple:
+        rendered = [_clean_for_index(p).sql(dialect="postgres") for p in parts]
+        predicate = " AND ".join(rendered)
+        predicate = re.sub(r"^\((.*)\)$", r"\1", predicate) if len(parts) == 1 else predicate
+    return Condition(columns, equality, simple, predicate)
+
+
+def _regex_columns(text: str) -> list[str]:
+    cleaned = strip_qualifier(mask_sql(text, identifiers=False, comments=False))
+    cols: list[str] = []
+    for m in _QUOTED.finditer(cleaned):
+        name = m.group(1).replace('""', '"')
+        if name not in cols:
+            cols.append(name)
+    for m in _BARE.finditer(_QUOTED.sub(" ", cleaned)):
+        name = m.group(1)
+        if name in _SQL_WORDS or name in cols or re.fullmatch(r"p\d+", name):
+            continue
+        cols.append(name)
+    return cols
+
+
+def ordered_columns(*conds: Condition) -> list[str]:
+    out: list[str] = []
+    for cond in conds:
+        for name in cond.equality_columns:
+            if name not in out:
+                out.append(name)
+    for cond in conds:
+        for name in cond.columns:
+            if name not in out:
+                out.append(name)
+    return out
+
+
+def candidate_index_sql(table: str, columns: list[str], predicate: str | None = None) -> str:
+    base = table.rsplit(".", 1)[-1]
+    suffix = "partial" if predicate else "idx"
+    name = "_".join([base, *columns, suffix])
+    if len(name) > 63:
+        name = name[:63]
+    qualified = ".".join(_quote_ident(p) for p in table.split("."))
+    cols = ", ".join(_quote_ident(c) for c in columns)
+    sql = f"CREATE INDEX CONCURRENTLY {_quote_ident(name)} ON {qualified} ({cols})"
+    if predicate:
+        sql += f" WHERE {predicate}"
+    return sql + ";"
+
+
+def subtree_roots(root: PlanNode) -> list[PlanNode]:
+    roots = []
+    for node in root.walk():
+        if node is root:
+            continue
+        if node.relationship in SUBTREE_RELATIONSHIPS:
+            roots.append(node)
+        elif node.relationship == "Inner" and node.parent is not None and node.parent.type == "Nested Loop" \
+                and node.type not in SCAN_TYPES and node.type not in ("Bitmap Index Scan", "Materialize",
+                                                                      "Memoize", "Hash"):
+            roots.append(node)
+    return roots
+
+
+def repeated_lookups(root: PlanNode) -> tuple[int, tuple] | None:
+    roots = subtree_roots(root)
+    if len(roots) < 2:
+        return None
+    root_ids = {id(r) for r in roots}
+    counts: dict[tuple, set[int]] = {}
+    for sub in roots:
+        stack = list(sub.children) + [sub]
+        while stack:
+            node = stack.pop()
+            if node is not sub and id(node) in root_ids:
+                continue
+            stack.extend(node.children)
+            if node.type in SCAN_TYPES and node.relation:
+                sig = signature(node)
+                if sig[1] or sig[2]:
+                    counts.setdefault(sig, set()).add(id(sub))
+    best = max(counts.items(), key=lambda kv: len(kv[1]), default=None)
+    if best and len(best[1]) >= 2:
+        return len(best[1]), best[0]
+    return None
+
+
+def limit_sorts(root: PlanNode) -> list[tuple[PlanNode, PlanNode]]:
+    found = []
+    for node in root.walk():
+        if node.type != "Limit":
+            continue
+        child = node.children[0] if node.children else None
+        while child is not None and child.type in PASS_THROUGH and child.children:
+            child = child.children[0]
+        if child is not None and child.type == "Sort":
+            found.append((node, child))
+    return found
+
+
+def rewrite_as_select(sql: str) -> str | None:
+    """Turn a simple UPDATE/DELETE into a SELECT with the same scan, for readers without write privileges."""
+    _, body, _ = split_comments(sql)
+    masked = mask_sql(body)
+    depth0 = _depth_zero_keywords(masked)
+    words = [w for _, w in depth0]
+    if not words or words[0] not in ("UPDATE", "DELETE"):
+        return None
+    pos = {w: p for p, w in reversed(depth0)}
+
+    def section(start_kw: str, end_kws: tuple[str, ...]) -> str | None:
+        if start_kw not in pos:
+            return None
+        start = pos[start_kw] + len(start_kw)
+        ends = [pos[k] for k in end_kws if k in pos and pos[k] > start]
+        return body[start:min(ends) if ends else len(body)].strip().rstrip(";").strip()
+
+    if words[0] == "UPDATE":
+        target = section("UPDATE", ("SET",))
+        extra = section("FROM", ("WHERE", "RETURNING")) if "FROM" in pos and pos["FROM"] > pos.get("SET", 0) \
+            else None
+    else:
+        if "FROM" not in pos:
+            return None
+        target = section("FROM", ("USING", "WHERE", "RETURNING"))
+        extra = section("USING", ("WHERE", "RETURNING"))
+    where = section("WHERE", ("RETURNING",))
+    if not target or (where and re.match(r"CURRENT\s+OF\b", where, re.I)):
+        return None
+    sql_out = f"SELECT 1 FROM {target}" + (f", {extra}" if extra else "") + (f" WHERE {where}" if where else "")
+    return renumber_params(sql_out)
+
+
+def _depth_zero_keywords(masked: str) -> list[tuple[int, str]]:
+    found, depth = [], 0
+    for m in re.finditer(r"[()]|\b(UPDATE|DELETE|SET|FROM|USING|WHERE|RETURNING|WITH)\b", masked, re.I):
+        tok = m.group(0)
+        if tok == "(":
+            depth += 1
+        elif tok == ")":
+            depth -= 1
+        elif depth == 0:
+            found.append((m.start(), tok.upper()))
+    return found
+
+
+def renumber_params(sql: str) -> str:
+    mapping: dict[str, int] = {}
+    masked = mask_sql(sql)
+    out, last = [], 0
+    for m in _PARAM.finditer(masked):
+        new = mapping.setdefault(m.group(1), len(mapping) + 1)
+        out.append(sql[last:m.start()])
+        out.append(f"${new}")
+        last = m.end()
+    out.append(sql[last:])
+    return "".join(out)

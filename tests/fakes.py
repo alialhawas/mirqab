@@ -102,6 +102,11 @@ PRESENCE_INSERT = ('INSERT INTO "UserPresenceSessions" ("Id", "UserId", "Connect
                    'VALUES ($1, $2, $3, $4)')
 PRESENCE_READ = 'SELECT * FROM "UserPresenceSessions" WHERE "UserId" = $1 AND "DisconnectedAt" IS NULL'
 REPORT_HEAVY = "SELECT tenant_id, sum(amount) FROM ledger_entries WHERE created_at > $1 GROUP BY tenant_id"
+EVENTS_JOIN = ('SELECT c."Id", c."ConversationId", c."SourceId", c."Direction", c."CreationTime" '
+               'FROM "ConversationEvents" AS c INNER JOIN "Conversations" AS c0 ON c."ConversationId" = c0."Id" '
+               'AND c."WorkspaceId" = c0."WorkspaceId" WHERE c."WorkspaceId" = $1 AND c."SourceType" = $2 '
+               'AND c."ChannelId" = $3 AND c0."Status" = $4 ORDER BY c."CreationTime" DESC, c."Id" DESC '
+               'LIMIT $5 OFFSET $6')
 
 DAYS = 14
 

@@ -125,3 +125,25 @@ def test_other_database_users_in_summary_and_thread(review):
     assert "SELECT * FROM orders WHERE created_at &gt; '2026-01-01'" in detail
     assert "rdsadmin" not in detail
     assert "## Other database users" in render_markdown(review)
+
+
+def test_join_then_filter_renders_without_a_suggested_index():
+    from datetime import UTC, datetime
+
+    from fakes import EVENTS_JOIN
+
+    from mirqab.analyze.statements import Diagnosis, make_finding
+    from mirqab.models import PeriodStatement, Review
+
+    stmt = PeriodStatement("app", "9", 70_000, 2_100_000.0, 1_260_000, 822_990_000, 0, 0.0, EVENTS_JOIN, 14.0)
+    diag = Diagnosis("join_then_filter", "The plan walks ConversationEvents and, for each row, looks up its "
+                                         "Conversations row by PK_Conversations.")
+    finding = make_finding(1, stmt, diag, 40.0, [], "placeholder plan")
+    review = Review(database="db", source_name="s", server_version="17",
+                    generated_at=datetime(2026, 11, 22, tzinfo=UTC), period=None, findings=[finding])
+    markdown = render_markdown(review)
+    assert "- Diagnosis: `join_then_filter` — joins row by row, filters after the join" in markdown
+    assert "Suggested index" not in markdown and "Consequences:" not in markdown
+    detail = render_slack(review).details[0]
+    assert "_joins row by row, filters after the join_" in detail
+    assert "Suggested index" not in detail and "CREATE INDEX" not in detail

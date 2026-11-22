@@ -98,3 +98,26 @@ def test_other_database_users():
     assert line.startswith("SELECT region, sum(total) FROM orders GROUP BY 1 ")
     assert "… — 10 calls, mean 120.0 s, 900,000 blocks per call" in line
     assert len(line.split(" — ")[0]) == 121
+
+
+def test_other_users_skip_session_statements_and_tiny_ones():
+    from mirqab.analyze.statements import other_users
+
+    period = [
+        ps("app", "a1", 100_000, 1_000_000.0),
+        ps("analyst", "h1", 4, 400_000.0, "SELECT * FROM orders o JOIN order_items i ON i.order_id = o.id"),
+        ps("analyst", "b1", 2, 60_000.0, "BEGIN"),
+        ps("analyst", "c1", 2, 50_000.0, "/* tool */ COMMIT"),
+        ps("analyst", "s1", 2, 40_000.0, "START TRANSACTION READ ONLY"),
+        ps("analyst", "s2", 9, 30_000.0, "SET search_path = public"),
+        ps("analyst", "m1", 3, 20_000.0, "SELECT count(*) FROM events"),
+        ps("analyst", "t1", 50, 3_000.0, "SELECT 1"),
+    ]
+    roles = preselect_roles(role_overview(period, min_calls=1000))
+    users = other_users(period, roles, ["app"], reader="mirqab")
+    assert [u.rolname for u in users] == ["analyst"]
+    u = users[0]
+    role_ms = 400_000 + 60_000 + 50_000 + 40_000 + 30_000 + 20_000 + 3_000
+    assert round(u.hours * 3_600_000) == role_ms
+    assert round(u.share_pct, 6) == round(100 * role_ms / (role_ms + 1_000_000), 6)
+    assert [s.queryid for s in u.heaviest] == ["h1", "m1"]

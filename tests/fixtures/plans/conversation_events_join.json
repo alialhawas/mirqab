@@ -1,0 +1,104 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Limit",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Startup Cost": 1.02,
+      "Total Cost": 141.72,
+      "Plan Rows": 1,
+      "Plan Width": 24,
+      "Plans": [
+        {
+          "Node Type": "Result",
+          "Parent Relationship": "InitPlan",
+          "Subplan Name": "InitPlan 1",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 0.00,
+          "Total Cost": 0.01,
+          "Plan Rows": 1,
+          "Plan Width": 16
+        },
+        {
+          "Node Type": "Result",
+          "Parent Relationship": "InitPlan",
+          "Subplan Name": "InitPlan 2",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 0.00,
+          "Total Cost": 0.01,
+          "Plan Rows": 1,
+          "Plan Width": 32
+        },
+        {
+          "Node Type": "Result",
+          "Parent Relationship": "InitPlan",
+          "Subplan Name": "InitPlan 3",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 0.00,
+          "Total Cost": 0.01,
+          "Plan Rows": 1,
+          "Plan Width": 16
+        },
+        {
+          "Node Type": "Result",
+          "Parent Relationship": "InitPlan",
+          "Subplan Name": "InitPlan 4",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 0.00,
+          "Total Cost": 0.01,
+          "Plan Rows": 1,
+          "Plan Width": 32
+        },
+        {
+          "Node Type": "Nested Loop",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Join Type": "Inner",
+          "Startup Cost": 0.98,
+          "Total Cost": 141.68,
+          "Plan Rows": 1,
+          "Plan Width": 24,
+          "Inner Unique": true,
+          "Plans": [
+            {
+              "Node Type": "Index Scan",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Scan Direction": "Backward",
+              "Index Name": "IX_ConversationEvents_Channel_SourceType_Timeline",
+              "Relation Name": "ConversationEvents",
+              "Alias": "c",
+              "Startup Cost": 0.55,
+              "Total Cost": 48.74,
+              "Plan Rows": 11,
+              "Plan Width": 56,
+              "Index Cond": "((\"WorkspaceId\" = (InitPlan 1).col1) AND (\"ChannelId\" = (InitPlan 3).col1) AND (\"SourceType\" = (InitPlan 2).col1))"
+            },
+            {
+              "Node Type": "Index Scan",
+              "Parent Relationship": "Inner",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Scan Direction": "Forward",
+              "Index Name": "PK_Conversations",
+              "Relation Name": "Conversations",
+              "Alias": "c0",
+              "Startup Cost": 0.42,
+              "Total Cost": 8.45,
+              "Plan Rows": 1,
+              "Plan Width": 32,
+              "Index Cond": "(\"Id\" = c.\"ConversationId\")",
+              "Filter": "((\"WorkspaceId\" = (InitPlan 1).col1) AND (\"Status\" = (InitPlan 4).col1))"
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

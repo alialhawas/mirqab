@@ -88,6 +88,7 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
     index_list = collect.indexes(source, info)
     fk_list = collect.foreign_keys(source)
     tindex = S.TableIndex(table_list)
+    index_by_name = {ix.name: ix for ix in index_list}
     index_counts: dict[int, int] = {}
     for ix in index_list:
         index_counts[ix.table_id] = index_counts.get(ix.table_id, 0) + 1
@@ -107,7 +108,7 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
         if plan.plan is None:
             plan_failures += 1
         kind = analyze_sql(stmt.query).kind
-        diag = S.diagnose(stmt, kind, plan, tindex, settings)
+        diag = S.diagnose(stmt, kind, plan, tindex, settings, index_by_name)
         flags = S.secondary_flags(stmt, diag.code, info.track_io_timing)
         finding = S.make_finding(rank, stmt, diag, share_of(stmt), flags, _plan_note(plan))
         if plan.plan is not None:

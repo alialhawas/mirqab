@@ -62,3 +62,36 @@ def test_toml_without_secrets():
                  slack_token="xoxb-secret", slack_channel="C1")
     text = to_toml(cfg, include_secrets=False)
     assert "pw@" not in text and "xoxb" not in text and 'channel = "C1"' in text
+
+
+def test_llm_settings_round_trip_and_env_key(tmp_path):
+    cfg = Config(source_type="postgres", postgres_dsn="postgresql://u:pw@db/app", llm_provider="openai",
+                 llm_model="local-model", llm_base_url="http://llm.local/v1", llm_api_key="sk-local-123456789")
+    path = save_config(cfg, tmp_path / "c.toml")
+    assert load_config(path, env={}) == cfg
+    loaded = load_config(path, env={"MIRQAB_LLM_API_KEY": "sk-from-env-987654321"})
+    assert loaded.llm_api_key == "sk-from-env-987654321"
+    assert "sk-from-env-987654321" in loaded.secrets()
+    assert "sk-local" not in to_toml(cfg, include_secrets=False)
+
+
+def test_llm_none_is_stored_and_disabled(tmp_path):
+    path = save_config(Config(source_type="postgres", llm_provider="none"), tmp_path / "c.toml")
+    assert '[llm]\nprovider = "none"' in path.read_text()
+    cfg = load_config(path, env={})
+    assert cfg.llm_provider == "none" and not cfg.llm_enabled()
+    assert not load_config(tmp_path / "missing.toml", env={}).llm_enabled()
+
+
+def test_unknown_llm_provider_is_an_error(tmp_path):
+    path = tmp_path / "c.toml"
+    path.write_text('[llm]\nprovider = "gemini"\n')
+    with pytest.raises(ConfigError, match="provider"):
+        load_config(path, env={})
+
+
+def test_build_dsn_encodes_every_part():
+    from mirqab.sources.postgres import build_dsn
+
+    assert build_dsn("db", 5432, "my db", "reader", "p@ss:w/rd") == "postgresql://reader:p%40ss%3Aw%2Frd@db:5432/my%20db"
+    assert build_dsn("::1", 5432, "app", "u", "") == "postgresql://u@[::1]:5432/app"

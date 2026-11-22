@@ -5,8 +5,11 @@ from mirqab.analyze.indexes import UNUSED_CAUTION
 from mirqab.models import Finding, Review
 from mirqab.report_markdown import (
     CANDIDATE_LABEL,
+    LLM_LABEL,
     consequences_lines,
     evidence,
+    llm_footer,
+    llm_lines,
     other_statement_line,
     other_user_summary,
     period_title,
@@ -60,6 +63,8 @@ def render_summary(review: Review) -> str:
                      "of database time.")
     else:
         lines.append("No statement passed the thresholds. Nothing to fix this period.")
+    if review.llm and review.llm.overview:
+        lines += ["", esc(review.llm.overview)]
     lines.append("")
     for f in review.findings:
         lines.append(f"{f.rank}. {_label(f)} — {fmt.calls_rate(f.statement.calls, f.statement.days)} — "
@@ -76,6 +81,8 @@ def render_summary(review: Review) -> str:
         lines.append(esc(others))
     lines.append("")
     lines.append(f"_{esc(rules_footer(review))}_")
+    if footer := llm_footer(review):
+        lines.append(f"_{esc(footer)}_")
     return "\n".join(lines)
 
 
@@ -90,9 +97,11 @@ def rules_footer(review: Review) -> str:
     return " ".join(parts)
 
 
-def render_finding(f: Finding) -> str:
-    lines = [f"*{f.rank}. {esc(f.label)}*", f"_{esc(f.headline)}_", "",
-             f"*Why it is slow:* {esc(f.explanation)}", f"*Evidence:* {esc(' · '.join(evidence(f)))}"]
+def render_finding(f: Finding, review: Review | None = None) -> str:
+    lines = [f"*{f.rank}. {esc(f.label)}*", f"_{esc(f.headline)}_", ""]
+    if review is not None and (plain := llm_lines(review, f)):
+        lines += [f"*{LLM_LABEL}:*", *(f"• *{label}:* {esc(text)}" for label, text in plain), ""]
+    lines += [f"*Why it is slow:* {esc(f.explanation)}", f"*Evidence:* {esc(' · '.join(evidence(f)))}"]
     for flag in f.flags:
         lines.append(f"*Also:* {esc(flag)}")
     if f.plan_note:
@@ -151,7 +160,7 @@ def render_slack(review: Review) -> SlackReport:
     report = SlackReport(render_summary(review))
     if review.stopped:
         return report
-    report.details = [render_finding(f) for f in review.findings]
+    report.details = [render_finding(f, review) for f in review.findings]
     if others := render_other_users(review):
         report.details.append(others)
     if hygiene := render_hygiene(review):

@@ -7,6 +7,22 @@ from mirqab.models import Consequences, Finding, Review
 from mirqab.sqllex import split_comments
 
 CANDIDATE_LABEL = "candidate — test before applying"
+LLM_LABEL = "In plain words"
+LLM_FIELDS = (("What it does", "what_it_does"), ("Why it costs time", "why_slow"), ("What to try", "what_to_try"),
+              ("Watch out", "watch_out"))
+
+
+def llm_footer(review: Review) -> str:
+    if review.llm is None:
+        return ""
+    return f"Explanations written by {review.llm.model} from the measurements shown. Verify before acting."
+
+
+def llm_lines(review: Review, f: Finding) -> list[tuple[str, str]]:
+    if review.llm is None or f.rank not in review.llm.findings:
+        return []
+    text = review.llm.findings[f.rank]
+    return [(label, getattr(text, attr)) for label, attr in LLM_FIELDS]
 
 
 def period_title(review: Review) -> str:
@@ -60,6 +76,8 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
         return "\n".join(out)
     for note in review.notes:
         out.append(f"- Note: {note}")
+    if review.llm and review.llm.overview:
+        out += ["", "## Overview", "", review.llm.overview]
     out += ["", "## Summary", ""]
     if review.findings:
         verb = "covers" if len(review.findings) == 1 else "cover"
@@ -75,6 +93,8 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
     out += ["", "## Findings", ""]
     for f in review.findings:
         out += [f"### {f.rank}. {f.label}", ""]
+        if plain := llm_lines(review, f):
+            out += [f"**{LLM_LABEL}:**", ""] + [f"- {label}: {text}" for label, text in plain] + [""]
         out.append(f"- Diagnosis: `{f.diagnosis}` — {f.headline}")
         out.append(f"- Role: `{f.statement.rolname}`, queryid `{f.statement.queryid}`")
         out.append(f"- Tables: {', '.join(f.tables) or 'unknown'}")
@@ -92,6 +112,8 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
             out += ["Consequences:", ""] + [f"- {line}" if not line.startswith("  ") else line
                                             for line in consequences_lines(f.consequences)] + [""]
         out += ["Statement:", "", "```sql", f.statement.query.strip(), "```", ""]
+    if footer := llm_footer(review):
+        out += [f"_{footer}_", ""]
     out += _other_users(review)
     out += _hygiene(review)
     out += _scope(review)

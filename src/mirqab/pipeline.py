@@ -6,7 +6,7 @@ from mirqab.analyze import statements as S
 from mirqab.analyze.plans import build_tree, plan_shape
 from mirqab.analyze.sqltext import analyze_sql
 from mirqab.config import Config, ReviewSettings
-from mirqab.models import Review, ServerInfo, Snapshot, StatementStat
+from mirqab.models import IndexInfo, Review, ServerInfo, Snapshot, StatementStat, TableFact
 from mirqab.sources.base import Source, SourceError
 from mirqab.state import StateStore, compute_period, pick_baseline
 
@@ -90,8 +90,10 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
     tindex = S.TableIndex(table_list)
     index_by_name = {ix.name: ix for ix in index_list}
     index_counts: dict[int, int] = {}
+    indexes_by_table: dict[int, list[IndexInfo]] = {}
     for ix in index_list:
         index_counts[ix.table_id] = index_counts.get(ix.table_id, 0) + 1
+        indexes_by_table.setdefault(ix.table_id, []).append(ix)
 
     def share_of(stmt) -> float:
         return 100 * stmt.total_exec_time / scope.total_ms if scope.total_ms else 0.0
@@ -120,7 +122,11 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
                                                             scope, app_statements, share_of)
         for name in finding.tables:
             t = tindex.get(name)
-            if t is not None and t not in referenced:
+            if t is None:
+                continue
+            finding.table_facts.append(TableFact(t.qualified, t.reltuples, t.total_bytes,
+                                                 [describe_index(ix) for ix in indexes_by_table.get(t.relid, [])]))
+            if t not in referenced:
                 referenced.append(t)
         review.findings.append(finding)
     if scope.candidates and not collect.uses_generic_plan(source, info):
@@ -134,6 +140,21 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
     review.hygiene = hygiene_rules.build_hygiene(index_list, table_list, fk_list, settings,
                                                  review.generated_at, info.has_last_idx_scan, referenced)
     return review
+
+
+def describe_index(ix: IndexInfo) -> str:
+    text = f"{ix.name} ({', '.join(ix.columns)})"
+    if ix.is_primary:
+        text += " primary key"
+    elif ix.is_unique:
+        text += " unique"
+    if ix.method != "btree":
+        text += f" {ix.method}"
+    if ix.predicate:
+        text += f" where {ix.predicate}"
+    if not ix.is_valid:
+        text += " invalid"
+    return text
 
 
 def _plan_note(plan) -> str:

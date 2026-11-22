@@ -1,6 +1,6 @@
 [project]
 name = "mirqab"
-version = "0.1.0"
+version = "0.2.0"
 description = "Periodic, read-only PostgreSQL performance review posted to Slack"
 readme = "README.md"
 license = "MIT"
@@ -13,6 +13,7 @@ classifiers = [
     "Environment :: Console",
 ]
 dependencies = [
+    "anthropic>=2.12.0",
     "httpx>=0.28.1",
     "psycopg[binary]>=3.3.9",
     "rich>=15.0.0",

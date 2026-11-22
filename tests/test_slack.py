@@ -147,3 +147,61 @@ def test_join_then_filter_renders_without_a_suggested_index():
     detail = render_slack(review).details[0]
     assert "_joins row by row, filters after the join_" in detail
     assert "Suggested index" not in detail and "CREATE INDEX" not in detail
+
+
+def test_create_app_link_has_only_chat_write():
+    from urllib.parse import parse_qs, urlparse
+
+    from mirqab.slack import app_manifest, create_app_url
+
+    url = create_app_url()
+    parsed = urlparse(url)
+    assert url.startswith("https://api.slack.com/apps?new_app=1&manifest_json=")
+    manifest = json.loads(parse_qs(parsed.query)["manifest_json"][0])
+    assert manifest == app_manifest()
+    assert manifest["display_information"]["name"] == "Mirqab"
+    assert manifest["features"]["bot_user"]["display_name"] == "Mirqab"
+    assert manifest["oauth_config"]["scopes"] == {"bot": ["chat:write"]}
+    assert manifest["settings"]["socket_mode_enabled"] is False
+    assert " " not in url and "{" not in url
+
+
+def auth_test_transport(body, scopes="chat:write"):
+    def handler(request):
+        assert request.url.path == "/api/auth.test"
+        assert request.headers["Authorization"] == f"Bearer {TOKEN}"
+        return httpx.Response(200, json=body, headers={"x-oauth-scopes": scopes})
+
+    return httpx.MockTransport(handler)
+
+
+def test_check_token_reports_workspace_and_bot():
+    from mirqab.slack import check_token
+
+    result = check_token(TOKEN, transport=auth_test_transport({"ok": True, "team": "Acme", "user": "mirqab"}))
+    assert (result.team, result.bot, result.scopes, result.warnings) == ("Acme", "mirqab", ["chat:write"], [])
+
+
+def test_check_token_warns_about_extra_scopes_and_user_tokens():
+    from mirqab.slack import check_token
+
+    transport = auth_test_transport({"ok": True, "team": "Acme", "user": "ali"},
+                                    "chat:write,channels:history,users:read")
+    result = check_token(TOKEN, transport=transport)
+    assert result.warnings == ["The token has 2 more scopes than Mirqab needs (channels:history, users:read). "
+                               "Mirqab only needs chat:write."]
+
+    def user_handler(request):
+        return httpx.Response(200, json={"ok": True, "team": "Acme", "user": "ali"},
+                              headers={"x-oauth-scopes": "chat:write"})
+
+    result = check_token("xoxp-1111-2222-USERTOKEN", transport=httpx.MockTransport(user_handler))
+    assert result.warnings and "user token (xoxp-)" in result.warnings[0]
+
+
+def test_check_token_rejected():
+    from mirqab.slack import check_token
+
+    with pytest.raises(SlackError, match="invalid_auth") as exc:
+        check_token(TOKEN, transport=auth_test_transport({"ok": False, "error": "invalid_auth"}))
+    assert TOKEN not in str(exc.value)

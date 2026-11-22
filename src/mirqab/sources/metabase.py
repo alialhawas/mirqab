@@ -9,6 +9,9 @@ _BIND_MARKER = re.compile(r"(?<![\w$])\$\d")
 
 METABASE_MAX_ROWS = 2000
 
+ADMIN_KEY_PROBLEM = ("The Metabase API key belongs to the Administrators group. Create a key in a group that can "
+                     "only run native queries on this database.")
+
 
 class MetabaseSource(Source):
     max_rows = METABASE_MAX_ROWS
@@ -63,6 +66,18 @@ class MetabaseSource(Source):
         items = body.get("data", body) if isinstance(body, dict) else body
         return [{"id": d.get("id"), "name": d.get("name"), "engine": d.get("engine")}
                 for d in items or [] if isinstance(d, dict)]
+
+    def access_problems(self) -> list[str]:
+        try:
+            response = self._client.get("/api/user/current")
+            body = response.json()
+        except (httpx.HTTPError, ValueError):
+            return [f"Could not check whether the Metabase API key is an administrator: {self.base_url} "
+                    "did not answer GET /api/user/current."]
+        if response.status_code >= 400 or not isinstance(body, dict) or "is_superuser" not in body:
+            return [f"Could not check whether the Metabase API key is an administrator: GET /api/user/current "
+                    f"returned HTTP {response.status_code}."]
+        return [ADMIN_KEY_PROBLEM] if body["is_superuser"] else []
 
     def close(self) -> None:
         self._client.close()

@@ -3,7 +3,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from dbreview.sources.base import Source, SourceError
+from mirqab.sources.base import Source, SourceError
 
 PLANS = Path(__file__).parent / "fixtures" / "plans"
 NOW = datetime(2026, 11, 22, 6, 0, tzinfo=UTC)
@@ -14,7 +14,7 @@ def plan_fixture(name: str):
 
 
 class FakeSource(Source):
-    """Answers dbreview's tagged collection queries from canned rows and records every query."""
+    """Answers mirqab's tagged collection queries from canned rows and records every query."""
 
     def __init__(self, responses: dict, explains: list[tuple[str, object]] | None = None, *,
                  name: str = "fake://demo", max_rows: int | None = None):
@@ -33,7 +33,7 @@ class FakeSource(Source):
                         raise result
                     return [{"QUERY PLAN": result}]
             raise SourceError("could not determine data type of parameter $1")
-        tag = re.search(r"/\* dbreview:(\w+) \*/", sql)
+        tag = re.search(r"/\* mirqab:(\w+) \*/", sql)
         if not tag or tag.group(1) not in self.responses:
             raise SourceError(f"unexpected query: {sql[:80]}")
         rows = self.responses[tag.group(1)]
@@ -166,7 +166,7 @@ def demo_responses(now: datetime = NOW, scale: float = 1.0, stats_reset: datetim
          "table_name": "events", "referenced_table": '"Users"', "columns": json.dumps(["user_id"])},
     ]
     return {
-        "version": [{"version_num": 170002, "version": "17.2", "database": "shop", "reader": "dbreview"}],
+        "version": [{"version_num": 170002, "version": "17.2", "database": "shop", "reader": "mirqab"}],
         "settings": [{"track_io_timing": "on", "can_read_all_stats": False, "now": now,
                       "db_stats_reset": None, "postmaster_start": now - timedelta(days=90)}],
         "extension": [{"schema": "public", "version": "1.11", "has_info": True,

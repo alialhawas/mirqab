@@ -2,12 +2,12 @@ import psycopg
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 
-from dbreview.sources.base import Source, SourceError
+from mirqab.sources.base import Source, SourceError
 
 SESSION_SETTINGS = (
     "SET default_transaction_read_only = on",
     "SET statement_timeout = '60s'",
-    "SET application_name = 'dbreview'",
+    "SET application_name = 'mirqab'",
 )
 
 

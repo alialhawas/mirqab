@@ -3,10 +3,10 @@ from datetime import timedelta
 
 from fakes import NOW, index_row, table_row
 
-from dbreview.analyze.indexes import build_hygiene, covers, duplicate_indexes
-from dbreview.collect import to_list
-from dbreview.config import ReviewSettings
-from dbreview.models import ForeignKeyInfo, IndexInfo, TableInfo
+from mirqab.analyze.indexes import build_hygiene, covers, duplicate_indexes
+from mirqab.collect import to_list
+from mirqab.config import ReviewSettings
+from mirqab.models import ForeignKeyInfo, IndexInfo, TableInfo
 
 SETTINGS = ReviewSettings()
 

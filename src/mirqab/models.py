@@ -196,7 +196,7 @@ class StatementRef:
 
     @property
     def rate(self) -> str:
-        from dbreview.fmt import calls_rate
+        from mirqab.fmt import calls_rate
 
         return calls_rate(self.calls, self.days)
 

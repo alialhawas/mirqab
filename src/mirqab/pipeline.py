@@ -1,13 +1,13 @@
 from datetime import UTC, datetime
 
-from dbreview import collect, fmt
-from dbreview.analyze import indexes as hygiene_rules
-from dbreview.analyze import statements as S
-from dbreview.analyze.sqltext import analyze_sql
-from dbreview.config import Config, ReviewSettings
-from dbreview.models import Review, ServerInfo, Snapshot, StatementStat
-from dbreview.sources.base import Source, SourceError
-from dbreview.state import StateStore, compute_period, pick_baseline
+from mirqab import collect, fmt
+from mirqab.analyze import indexes as hygiene_rules
+from mirqab.analyze import statements as S
+from mirqab.analyze.sqltext import analyze_sql
+from mirqab.config import Config, ReviewSettings
+from mirqab.models import Review, ServerInfo, Snapshot, StatementStat
+from mirqab.sources.base import Source, SourceError
+from mirqab.state import StateStore, compute_period, pick_baseline
 
 PSS_HELP = ("pg_stat_statements is not installed in this database. Enable it: add pg_stat_statements to "
             "shared_preload_libraries (managed services: the parameter group / server flags), restart, "

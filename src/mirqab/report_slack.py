@@ -1,10 +1,10 @@
 from dataclasses import dataclass, field
 
-from dbreview import fmt
-from dbreview.analyze.indexes import UNUSED_CAUTION
-from dbreview.models import Finding, Review
-from dbreview.report_markdown import CANDIDATE_LABEL, consequences_lines, evidence, period_title, scans_text
-from dbreview.sqllex import split_comments
+from mirqab import fmt
+from mirqab.analyze.indexes import UNUSED_CAUTION
+from mirqab.models import Finding, Review
+from mirqab.report_markdown import CANDIDATE_LABEL, consequences_lines, evidence, period_title, scans_text
+from mirqab.sqllex import split_comments
 
 SLACK_LIMIT = 3500
 QUERY_PREVIEW = 600

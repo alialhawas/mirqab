@@ -4,12 +4,12 @@ import httpx
 import pytest
 from fakes import demo_source
 
-from dbreview.config import Config
-from dbreview.pipeline import build_review
-from dbreview.report_markdown import render_markdown
-from dbreview.report_slack import SLACK_LIMIT, SlackReport, esc, render_slack, split_message
-from dbreview.slack import BotTransport, SlackError, WebhookTransport
-from dbreview.state import StateStore
+from mirqab.config import Config
+from mirqab.pipeline import build_review
+from mirqab.report_markdown import render_markdown
+from mirqab.report_slack import SLACK_LIMIT, SlackReport, esc, render_slack, split_message
+from mirqab.slack import BotTransport, SlackError, WebhookTransport
+from mirqab.state import StateStore
 
 TOKEN = "xoxb-1111-2222-SECRETSECRET"
 WEBHOOK = "https://hooks.slack.com/services/T000/B000/SECRETSECRETSECRET"
@@ -58,9 +58,9 @@ def test_split_long_message_keeps_code_blocks_closed():
 
 def test_webhook_message_truncates_and_points_to_report():
     report = SlackReport("summary", ["detail " + "y" * 3000, "more " + "z" * 3000])
-    text = report.webhook_message("dbreview-2026-11-22.md")
+    text = report.webhook_message("mirqab-2026-11-22.md")
     assert len(text) <= SLACK_LIMIT
-    assert text.endswith("_Full report: dbreview-2026-11-22.md_")
+    assert text.endswith("_Full report: mirqab-2026-11-22.md_")
     assert "Details truncated" in text
 
 

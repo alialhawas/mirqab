@@ -6,7 +6,7 @@ from urllib.parse import unquote
 import sqlglot
 from sqlglot import exp
 
-from dbreview.sqllex import mask_sql, split_comments
+from mirqab.sqllex import mask_sql, split_comments
 
 WRITE_KINDS = {"INSERT", "UPDATE", "DELETE", "MERGE"}
 PLANNABLE_KINDS = {"SELECT", "INSERT", "UPDATE", "DELETE"}
@@ -146,7 +146,7 @@ def extract_caller(sql: str) -> str:
                 picked = [f"{k}={v}" for k, v in values.items() if k not in ("traceparent", "tracestate")]
             if picked:
                 return " ".join(picked[:3])
-    tags = [c for c in comments if c and not c.startswith("dbreview:")]
+    tags = [c for c in comments if c and not c.startswith("mirqab:")]
     return " / ".join(tags[:3])
 
 

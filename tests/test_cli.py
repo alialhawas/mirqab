@@ -4,10 +4,10 @@ import pytest
 from fakes import NOW, demo_source
 from typer.testing import CliRunner
 
-from dbreview import cli
-from dbreview.config import Config, save_config
-from dbreview.pipeline import build_review
-from dbreview.state import StateStore
+from mirqab import cli
+from mirqab.config import Config, save_config
+from mirqab.pipeline import build_review
+from mirqab.state import StateStore
 
 DSN = "postgresql://reader:hunter2hunter2@db.internal:5432/shop"
 TOKEN = "xoxb-9999-8888-TOPSECRETTOKEN"
@@ -17,8 +17,8 @@ TOKEN = "xoxb-9999-8888-TOPSECRETTOKEN"
 def env(tmp_path, monkeypatch):
     config = tmp_path / "config.toml"
     save_config(Config(source_type="postgres", slack_method="bot", slack_channel="C0123"), config)
-    monkeypatch.setenv("DBREVIEW_POSTGRES_DSN", DSN)
-    monkeypatch.setenv("DBREVIEW_SLACK_TOKEN", TOKEN)
+    monkeypatch.setenv("MIRQAB_POSTGRES_DSN", DSN)
+    monkeypatch.setenv("MIRQAB_SLACK_TOKEN", TOKEN)
     monkeypatch.setattr(cli, "make_source", lambda cfg: demo_source())
     return tmp_path, config
 
@@ -42,7 +42,7 @@ def test_run_dry_run_end_to_end(env):
 
 def test_run_without_slack_config_fails_unless_dry_run(env, monkeypatch):
     tmp, config = env
-    monkeypatch.delenv("DBREVIEW_SLACK_TOKEN")
+    monkeypatch.delenv("MIRQAB_SLACK_TOKEN")
     save_config(Config(source_type="postgres"), config)
     result = CliRunner().invoke(cli.app, ["run", "--config", str(config), "--state", str(tmp / "s.db"),
                                           "--output", str(tmp / "r.md")])
@@ -72,7 +72,7 @@ def test_schedule_prints_cron_and_workflow_without_secrets(env):
     assert result.exit_code == 0, result.output
     assert " snapshot --config " in result.output
     assert "604800" in result.output
-    assert "${{ secrets.DBREVIEW_SLACK_TOKEN }}" in result.output
+    assert "${{ secrets.MIRQAB_SLACK_TOKEN }}" in result.output
     assert TOKEN not in result.output and "hunter2" not in result.output
 
 
@@ -91,7 +91,7 @@ def test_second_review_uses_the_stored_baseline(tmp_path):
 
 def test_init_interactive_writes_config(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "make_source", lambda cfg: demo_source())
-    for var in ("DBREVIEW_POSTGRES_DSN", "DBREVIEW_SLACK_TOKEN", "DBREVIEW_CONFIG"):
+    for var in ("MIRQAB_POSTGRES_DSN", "MIRQAB_SLACK_TOKEN", "MIRQAB_CONFIG"):
         monkeypatch.delenv(var, raising=False)
     path = tmp_path / "cfg" / "config.toml"
     answers = "\n".join(["postgres", DSN, "y", "", "bot", TOKEN, "C0123", "", "7"]) + "\n"

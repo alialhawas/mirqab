@@ -1,11 +1,11 @@
 from collections import defaultdict
 from dataclasses import dataclass
 
-from dbreview import fmt
-from dbreview.analyze import plans as P
-from dbreview.analyze.sqltext import WRITE_KINDS, analyze_sql, bare_name, extract_caller, is_utility
-from dbreview.config import ReviewSettings
-from dbreview.models import (
+from mirqab import fmt
+from mirqab.analyze import plans as P
+from mirqab.analyze.sqltext import WRITE_KINDS, analyze_sql, bare_name, extract_caller, is_utility
+from mirqab.config import ReviewSettings
+from mirqab.models import (
     Consequences,
     Finding,
     PeriodStatement,

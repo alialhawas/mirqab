@@ -1,8 +1,8 @@
 from pathlib import Path
 
-from dbreview import fmt
-from dbreview.analyze.indexes import UNUSED_CAUTION
-from dbreview.models import Consequences, Finding, Review
+from mirqab import fmt
+from mirqab.analyze.indexes import UNUSED_CAUTION
+from mirqab.models import Consequences, Finding, Review
 
 CANDIDATE_LABEL = "candidate — test before applying"
 

@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/mirqab-logo-dark.svg">
+    <img src="assets/mirqab-logo-light.svg" alt="Mirqab, a lookout for your database" width="360">
+  </picture>
+</p>
+
 # Mirqab
 
 Mirqab (مرقاب, a lookout post) keeps watch on your PostgreSQL database and reports what to fix, every two weeks, in Slack.

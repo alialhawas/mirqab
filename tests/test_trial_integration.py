@@ -1,0 +1,254 @@
+import subprocess
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+import pytest
+from test_integration import IMAGE, docker_available, free_port
+from typer.testing import CliRunner
+
+from mirqab import cli
+from mirqab.analyze.plans import candidate_index_sql
+from mirqab.config import Config, ReviewSettings, TrialSettings, save_config
+from mirqab.models import TRIAL_CONFIRMED, TRIAL_UNTESTED, Finding, PeriodStatement, Review
+from mirqab.report_slack import render_finding, render_summary
+from mirqab.sources.postgres import PostgresSource
+from mirqab.trial import SAME_DATABASE, TrialDatabase, run_trials
+
+pytestmark = pytest.mark.integration
+
+PRESENCE_TABLE = """CREATE TABLE "UserPresenceSessions" (
+    "Id" bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    "UserId" uuid NOT NULL,
+    "ConnectionId" text NOT NULL,
+    "DeviceInfo" text NOT NULL,
+    "ConnectedAt" timestamptz NOT NULL,
+    "DisconnectedAt" timestamptz,
+    "EndReason" text)"""
+PRESENCE_ROWS = """INSERT INTO "UserPresenceSessions"
+    ("UserId", "ConnectionId", "DeviceInfo", "ConnectedAt", "DisconnectedAt", "EndReason")
+SELECT gen_random_uuid(), 'conn-' || (i % 1000), md5(i::text) || md5((i * 7)::text),
+       now() - make_interval(secs => i),
+       CASE WHEN i >= 299000 THEN NULL ELSE now() END,
+       CASE WHEN i >= 299000 THEN NULL ELSE 'closed' END
+  FROM generate_series(0, 299999) AS i"""
+ORDERS_TABLE = ("CREATE TABLE orders (id bigint PRIMARY KEY, customer_id bigint NOT NULL, "
+                "status varchar(20) NOT NULL, note text)")
+ORDERS_ROWS = """INSERT INTO orders
+SELECT i, i % 4000, CASE WHEN (i / 4000) % 10 = 0 THEN 'open' ELSE 'closed' END, md5(i::text)
+  FROM generate_series(1, 400000) AS i"""
+SCHEMA = [PRESENCE_TABLE, PRESENCE_ROWS,
+          'CREATE INDEX "IX_UserPresenceSessions_ConnectionId" ON "UserPresenceSessions" ("ConnectionId")',
+          ORDERS_TABLE, ORDERS_ROWS]
+
+REVIEWED_SETUP = [
+    "CREATE EXTENSION pg_stat_statements",
+    "CREATE ROLE app LOGIN PASSWORD 'app'",
+    "CREATE ROLE it_reader LOGIN PASSWORD 'reader'",
+    "GRANT pg_read_all_stats TO it_reader",
+    "GRANT pg_read_all_data TO it_reader",
+    "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+    *SCHEMA,
+    'GRANT SELECT, UPDATE ON "UserPresenceSessions" TO app',
+    "GRANT SELECT ON orders TO app",
+    'VACUUM ANALYZE "UserPresenceSessions"',
+    "VACUUM ANALYZE orders",
+    "CREATE ROLE staging_owner LOGIN PASSWORD 'owner'",
+    "CREATE DATABASE staging",
+    "SELECT pg_stat_statements_reset()",
+]
+STAGING_SETUP = [
+    "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+    "GRANT CREATE ON SCHEMA public TO staging_owner",
+    *SCHEMA,
+    'ALTER TABLE "UserPresenceSessions" OWNER TO staging_owner',
+    "ALTER TABLE orders OWNER TO staging_owner",
+    'VACUUM ANALYZE "UserPresenceSessions"',
+    "VACUUM ANALYZE orders",
+]
+UPDATE = ('UPDATE "UserPresenceSessions" AS u SET "EndReason" = %s, "DisconnectedAt" = %s '
+          'WHERE u."ConnectionId" = %s AND u."DisconnectedAt" IS NULL')
+SELECT = "SELECT * FROM orders WHERE customer_id = %s AND status = 'open'"
+CHECKSUM = {
+    "UserPresenceSessions": 'SELECT md5(string_agg(t::text, \',\' ORDER BY "Id")) AS sum FROM "UserPresenceSessions" t',
+    "orders": "SELECT md5(string_agg(t::text, ',' ORDER BY id)) AS sum FROM orders t",
+}
+
+
+@dataclass
+class Server:
+    port: int
+
+    def dsn(self, user: str, password: str, database: str = "postgres") -> str:
+        return f"postgresql://{user}:{password}@127.0.0.1:{self.port}/{database}"
+
+    @property
+    def reader(self) -> str:
+        return self.dsn("it_reader", "reader")
+
+    @property
+    def staging(self) -> str:
+        return self.dsn("staging_owner", "owner", "staging")
+
+    def admin(self, database: str = "postgres"):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        return psycopg.connect(self.dsn("postgres", "pw", database), autocommit=True, row_factory=dict_row)
+
+
+@pytest.fixture(scope="module")
+def server():
+    if not docker_available():
+        pytest.skip("Docker is not available")
+    import psycopg
+
+    name = f"mirqab-trial-{uuid.uuid4().hex[:8]}"
+    port = free_port()
+    try:
+        subprocess.run(
+            ["docker", "run", "-d", "--rm", "--name", name, "-e", "POSTGRES_PASSWORD=pw",
+             "-p", f"127.0.0.1:{port}:5432", IMAGE, "-c", "shared_preload_libraries=pg_stat_statements"],
+            check=True, capture_output=True, timeout=300,
+        )
+        srv = Server(port)
+        deadline = time.time() + 90
+        while True:
+            try:
+                conn = srv.admin()
+                break
+            except psycopg.OperationalError:
+                if time.time() > deadline:
+                    raise
+                time.sleep(1)
+        with conn:
+            for statement in REVIEWED_SETUP:
+                conn.execute(statement)
+        with srv.admin("staging") as conn:
+            for statement in STAGING_SETUP:
+                conn.execute(statement)
+        with psycopg.connect(srv.dsn("app", "app")) as app:
+            for k in range(1200):
+                app.execute(UPDATE, ("Disconnected", datetime.now(UTC), f"conn-{k % 1000}"))
+                app.rollback()
+                app.execute(SELECT, (k % 4000,))
+                app.rollback()
+        yield srv
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+
+
+def statement(query: str, calls: int = 1200) -> PeriodStatement:
+    return PeriodStatement("app", "1", calls, calls * 40.0, calls, calls * 300, 0, 0.0, query, 1.0)
+
+
+def finding(rank: int, query: str, table: str, columns: list[str], predicate: str | None = None) -> Finding:
+    return Finding(rank=rank, statement=statement(query), kind=query.split()[0].upper(), tables=[table], caller="",
+                   share_pct=40.0, diagnosis="index_then_filter", headline="", explanation="", reason="Reads a lot.",
+                   candidate_index=candidate_index_sql(table, columns, predicate))
+
+
+def trial_indexes(srv: Server, database: str) -> list[str]:
+    with srv.admin(database) as conn:
+        return [r["indexname"] for r in conn.execute(
+            "SELECT indexname FROM pg_indexes WHERE indexname LIKE 'mirqab_trial%' ORDER BY 1")]
+
+
+def checksums(srv: Server) -> dict[str, str]:
+    with srv.admin("staging") as conn:
+        return {table: conn.execute(sql).fetchone()["sum"] for table, sql in CHECKSUM.items()}
+
+
+def demo_review() -> Review:
+    update = finding(1, 'UPDATE "UserPresenceSessions" AS u SET "EndReason" = $1, "DisconnectedAt" = $2 '
+                        'WHERE u."ConnectionId" = $3 AND u."DisconnectedAt" IS NULL',
+                     "UserPresenceSessions", ["ConnectionId"], '"DisconnectedAt" IS NULL')
+    select = finding(2, "SELECT * FROM orders WHERE customer_id = $1 AND status = 'open'", "orders",
+                     ["customer_id", "status"])
+    return Review(database="postgres", source_name="it", server_version="17", generated_at=datetime.now(UTC),
+                  period=None, findings=[update, select])
+
+
+def test_trial_confirms_select_and_update_and_leaves_nothing_behind(server):
+    with server.admin("staging") as conn:
+        conn.execute("SET ROLE staging_owner")
+        conn.execute("CREATE INDEX mirqab_trial_deadbeef ON orders (status)")
+        conn.execute("CREATE INDEX mirqab_trial_keep ON orders (note)")
+    before = checksums(server)
+    cfg = Config(source_type="postgres", postgres_dsn=server.reader, trial_dsn=server.staging,
+                 trial=TrialSettings(confirmed_not_production=True))
+    review = demo_review()
+    with PostgresSource(server.reader) as source:
+        summary = run_trials(review, cfg, source)
+
+    for f in review.findings:
+        print(f"\n{render_finding(f)}")
+    print("\n" + render_summary(review))
+    assert summary.reason == "", summary.reason
+    assert summary.tested == 2 and summary.database == "staging" and summary.role == "staging_owner"
+    assert any("Dropped 1 trial index left by an earlier run" in w for w in summary.warnings)
+    for f in review.findings:
+        t = f.trial
+        assert t.status == TRIAL_CONFIRMED, t
+        assert t.measured_after.blocks * 2 <= t.measured_before.blocks
+        assert t.plan_after.uses_trial_index and t.plan_after.index == "the trial index"
+        assert t.measured_before.runs == 3
+        assert t.missing_samples == [] and "statistics" not in t.sample_values
+        assert t.index_bytes and t.build_seconds is not None
+    assert trial_indexes(server, "staging") == ["mirqab_trial_keep"]
+    assert trial_indexes(server, "postgres") == []
+    assert checksums(server) == before
+    with server.admin("staging") as conn:
+        conn.execute("DROP INDEX mirqab_trial_keep")
+
+
+def test_guard_refuses_the_reviewed_database_itself(server):
+    cfg = Config(source_type="postgres", postgres_dsn=server.reader,
+                 trial_dsn=server.dsn("staging_owner", "owner", "postgres"),
+                 trial=TrialSettings(confirmed_not_production=True))
+    review = demo_review()
+    with PostgresSource(server.reader) as source:
+        summary = run_trials(review, cfg, source)
+    assert summary.reason == SAME_DATABASE
+    assert all(f.trial.status == TRIAL_UNTESTED and f.trial.reason == SAME_DATABASE for f in review.findings)
+    assert "Trial: could not test." in render_summary(review)
+    assert trial_indexes(server, "postgres") == []
+
+
+def test_trial_connection_refuses_arbitrary_sql(server):
+    from mirqab.sources.base import UnsafeQueryError
+
+    with TrialDatabase.connect(server.staging, TrialSettings()) as db:
+        for bad in ("DROP TABLE orders", "SELECT 1; DROP TABLE orders", "UPDATE orders SET note = 'x'"):
+            with pytest.raises(UnsafeQueryError):
+                db.query(bad)
+        with pytest.raises(UnsafeQueryError):
+            db.create_trial_index("CREATE INDEX CONCURRENTLY x ON orders (note);")
+        with pytest.raises(UnsafeQueryError):
+            db.drop_trial_index("orders_pkey")
+        with pytest.raises(UnsafeQueryError):
+            db.explain("DELETE FROM orders", analyze=True)
+        assert db.query("SHOW default_transaction_read_only") == [{"default_transaction_read_only": "on"}]
+    with server.admin("staging") as conn:
+        assert conn.execute("SELECT count(*) AS n FROM orders").fetchone()["n"] == 400000
+
+
+def test_run_dry_run_with_trial_end_to_end(server, tmp_path, monkeypatch):
+    config = tmp_path / "config.toml"
+    save_config(Config(source_type="postgres", review=ReviewSettings(app_roles=["app"]),
+                       trial=TrialSettings(confirmed_not_production=True)), config)
+    monkeypatch.setenv("MIRQAB_POSTGRES_DSN", server.reader)
+    monkeypatch.setenv("MIRQAB_TRIAL_DSN", server.staging)
+    args = ["run", "--dry-run", "--no-llm", "--config", str(config), "--state", str(tmp_path / "s.db"),
+            "--output", str(tmp_path / "r.md")]
+    result = CliRunner().invoke(cli.app, args)
+    assert result.exit_code == 0, result.output
+    assert "Staging trial skipped in a dry run; add --trial to include it." in result.output
+    assert "Tested on" not in result.output
+    result = CliRunner().invoke(cli.app, args + ["--trial"])
+    print("\n" + result.output)
+    assert result.exit_code == 0, result.output
+    assert "*Tested on staging*" in result.output and "Trial: confirmed," in result.output
+    assert "owner" not in result.output.replace("staging_owner", "")
+    assert trial_indexes(server, "staging") == []

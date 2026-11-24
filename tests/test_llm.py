@@ -252,10 +252,15 @@ def test_reports_show_llm_text_first_and_keep_the_measurements(review):
     assert "- Why it costs time: It reads 507 blocks per call." in section
     assert "Suggested index (candidate — test before applying)" in section
     assert "Explanations written by claude-opus-5-5 from the measurements shown. Verify before acting." in markdown
-    assert "One statement takes 46% of the time." in slack.summary
-    assert "Explanations written by claude-opus-5-5" in slack.summary
-    first = slack.details[0]
-    assert first.index("*In plain words:*") < first.index("*Why it is slow:*")
-    assert "*Suggested index*" in first
-    assert "In plain words" not in slack.details[1]
+    assert "One statement takes 46% of the time." not in slack.summary
+    assert "Explanations written by" not in slack.summary
+    assert "\n*Overview*\nOne statement takes 46% of the time.\n" in slack.details[0]
+    assert slack.details[0].endswith("\n_Explanations written by claude-opus-5-5 from the measurements shown. "
+                                     "Verify before acting._")
+    first = slack.details[1]
+    assert first.index("*In plain words*") < first.index("*What is wrong*")
+    assert first.index("> *") < first.index("*In plain words*") < first.index("of database time (")
+    assert "• *Why it costs time:* It reads 507 blocks per call." in first
+    assert "*What to try* · candidate" in first
+    assert "In plain words" not in slack.details[2]
     assert all(len(m) <= SLACK_LIMIT for m in slack.thread_messages())

@@ -1,5 +1,5 @@
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from mirqab import fmt
 from mirqab.analyze import plans as P
@@ -33,7 +33,7 @@ HEADLINES = {
     "lock_wait": "waits on locks, not on reading data",
     "repeated_subquery": "repeats the same lookup {n} times per run",
     "seq_scan_big_table": "reads a whole big table; likely missing index",
-    "index_then_filter": "index finds many rows, filter discards most",
+    "index_then_filter": "reads many rows through an index to return few",
     "join_then_filter": "joins row by row, filters after the join",
     "sort_before_limit": "sorts every matching row to return a few",
     "high_frequency": "cheap per call, but called very often",
@@ -118,17 +118,49 @@ class Scope:
     statements: list[PeriodStatement]
     total_ms: float
     candidates: list[PeriodStatement]
+    stopped: list[PeriodStatement] = field(default_factory=list)
+    inactive: frozenset[tuple[str, str]] = frozenset()
 
 
-def select_scope(period: list[PeriodStatement], settings: ReviewSettings, app_roles: list[str]) -> Scope:
+def select_scope(period: list[PeriodStatement], settings: ReviewSettings, app_roles: list[str],
+                 inactive: frozenset[tuple[str, str]] = frozenset()) -> Scope:
     roles = set(app_roles)
     in_roles = [s for s in period if s.rolname in roles and s.calls > 0 and s.total_exec_time > 0]
     total = sum(s.total_exec_time for s in in_roles)
     scoped = [s for s in in_roles if s.calls >= settings.min_calls]
-    candidates = [s for s in scoped if not is_utility(s.query)
-                  and total > 0 and 100 * s.total_exec_time / total >= settings.min_time_share_pct]
-    candidates.sort(key=lambda s: s.total_exec_time, reverse=True)
-    return Scope(scoped, total, candidates[: settings.max_findings])
+    eligible = [s for s in scoped if not is_utility(s.query)
+                and total > 0 and 100 * s.total_exec_time / total >= settings.min_time_share_pct]
+    eligible.sort(key=lambda s: s.total_exec_time, reverse=True)
+    candidates = [s for s in eligible if (s.rolname, s.queryid) not in inactive]
+    stopped = [s for s in eligible if (s.rolname, s.queryid) in inactive]
+    return Scope(scoped, total, candidates[: settings.max_findings], stopped, inactive)
+
+
+INACTIVE_MIN_GAP_MINUTES = 30
+INACTIVE_MIN_EXPECTED_CALLS = 50
+FIRST_RUN_NOTE = (f"A statement that stopped running since the reset can still appear below. Run again after "
+                  f"{INACTIVE_MIN_GAP_MINUTES} minutes or more and those are filtered out.")
+
+
+def inactive_statements(period: list[PeriodStatement], previous: list[StatementStat],
+                        gap_days: float) -> dict[tuple[str, str], float]:
+    """Statements whose cumulative calls did not move since `previous`, although their average rate expects
+    at least INACTIVE_MIN_EXPECTED_CALLS in the gap. Maps each key to the calls expected in the gap."""
+    before = {s.key: s.calls for s in previous}
+    out = {}
+    for s in period:
+        key = (s.rolname, s.queryid)
+        if key not in before or before[key] != s.calls:
+            continue
+        expected = s.calls_per_day * gap_days
+        if expected >= INACTIVE_MIN_EXPECTED_CALLS:
+            out[key] = expected
+    return out
+
+
+def statement_label(query: str) -> str:
+    info = analyze_sql(query)
+    return extract_caller(query) or (f"{info.kind} on {', '.join(info.tables)}" if info.tables else info.kind)
 
 
 class TableIndex:
@@ -155,6 +187,7 @@ class Diagnosis:
     candidate_table: str | None = None
     candidate_index: str | None = None
     n: int = 0
+    reason: str = ""
 
 
 def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: TableIndex,
@@ -165,7 +198,9 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                          f"Each call takes {stmt.mean_ms:,.0f} ms on average but reads only "
                          f"{stmt.blocks_per_call:,.0f} blocks. It spends its time waiting (locks), not reading; "
                          "an index will not help. Look for long transactions or concurrent writers "
-                         "touching the same rows.")
+                         "touching the same rows.",
+                         reason=f"Waits on locks: {fmt.ms(stmt.mean_ms)} per call, only "
+                                f"{_count(stmt.blocks_per_call, 'block')} read.")
     root = P.build_tree(plan.plan) if plan and plan.plan else None
     ph = bool(plan and plan.method == PLACEHOLDER_PLAN)
     if root is not None:
@@ -174,7 +209,9 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
             lookup = P.pretty_condition(sig[1] or sig[2], ph).replace("?", "a parameter")
             return Diagnosis("repeated_subquery",
                              f"The plan runs the same lookup on {sig[0]} {n} times ({lookup}). Rewrite the "
-                             "query (one join or one subquery); no index needed.", n=n)
+                             "query (one join or one subquery); no index needed.", n=n,
+                             reason=_fit(f"Runs the same lookup on {bare_name(sig[0])} {n} times per call.",
+                                         f"Runs the same lookup {n} times per call."))
         for node in root.walk():
             if node.type != "Seq Scan" or not node.data.get("Filter"):
                 continue
@@ -187,7 +224,10 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
             return Diagnosis("seq_scan_big_table",
                              f"The plan reads all of {info.qualified} (~{fmt.rows(info.reltuples)} rows) and "
                              f"keeps only rows matching {P.pretty_condition(node.data['Filter'], ph)}. An index on "
-                             "the filtered columns is the likely fix.", info.qualified, sql)
+                             "the filtered columns is the likely fix.", info.qualified, sql,
+                             reason=_fit(f"Scans all ~{fmt.rows(info.reltuples)} rows of {info.name}: "
+                                         f"{_count(stmt.blocks_per_call, 'block')} per call.",
+                                         f"Scans the whole table: {_count(stmt.blocks_per_call, 'block')} per call."))
         if stmt.blocks_per_call >= 100:
             for node in root.walk():
                 if node.type not in ("Index Scan", "Index Only Scan", "Bitmap Heap Scan"):
@@ -204,7 +244,10 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                     unique = _unique_lookup(node, idx_cond, indexes)
                     if idx_cond.join_columns and (unique or (unique is None
                                                              and float(node.data.get("Plan Rows") or 0) <= 1)):
-                        return Diagnosis("join_then_filter", _join_explanation(node, filt, stmt, ph))
+                        return Diagnosis("join_then_filter", _join_explanation(node, filt, stmt, ph),
+                                         reason=f"Filters after a row-by-row join: "
+                                                f"{_count(stmt.blocks_per_call, 'block')} per call for "
+                                                f"{_rows(stmt.rows_per_call)}.")
                     if unique:
                         continue
                 key_cols = P.ordered_columns(idx_cond)
@@ -218,11 +261,16 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                 used = ", ".join(P.index_names(node)) or "an index"
                 found_by = " AND ".join(P.pretty_condition(c, ph) for c in conds)
                 return Diagnosis("index_then_filter",
-                                 f"The index {used} finds rows by {found_by}, then most of them are thrown "
-                                 f"away by the filter {P.pretty_condition(filt, ph)}. Each call reads "
+                                 f"The index {used} finds rows by {found_by}, then the filter "
+                                 f"{P.pretty_condition(filt, ph)} is checked on each of them. Each call reads "
                                  f"{fmt.num(stmt.blocks_per_call)} blocks to return {_rows(stmt.rows_per_call)}. "
-                                 f"{shape.capitalize()} that already applies the filter lets it read only the "
-                                 "rows it keeps.", info.qualified, sql)
+                                 f"{shape.capitalize()} that already applies the filter helps only if the filter "
+                                 "is what removes the rows; Mirqab does not measure how many it removes. The other "
+                                 "common cause is the index's column order: a column placed after a range column, "
+                                 "or after a column the query does not constrain, cannot narrow the scan.",
+                                 info.qualified, sql,
+                                 reason=f"Index scan reads {_count(stmt.blocks_per_call, 'block')} per call to "
+                                        f"return {_rows(stmt.rows_per_call)}.")
         for _limit, sort in P.limit_sorts(root):
             scans = [n for n in sort.walk() if n.type in P.SCAN_TYPES and n.relation]
             big_scan = any((t := tables.get(n.relation)) is not None and t.reltuples >= big for n in scans)
@@ -231,20 +279,28 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                 return Diagnosis("sort_before_limit",
                                  f"It sorts all matching rows by {keys or 'the ORDER BY columns'} and then "
                                  "returns only the first few. An index that matches the WHERE columns followed "
-                                 "by the ORDER BY columns lets it stop early.")
+                                 "by the ORDER BY columns lets it stop early.",
+                                 reason=f"Sorts all matches before the limit: "
+                                        f"{_count(stmt.blocks_per_call, 'block')} per call for "
+                                        f"{_rows(stmt.rows_per_call)}.")
     if frequent(stmt):
         return Diagnosis("high_frequency",
                          f"Each call is cheap ({stmt.mean_ms:,.1f} ms) but it runs "
                          f"{stmt.calls_per_day:,.0f} times a day. Reduce the number of calls: cache the result, "
-                         "poll less often, or batch.")
+                         "poll less often, or batch.",
+                         reason=f"Called {fmt.num(stmt.calls_per_day)} times a day at {fmt.ms(stmt.mean_ms)} each.")
     if stmt.blocks_per_call >= 1000:
         why = "no plan was available" if root is None else "no known pattern matched the plan"
         return Diagnosis("heavy_read",
                          f"It reads {stmt.blocks_per_call:,.0f} blocks per call and {why}. "
-                         "Run EXPLAIN (ANALYZE, BUFFERS) on a copy with real parameter values.")
+                         "Run EXPLAIN (ANALYZE, BUFFERS) on a copy with real parameter values.",
+                         reason=f"Reads {_count(stmt.blocks_per_call, 'block')} per call; "
+                                + ("no plan was available." if root is None else "no known pattern matched."))
     return Diagnosis("review_manually",
                      "No clear pattern in the statistics or the plan. It is listed because of its share of "
-                     "database time.")
+                     "database time.",
+                     reason=f"No known pattern matched: {fmt.ms(stmt.mean_ms)} and "
+                            f"{_count(stmt.blocks_per_call, 'block')} per call.")
 
 
 def _unique_lookup(node: P.PlanNode, cond: P.Condition, indexes: dict[str, IndexInfo] | None) -> bool | None:
@@ -296,8 +352,19 @@ def frequent(stmt: PeriodStatement) -> bool:
     return stmt.days >= 1 and stmt.calls_per_day >= 50_000 and stmt.mean_ms < 50
 
 
+REASON_LIMIT = 90
+
+
+def _count(n: float, word: str) -> str:
+    return f"{fmt.num(n)} {word}" if round(n, 2) == 1 else f"{fmt.num(n)} {word}s"
+
+
 def _rows(n: float) -> str:
-    return f"{fmt.num(n)} row" if round(n, 2) == 1 else f"{fmt.num(n)} rows"
+    return _count(n, "row")
+
+
+def _fit(text: str, short: str) -> str:
+    return text if len(text) <= REASON_LIMIT else short
 
 
 def secondary_flags(stmt: PeriodStatement, code: str, track_io_timing: bool) -> list[str]:
@@ -317,7 +384,7 @@ def build_consequences(table: TableInfo, index_count: int, finding_stmt: PeriodS
     writers, readers = [], []
     names = {table.name, table.qualified, f"{table.schema}.{table.name}"}
     for s in scope.statements:
-        if s is finding_stmt:
+        if s is finding_stmt or (s.rolname, s.queryid) in scope.inactive:
             continue
         info = analyze_sql(s.query)
         if not names.intersection(info.tables):
@@ -330,6 +397,7 @@ def build_consequences(table: TableInfo, index_count: int, finding_stmt: PeriodS
             readers.append(ref)
     in_scope = {id(s) for s in scope.statements}
     low = sum(1 for s in all_app if id(s) not in in_scope and s.calls > 0
+              and (s.rolname, s.queryid) not in scope.inactive
               and names.intersection(analyze_sql(s.query).tables))
     writers.sort(key=lambda r: r.calls_per_day, reverse=True)
     readers.sort(key=lambda r: r.calls_per_day, reverse=True)
@@ -347,5 +415,6 @@ def make_finding(rank: int, stmt: PeriodStatement, diag: Diagnosis, share_pct: f
     headline = HEADLINES[diag.code].format(n=diag.n)
     return Finding(rank=rank, statement=stmt, kind=info.kind, tables=info.tables,
                    caller=extract_caller(stmt.query), share_pct=share_pct, diagnosis=diag.code,
-                   headline=headline, explanation=diag.explanation, candidate_index=diag.candidate_index,
+                   headline=headline, explanation=diag.explanation, reason=diag.reason,
+                   candidate_index=diag.candidate_index,
                    flags=flags, plan_note=plan_note)

@@ -1,29 +1,61 @@
+import re
 from dataclasses import dataclass, field
 
 from mirqab import fmt
 from mirqab.analyze.indexes import UNUSED_CAUTION
-from mirqab.models import Finding, Review
+from mirqab.analyze.statements import FIRST_RUN_NOTE
+from mirqab.models import Consequences, Finding, Review
 from mirqab.report_markdown import (
-    CANDIDATE_LABEL,
     LLM_LABEL,
-    consequences_lines,
     evidence,
+    inactive_intro,
+    inactive_parts,
     llm_footer,
     llm_lines,
-    other_statement_line,
-    other_user_summary,
-    period_title,
+    low_volume_text,
+    other_statement_parts,
+    review_title,
     scans_text,
+    slow_statements_text,
+    trial_bullets,
+    trial_clause,
+    trial_summary_text,
+    trial_title,
 )
 from mirqab.sqllex import split_comments
 
 SLACK_LIMIT = 3500
 QUERY_PREVIEW = 600
 FENCE = "```"
+SLACK_CANDIDATE_LABEL = "candidate, test on a copy of the database before applying"
+CONSEQUENCE_LIMIT = 5
+HYGIENE_LIMIT = 10
+INACTIVE_LIMIT = 10
 
 
 def esc(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def italic(text: str) -> str:
+    return text if "`" in text or "*" in text else f"_{text}_"
+
+
+def bold(text: str) -> str:
+    return text if "`" in text or "*" in text else f"*{text}*"
+
+
+def code(text: str) -> str:
+    return text if "`" in text else f"`{text}`"
+
+
+def capital(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+THREAD_POINTER = "_Full detail in the thread._"
+WEBHOOK_POINTER = "_Full detail below._"
+WEBHOOK_CUT_POINTER = "_Detail below is shortened; the full report has all of it._"
 
 
 @dataclass
@@ -31,117 +63,235 @@ class SlackReport:
     summary: str
     details: list[str] = field(default_factory=list)
 
+    def summary_message(self) -> str:
+        return f"{self.summary}\n{THREAD_POINTER}" if self.details else self.summary
+
     def thread_messages(self) -> list[str]:
-        out = split_message(self.summary)
+        out = split_message(self.summary_message())
         for detail in self.details:
             out.extend(split_message(detail))
         return out
 
     def webhook_message(self, report_path: str | None) -> str:
         footer = f"\n\n_Full report: {esc(report_path)}_" if report_path else ""
-        text = self.summary + "".join("\n\n" + d for d in self.details)
+        if not self.details:
+            return truncate(self.summary, SLACK_LIMIT - len(footer)) + footer
+        body = "".join("\n\n" + d for d in self.details)
+        text = f"{self.summary}\n{WEBHOOK_POINTER}{body}"
         if len(text) + len(footer) <= SLACK_LIMIT:
             return text + footer
+        pointer = WEBHOOK_CUT_POINTER if report_path else "_Detail below is shortened._"
         note = "\n\n_Details truncated._" + footer
-        return truncate(text, SLACK_LIMIT - len(note)) + note
+        return truncate(f"{self.summary}\n{pointer}{body}", SLACK_LIMIT - len(note)) + note
 
 
-def _label(f: Finding) -> str:
-    return f"`{esc(f.label)}`"
+def short_label(f: Finding) -> str:
+    if f.caller or len(f.tables) <= 2:
+        return f.label
+    return f"{f.kind} on {f.tables[0]} +{len(f.tables) - 1}"
 
 
 def render_summary(review: Review) -> str:
-    lines = [f"*{esc(period_title(review))}*"]
+    title = f"*{esc(review_title(review))}*"
+    if p := review.period:
+        title += f" · {fmt.duration(p.days)} to {fmt.day(p.end)}"
+    lines = [title]
     if review.stopped:
-        lines.append(esc(review.stopped))
+        lines += ["", esc(review.stopped)]
         return "\n".join(lines)
-    if review.period and review.period.first_run and review.period.reason:
-        lines.append(f"_{esc(review.period.reason[0].upper() + review.period.reason[1:])}._")
     if review.findings:
         verb = "covers" if len(review.findings) == 1 else "cover"
-        lines.append(f"{fmt.plural(len(review.findings), 'finding')} {verb} {fmt.pct(review.covered_share_pct)} "
-                     "of database time.")
+        head = (f"{fmt.plural(len(review.findings), 'finding')} {verb} {fmt.pct(review.covered_share_pct)} "
+                "of database time.")
     else:
-        lines.append("No statement passed the thresholds. Nothing to fix this period.")
-    if review.llm and review.llm.overview:
-        lines += ["", esc(review.llm.overview)]
-    lines.append("")
+        head = "No statement passed the thresholds this period."
+    if clause := first_run_clause(review):
+        head += " " + clause
+    lines.append(head)
+    if review.findings:
+        lines.append("")
     for f in review.findings:
-        lines.append(f"{f.rank}. {_label(f)} — {fmt.calls_rate(f.statement.calls, f.statement.days)} — "
-                     f"{fmt.pct(f.share_pct)} of database time — {esc(f.headline)}")
-    h = review.hygiene
+        reason = f"{f.reason} {trial_clause(f.trial)}" if f.trial is not None else f.reason
+        lines += [bold(f"{f.rank}. {esc(short_label(f))} · {fmt.pct(f.share_pct)}"), esc(reason)]
     lines.append("")
-    lines.append(f"Unused indexes: {len(h.unused)}, {fmt.size(h.unused_bytes)} in total." if h.unused
-                 else "Unused indexes: none.")
-    lines.append(f"Duplicate indexes: {len(h.duplicates)}." if h.duplicates else "Duplicate indexes: none.")
-    lines.append(f"Invalid indexes: {len(h.invalid)}." if h.invalid else "Invalid indexes: none.")
-    if h.fk_missing:
-        lines.append(f"Foreign keys without an index: {len(h.fk_missing)}.")
-    if others := other_user_summary(review):
-        lines.append(esc(others))
-    lines.append("")
-    lines.append(f"_{esc(rules_footer(review))}_")
-    if footer := llm_footer(review):
-        lines.append(f"_{esc(footer)}_")
+    if review.inactive:
+        lines.append(f"Not ranked: {fmt.plural(len(review.inactive), 'statement')} that stopped running since "
+                     "the last reading.")
+    lines.append(index_line(review))
     return "\n".join(lines)
 
 
-def rules_footer(review: Review) -> str:
+def first_run_clause(review: Review) -> str:
+    p = review.period
+    if p is None or not p.first_run:
+        return ""
+    if p.reason.startswith("no snapshot"):
+        return "No reading since the statistics reset: totals since then."
+    return "First run: totals since the statistics reset."
+
+
+def index_line(review: Review) -> str:
+    h = review.hygiene
+    parts = []
+    if h.unused:
+        parts.append(f"{len(h.unused)} unused ({fmt.size(h.unused_bytes)})")
+    if h.duplicates:
+        parts.append(fmt.plural(len(h.duplicates), "duplicate"))
+    if h.invalid:
+        parts.append(f"{len(h.invalid)} invalid")
+    if h.fk_missing:
+        parts.append(fmt.plural(len(h.fk_missing), "foreign key without an index", "foreign keys without an index"))
+    return "Indexes: " + " · ".join(parts) + "." if parts else "Indexes: nothing to report."
+
+
+def render_report_details(review: Review) -> str:
+    notes = list(review.notes)
+    p = review.period
+    if p is not None and p.first_run and p.reason and not any(n.startswith(p.reason) for n in notes):
+        notes.insert(0, p.reason)
+    if review.inactive_unchecked and FIRST_RUN_NOTE not in notes:
+        notes.append(FIRST_RUN_NOTE)
+    about_period = [n for n in notes if n == FIRST_RUN_NOTE or (p is not None and p.reason and n.startswith(p.reason))]
+    other_notes = [n for n in notes if n not in about_period]
+    lines = ["*Report details*"]
+    period = [f"{fmt.when(p.start)} to {fmt.when(p.end)} · {fmt.duration(p.days)}"] if p is not None else []
+    if period or about_period:
+        lines += ["", "*Period*", *(f"• {esc(capital(n))}" for n in period + about_period)]
+    if other_notes:
+        lines += ["", "*Notes*", *(f"• {esc(capital(n))}" for n in other_notes)]
+    if review.llm and review.llm.overview:
+        lines += ["", "*Overview*", esc(review.llm.overview)]
     roles = ", ".join(review.app_roles) or "none"
-    parts = [f"Reviewed roles: {roles}" + (" (picked automatically)" if review.roles_auto_selected else "") + "."]
+    lines += ["", "*Roles*",
+              f"• Reviewed: {esc(roles)}" + (" (picked automatically)" if review.roles_auto_selected else "")]
     if review.ignored_roles:
-        ignored = ", ".join(f"{r} ({why})" for r, why in review.ignored_roles.items())
-        parts.append(f"Ignored: {ignored}.")
-    parts.append(f"Minimum {review.min_calls:,} calls in the period.")
-    parts.append("Percentages are of the reviewed roles' time.")
-    return " ".join(parts)
+        lines.append("• Ignored: " + esc(" · ".join(f"{r} ({why})" for r, why in review.ignored_roles.items())))
+    lines += ["", "*Thresholds*",
+              f"• Minimum {review.min_calls:,} calls and {fmt.pct(review.min_share_pct)} of the reviewed roles' "
+              "time in the period. Percentages are of the reviewed roles' time."]
+    if review.trial is not None:
+        lines += ["", "*Staging trial*", f"• {esc(trial_summary_text(review.trial))}"]
+        lines += [f"• {esc(w)}" for w in review.trial.warnings]
+    if review.inactive:
+        lines += ["", "*No longer running*", esc(inactive_intro(review))]
+        lines += [f"• {esc(' · '.join(inactive_parts(s)))}" for s in review.inactive[:INACTIVE_LIMIT]]
+        lines += _more(len(review.inactive), INACTIVE_LIMIT)
+    if footer := llm_footer(review):
+        lines += ["", italic(esc(footer))]
+    return "\n".join(lines)
+
+
+def _more(total: int, shown: int, where: str = " in the full report") -> list[str]:
+    return [f"• and {total - shown} more{where}"] if total > shown else []
+
+
+def number_lines(f: Finding) -> list[str]:
+    s = f.statement
+    if s.days >= 1:
+        calls = f"*{fmt.num(s.calls / s.days)}* calls/day ({s.calls:,} in the period)"
+    else:
+        calls = f"*{s.calls:,}* calls in {fmt.duration(s.days)}"
+    first = (f"*{fmt.pct(f.share_pct)}* of database time ({fmt.hours(s.total_exec_time / 3_600_000)}) · {calls} · "
+             f"*{fmt.ms(s.mean_ms)}* per call")
+    return [first, " · ".join(evidence(f)[3:])]
+
+
+NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?%?")
+
+
+def remaining_flags(flags: list[str], shown: str) -> list[str]:
+    plain = shown.replace("*", "")
+
+    def present(token: str) -> bool:
+        return re.search(rf"(?<![\d.,]){re.escape(token)}(?![\d%]|[.,]\d)", plain) is not None
+
+    return [flag for flag in flags if not (numbers := NUMBER.findall(flag)) or not all(map(present, numbers))]
 
 
 def render_finding(f: Finding, review: Review | None = None) -> str:
-    lines = [f"*{f.rank}. {esc(f.label)}*", f"_{esc(f.headline)}_", ""]
+    total = len(review.findings) if review is not None else 0
+    title = f"Finding {f.rank} of {total}" if total else f"Finding {f.rank}"
+    lines = [bold(f"{title} · {esc(f.label)}"), f"> {bold(esc(capital(f.headline)))}", ""]
     if review is not None and (plain := llm_lines(review, f)):
-        lines += [f"*{LLM_LABEL}:*", *(f"• *{label}:* {esc(text)}" for label, text in plain), ""]
-    lines += [f"*Why it is slow:* {esc(f.explanation)}", f"*Evidence:* {esc(' · '.join(evidence(f)))}"]
-    for flag in f.flags:
-        lines.append(f"*Also:* {esc(flag)}")
-    if f.plan_note:
-        lines.append(f"*Plan:* {esc(f.plan_note)}")
+        lines += [f"*{LLM_LABEL}*", *(f"• *{label}:* {esc(text)}" for label, text in plain), ""]
+    numbers = number_lines(f)
+    lines += numbers
+    if flags := remaining_flags(f.flags, "\n".join(numbers)):
+        lines.append(italic(esc("Also: " + " · ".join(flags))))
+    lines += ["", "*What is wrong*", esc(f.explanation)]
     if f.candidate_index:
-        lines += [f"*Suggested index* ({CANDIDATE_LABEL}):", f"{FENCE}{esc(f.candidate_index)}{FENCE}"]
+        lines += ["", f"*What to try* · {SLACK_CANDIDATE_LABEL}", f"{FENCE}{esc(f.candidate_index)}{FENCE}"]
+    if f.trial is not None:
+        lines += ["", bold(esc(trial_title(f.trial)))]
+        lines += [f"• {label}: {esc(text)}" if label else f"• {esc(text)}" for label, text in trial_bullets(f.trial)]
     if f.consequences:
-        lines.append("*Consequences:*")
-        for line in consequences_lines(f.consequences, limit=5):
-            lines.append(("    ◦ " + esc(line.strip()[2:])) if line.startswith("  ") else f"• {esc(line)}")
+        lines += ["", "*What the change touches*", *consequence_bullets(f.consequences)]
     query = " ".join(split_comments(f.statement.query)[1].split())
-    lines += ["*Statement:*", f"{FENCE}{esc(truncate(query, QUERY_PREVIEW))}{FENCE}"]
+    lines += ["", "*Statement*", f"{FENCE}{esc(truncate(query, QUERY_PREVIEW))}{FENCE}"]
+    if f.plan_note:
+        lines.append(italic(esc(f"Plan: {f.plan_note}")))
     return "\n".join(lines)
+
+
+def _joined(items: list[str], limit: int = CONSEQUENCE_LIMIT) -> str:
+    text = " · ".join(items[:limit])
+    return text + (f" · and {len(items) - limit} more" if len(items) > limit else "")
+
+
+def consequence_bullets(c: Consequences) -> list[str]:
+    bare = c.table.rsplit(".", 1)[-1]
+    lines = [f"• Table {esc(c.table)}: ~{fmt.rows(c.reltuples)} rows, {fmt.size(c.total_bytes)}, "
+             f"{fmt.plural(c.index_count, 'existing index', 'existing indexes')}"]
+    if c.writers:
+        names = [w.kind if w.label in (f"{w.kind} on {c.table}", f"{w.kind} on {bare}") else w.label
+                 for w in c.writers]
+        items = [f"{name} {w.rate}" for name, w in zip(names, c.writers, strict=True)]
+        lines.append(f"• Writes that maintain one more index entry: {esc(_joined(items))}")
+    else:
+        lines.append("• No other reviewed statement writes to this table.")
+    if c.readers:
+        items = [f"{r.label} {r.rate} ({fmt.pct(r.share_pct)})" for r in c.readers]
+        lines.append(f"• Reads whose plan may change: {esc(_joined(items))}")
+    else:
+        lines.append("• No other reviewed statement reads this table.")
+    if c.low_volume_statements:
+        lines.append(f"• {low_volume_text(c.low_volume_statements)}")
+    lines.append(f"• Benefit is at most {fmt.pct(c.benefit_upper_bound_pct)} of database time "
+                 "(this statement's share; an upper bound)")
+    return lines
 
 
 def render_hygiene(review: Review) -> str | None:
     h = review.hygiene
     if not (h.unused or h.duplicates or h.invalid or h.fk_missing):
         return None
-    lines = ["*Index hygiene*"]
+    lines = ["*Index clean-up*"]
     if h.unused:
-        lines.append(f"*Unused indexes* ({len(h.unused)}, {fmt.size(h.unused_bytes)}):")
-        for u in h.unused[:10]:
+        lines += ["", f"*Unused indexes ({len(h.unused)}, {fmt.size(h.unused_bytes)})*"]
+        for u in h.unused[:HYGIENE_LIMIT]:
             ix = u.index
-            lines.append(f"• `{esc(ix.name)}` on {esc(ix.table_name)} — {fmt.size(ix.bytes)} — "
-                         f"{scans_text(ix)} — table writes {u.table_writes:,}")
-        if len(h.unused) > 10:
-            lines.append(f"• …and {len(h.unused) - 10} more in the full report.")
-        lines.append(f"_{esc(UNUSED_CAUTION)}_")
+            lines.append(f"• {code(esc(ix.name))} on {esc(ix.table_name)} · {fmt.size(ix.bytes)} · "
+                         f"{scans_text(ix)} · table writes {u.table_writes:,}")
+        lines += _more(len(h.unused), HYGIENE_LIMIT)
+        lines.append(italic(esc(UNUSED_CAUTION)))
     if h.duplicates:
-        lines.append("*Duplicate indexes:*")
-        lines += [f"• `{esc(d.redundant.name)}` is covered by `{esc(d.covered_by.name)}` "
-                  f"({fmt.size(d.redundant.bytes)})" for d in h.duplicates[:10]]
+        size = sum({d.redundant.index_id: d.redundant.bytes for d in h.duplicates}.values())
+        lines += ["", f"*Duplicate indexes ({len(h.duplicates)}, {fmt.size(size)})*"]
+        lines += [f"• {code(esc(d.redundant.name))} is covered by {code(esc(d.covered_by.name))} · "
+                  f"{fmt.size(d.redundant.bytes)}" for d in h.duplicates[:HYGIENE_LIMIT]]
+        lines += _more(len(h.duplicates), HYGIENE_LIMIT)
     if h.invalid:
-        lines.append("*Invalid indexes* (failed concurrent builds; drop and rebuild):")
-        lines += [f"• `{esc(ix.name)}` on {esc(ix.table_name)}" for ix in h.invalid[:10]]
+        size = sum(ix.bytes for ix in h.invalid)
+        lines += ["", f"*Invalid indexes ({len(h.invalid)}, {fmt.size(size)})*",
+                  "_Failed concurrent builds; drop and rebuild them._"]
+        lines += [f"• {code(esc(ix.name))} on {esc(ix.table_name)} · {fmt.size(ix.bytes)}"
+                  for ix in h.invalid[:HYGIENE_LIMIT]]
+        lines += _more(len(h.invalid), HYGIENE_LIMIT)
     if h.fk_missing:
-        lines.append("*Foreign keys without an index:*")
-        lines += [f"• `{esc(m.fk.name)}` on {esc(m.fk.table_name)} ({esc(', '.join(m.fk.columns))})"
-                  for m in h.fk_missing[:10]]
+        lines += ["", f"*Foreign keys without an index ({len(h.fk_missing)})*"]
+        lines += [f"• {code(esc(m.fk.name))} on {esc(m.fk.table_name)} ({esc(', '.join(m.fk.columns))})"
+                  for m in h.fk_missing[:HYGIENE_LIMIT]]
+        lines += _more(len(h.fk_missing), HYGIENE_LIMIT)
     return "\n".join(lines)
 
 
@@ -151,8 +301,13 @@ def render_other_users(review: Review) -> str | None:
     lines = ["*Other database users*",
              "_Not reviewed for index advice, but their load competes with the application._"]
     for u in review.other_users:
-        lines.append(f"*{esc(u.rolname)}* — {fmt.pct(u.share_pct)} of database time ({fmt.hours(u.hours)})")
-        lines += [f"• {esc(other_statement_line(s))}" for s in u.heaviest]
+        line = f"{bold(esc(u.rolname))} · *{fmt.pct(u.share_pct)}* of database time ({fmt.hours(u.hours)})"
+        if slow := slow_statements_text(u):
+            line += f" · {slow}"
+        lines += ["", line]
+        for s in u.heaviest:
+            text, stats = other_statement_parts(s)
+            lines.append(f"• {code(esc(text))} · {esc(' · '.join(stats))}")
     return "\n".join(lines)
 
 
@@ -160,7 +315,7 @@ def render_slack(review: Review) -> SlackReport:
     report = SlackReport(render_summary(review))
     if review.stopped:
         return report
-    report.details = [render_finding(f, review) for f in review.findings]
+    report.details = [render_report_details(review), *(render_finding(f, review) for f in review.findings)]
     if others := render_other_users(review):
         report.details.append(others)
     if hygiene := render_hygiene(review):
@@ -178,9 +333,46 @@ def truncate(text: str, limit: int) -> str:
     return cut + "…"
 
 
+def _paragraphs(text: str) -> list[str]:
+    blocks, current, in_code = [], [], False
+    for line in text.split("\n"):
+        if line == "" and not in_code:
+            if current:
+                blocks.append("\n".join(current))
+            current = []
+            continue
+        current.append(line)
+        if line.count(FENCE) % 2 == 1:
+            in_code = not in_code
+    if current:
+        blocks.append("\n".join(current))
+    return blocks
+
+
 def split_message(text: str, limit: int = SLACK_LIMIT) -> list[str]:
     if len(text) <= limit:
         return [text]
+    chunks: list[str] = []
+    current = ""
+    for block in _paragraphs(text):
+        joined = block if not current else current + "\n\n" + block
+        if len(joined) <= limit:
+            current = joined
+            continue
+        if current:
+            chunks.append(current)
+        if len(block) <= limit:
+            current = block
+        else:
+            parts = _split_lines(block, limit)
+            chunks.extend(parts[:-1])
+            current = parts[-1]
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _split_lines(text: str, limit: int) -> list[str]:
     chunks: list[str] = []
     current = ""
     in_code = False

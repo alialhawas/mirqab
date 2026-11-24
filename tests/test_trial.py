@@ -1,0 +1,801 @@
+import re
+
+import psycopg
+import pytest
+from fakes import TRIAL_TABLES, FakeTrialDatabase, demo_source, instance_row
+from typer.testing import CliRunner
+
+from mirqab import cli, llm
+from mirqab import trial as T
+from mirqab.analyze.params import param_uses
+from mirqab.analyze.plans import candidate_index_sql
+from mirqab.config import Config, TrialSettings, load_config, save_config
+from mirqab.models import (
+    TRIAL_CONFIRMED,
+    TRIAL_NOT_USED,
+    TRIAL_SMALL_GAIN,
+    TRIAL_UNTESTED,
+    Finding,
+    Measurement,
+    PeriodStatement,
+    PlanSummary,
+    Review,
+    TableFact,
+    TrialResult,
+)
+from mirqab.report_markdown import render_markdown
+from mirqab.report_slack import render_finding, render_report_details, render_summary
+from mirqab.sources.base import UnsafeQueryError
+
+ORDERS = "SELECT * FROM orders WHERE customer_id = $1 AND status = $2"
+ORDERS_INDEX = candidate_index_sql("orders", ["customer_id", "status"])
+PRESENCE = ('UPDATE "UserPresenceSessions" AS u SET "EndReason" = $1, "DisconnectedAt" = $2 '
+            'WHERE u."ConnectionId" = $3 AND u."DisconnectedAt" IS NULL')
+PRESENCE_INDEX = candidate_index_sql("UserPresenceSessions", ["ConnectionId"], '"DisconnectedAt" IS NULL')
+TRIAL_DSN = "postgresql://mirqab_trial:stagingSECRET99@staging.internal:5432/staging"
+
+
+def finding(query: str = ORDERS, candidate: str | None = ORDERS_INDEX, rank: int = 1, rows: float = 2_400_000,
+            table: str = "orders") -> Finding:
+    stmt = PeriodStatement("app", str(rank), 126_000, 126_000 * 140.0, 126_000, 126_000 * 25_000, 0, 0.0, query, 14)
+    return Finding(rank=rank, statement=stmt, kind=query.split()[0].upper(), tables=[table], caller="",
+                   share_pct=20.0, diagnosis="seq_scan_big_table", headline="reads a whole big table",
+                   explanation="It reads everything.", reason="Scans all ~2.4M rows of orders: 25,000 blocks per call.",
+                   candidate_index=candidate, table_facts=[TableFact(table, rows, 900 * 2**20)])
+
+
+def review_with(*findings: Finding) -> Review:
+    from fakes import NOW
+
+    return Review(database="shop", source_name="fake://demo", server_version="17.2", generated_at=NOW, period=None,
+                  findings=list(findings))
+
+
+def trial_cfg(**kw) -> Config:
+    return Config(source_type="postgres", postgres_dsn="postgresql://reader:pw@db/shop", trial_dsn=TRIAL_DSN,
+                  trial=TrialSettings(confirmed_not_production=True, **kw))
+
+
+@pytest.fixture
+def fake_trial(monkeypatch):
+    made: list[FakeTrialDatabase] = []
+    options: dict = {}
+
+    def opener(dsn, settings):
+        db = FakeTrialDatabase(settings=settings, **options)
+        made.append(db)
+        return db
+
+    monkeypatch.setattr(T, "open_trial", opener)
+    return made, options
+
+
+# --- configuration ---------------------------------------------------------------------------------------
+
+
+def test_trial_config_round_trip_env_secret_and_redaction(tmp_path):
+    cfg = trial_cfg(runs=5, statement_timeout_ms=10_000, build_timeout_s=120)
+    path = save_config(cfg, tmp_path / "c.toml")
+    text = path.read_text()
+    assert "[trial]" in text and "confirmed_not_production = true" in text and "runs = 5" in text
+    assert load_config(path, env={}) == cfg
+    env_dsn = "postgresql://other:envSECRET123@stage2/app"
+    loaded = load_config(path, env={"MIRQAB_TRIAL_DSN": env_dsn})
+    assert loaded.trial_dsn == env_dsn and loaded.trial_configured()
+    assert env_dsn in loaded.secrets() and "envSECRET123" in loaded.secrets()
+    assert "stagingSECRET99" not in cli.to_toml(cfg, include_secrets=False)
+    defaults = load_config(tmp_path / "missing.toml", env={})
+    assert defaults.trial == TrialSettings() and not defaults.trial_configured()
+    assert (defaults.trial.runs, defaults.trial.statement_timeout_ms, defaults.trial.build_timeout_s) == (3, 30000, 600)
+
+
+def test_unconfirmed_trial_is_not_written_and_unknown_keys_fail(tmp_path):
+    path = save_config(Config(source_type="postgres", trial_dsn=TRIAL_DSN), tmp_path / "c.toml")
+    assert "[trial]" not in path.read_text()
+    assert not load_config(path, env={"MIRQAB_TRIAL_DSN": TRIAL_DSN}).trial_configured()
+    path.write_text("[trial]\nrun = 3\n")
+    with pytest.raises(cli.ConfigError, match="run"):
+        load_config(path, env={})
+
+
+# --- same-instance guard ---------------------------------------------------------------------------------
+
+
+def test_same_instance_rules():
+    a = instance_row()
+    assert T.same_instance(a, dict(a))
+    assert T.same_instance(a, instance_row(addr=None, port=None))
+    assert T.same_instance(a, instance_row(addr="192.168.1.20"))
+    assert not T.same_instance(a, instance_row(db="staging"))
+    assert not T.same_instance(a, instance_row(started="2026-11-01 00:00:00.000001"))
+    clone_a = instance_row(system_identifier="7300000000000000001")
+    clone_b = instance_row(system_identifier="7300000000000000001", started="2026-10-02 09:00:00.5")
+    assert not T.same_instance(clone_a, clone_b)
+    assert not T.same_instance(instance_row(started=None), instance_row(started=None))
+
+
+def test_compare_instances_refuses_the_reviewed_database_and_warns_on_a_shared_server():
+    db = FakeTrialDatabase(responses={"instance": [instance_row()]})
+    assert T.compare_instances(demo_source(), db).problem == T.SAME_DATABASE
+    db = FakeTrialDatabase(responses={"instance": [instance_row(db="staging")]})
+    result = T.compare_instances(demo_source(), db)
+    assert result.problem == "" and result.shared_server
+    assert "same PostgreSQL server" in result.warnings[0]
+    result = T.compare_instances(demo_source(), FakeTrialDatabase())
+    assert result.problem == "" and not result.shared_server and result.warnings == []
+
+
+def test_reviewed_source_error_refuses_the_trial():
+    source = demo_source()
+    source.responses["instance"] = cli.SourceError("boom")
+    assert T.compare_instances(source, FakeTrialDatabase()).problem.startswith("could not compare it")
+
+
+# --- what the trial connection accepts -------------------------------------------------------------------
+
+
+def test_candidate_is_accepted_and_renamed():
+    db = FakeTrialDatabase()
+    name = db.create_trial_index(PRESENCE_INDEX)
+    assert re.fullmatch(r"mirqab_trial_[0-9a-f]{8}", name)
+    assert db.created == [f'CREATE INDEX CONCURRENTLY "{name}" ON "public"."UserPresenceSessions" ("ConnectionId") '
+                          'WHERE "DisconnectedAt" IS NULL']
+    db.drop_trial_index(name)
+    assert db.dropped == [name]
+    assert [s for s in db.statements if s.startswith(("SET default", "CREATE", "DROP"))] == [
+        "SET default_transaction_read_only = off", db.created[0], "SET default_transaction_read_only = on",
+        "SET default_transaction_read_only = off", f'DROP INDEX CONCURRENTLY IF EXISTS "public"."{name}"',
+        "SET default_transaction_read_only = on"]
+
+
+BAD_CANDIDATES = [
+    "DROP TABLE orders;",
+    ORDERS_INDEX.replace(";", "; DROP TABLE orders;"),
+    ORDERS_INDEX.replace("CONCURRENTLY ", ""),
+    ORDERS_INDEX.replace("INDEX", "UNIQUE INDEX"),
+    ORDERS_INDEX.replace("(customer_id", "USING gin (customer_id"),
+    ORDERS_INDEX.replace("orders_customer_id_status_idx", "evil"),
+    ORDERS_INDEX + "\n",
+    "CREATE INDEX CONCURRENTLY orders_lower_idx ON orders (lower(status));",
+    "/* x */ " + ORDERS_INDEX,
+    candidate_index_sql("pg_catalog.pg_class", ["oid"]),
+    candidate_index_sql("orders", ["status"], "pg_terminate_backend(1) IS NULL"),
+    candidate_index_sql("orders", ["status"], "status = (SELECT 1)"),
+    candidate_index_sql("orders", ["status"], "o.status = 'open'"),
+    candidate_index_sql("orders", ["status"], "status IN ('a', 'b')"),
+    candidate_index_sql("orders", ["status"], "status = 'a'\nDROP TABLE orders"),
+    "ALTER TABLE orders ADD COLUMN x int;",
+    "",
+]
+
+
+@pytest.mark.parametrize("bad", BAD_CANDIDATES)
+def test_anything_but_a_candidate_is_refused(bad):
+    db = FakeTrialDatabase()
+    with pytest.raises(UnsafeQueryError):
+        db.create_trial_index(bad)
+    assert db.created == []
+    assert not any(s.startswith(("CREATE", "DROP", "ALTER")) for s in db.statements)
+
+
+def test_a_literal_in_the_predicate_is_quoted_by_psycopg():
+    candidate = T.parse_candidate(candidate_index_sql("orders", ["customer_id"], "status = 'o''x'"))
+    text = candidate.statement("mirqab_trial_00000000", "public").as_string(None)
+    assert text == ('CREATE INDEX CONCURRENTLY "mirqab_trial_00000000" ON "public"."orders" ("customer_id") '
+                    "WHERE \"status\" = 'o''x'")
+
+
+def test_index_on_a_view_or_missing_table_is_refused():
+    db = FakeTrialDatabase()
+    TRIAL_TABLES["a_view"] = {**TRIAL_TABLES["orders"], "name": "a_view", "relkind": "v"}
+    try:
+        with pytest.raises(UnsafeQueryError, match="not a table"):
+            db.create_trial_index(candidate_index_sql("a_view", ["status"]))
+        with pytest.raises(UnsafeQueryError, match="not a table"):
+            db.create_trial_index(candidate_index_sql("nope", ["status"]))
+    finally:
+        del TRIAL_TABLES["a_view"]
+    assert db.created == []
+
+
+@pytest.mark.parametrize("name", ["orders_pkey", "mirqab_trial_", "mirqab_trial_ABCDEF12", "mirqab_trial_1234567",
+                                  'mirqab_trial_12345678"; DROP TABLE orders; --', "x.mirqab_trial_12345678"])
+def test_drop_refuses_other_names(name):
+    db = FakeTrialDatabase()
+    with pytest.raises(UnsafeQueryError):
+        db.drop_trial_index(name)
+    assert not any(s.startswith("DROP") for s in db.statements)
+
+
+@pytest.mark.parametrize("sql", ["DROP TABLE orders", "UPDATE orders SET status = 'x'", "SELECT 1; DELETE FROM orders",
+                                 "CREATE INDEX x ON orders (status)", "SELECT nextval('s')",
+                                 "SELECT * FROM orders FOR UPDATE", "EXPLAIN ANALYZE DELETE FROM orders"])
+def test_query_refuses_anything_that_writes(sql):
+    db = FakeTrialDatabase()
+    with pytest.raises(UnsafeQueryError):
+        db.query(sql)
+    assert db.statements == []
+
+
+@pytest.mark.parametrize("sql", ["DELETE FROM orders", "SHOW work_mem", "EXPLAIN SELECT 1", "VACUUM orders",
+                                 "WITH d AS (DELETE FROM orders RETURNING 1) SELECT * FROM d"])
+def test_explain_accepts_only_a_select(sql):
+    db = FakeTrialDatabase()
+    for analyze in (False, True):
+        with pytest.raises(UnsafeQueryError):
+            db.explain(sql, analyze=analyze)
+    assert db.statements == []
+
+
+def test_write_path_refuses_anything_but_trial_ddl():
+    db = FakeTrialDatabase()
+    with pytest.raises(UnsafeQueryError):
+        db._write(psycopg.sql.SQL("DROP TABLE orders"))
+    with pytest.raises(UnsafeQueryError):
+        db._write(psycopg.sql.SQL('DROP INDEX CONCURRENTLY IF EXISTS "public"."orders_pkey"'))
+    assert db.statements == []
+
+
+# --- sample values ---------------------------------------------------------------------------------------
+
+
+TYPES = {("orders", "customer_id"): "bigint", ("orders", "status"): "character varying(20)",
+         ("orders", "created_at"): "timestamp with time zone", ("orders", "flag"): "boolean",
+         ("UserPresenceSessions", "ConnectionId"): "text"}
+
+
+def samples(sql: str, rows_per_call: float | None = 12.0, stats=None):
+    db = FakeTrialDatabase(responses={"trial_stats": stats} if stats is not None else None)
+    return T.sample_values(db, sql, TYPES, rows_per_call)
+
+
+def test_sample_values_for_each_comparison_kind():
+    s = samples("SELECT * FROM orders WHERE customer_id = $1 AND status = $2 AND customer_id = ANY($3) "
+                "AND status IN ($4) AND customer_id >= $5 AND customer_id < $6 AND $7 LIMIT $8 OFFSET $9")
+    assert s.missing == []
+    assert s.values == {
+        1: "CAST('4711' AS bigint)",
+        2: "CAST('open' AS character varying(20))",
+        3: "ARRAY[CAST('4711' AS bigint)]",
+        4: "CAST('open' AS character varying(20))",
+        5: "CAST('3000' AS bigint)",
+        6: "CAST('3999' AS bigint)",
+        7: "true",
+        8: "12",
+        9: "0",
+    }
+    assert s.describe() == "the most common values and histogram bounds on the trial database"
+
+
+def test_reversed_comparison_and_between_use_the_matching_bound():
+    s = samples("SELECT * FROM orders WHERE $1 > customer_id AND customer_id BETWEEN $2 AND $3")
+    assert s.values == {1: "CAST('3999' AS bigint)", 2: "CAST('3000' AS bigint)", 3: "CAST('3999' AS bigint)"}
+
+
+def test_equality_without_common_values_uses_the_middle_of_the_histogram():
+    s = samples('SELECT 1 FROM "UserPresenceSessions" AS u WHERE u."ConnectionId" = $1 AND u."DisconnectedAt" IS NULL')
+    assert s.values == {1: "CAST('conn-500' AS text)"} and s.from_histogram
+
+
+def test_only_common_values_are_described_as_such():
+    s = samples("SELECT * FROM orders WHERE status = $1")
+    assert s.values == {1: "CAST('open' AS character varying(20))"}
+    assert s.describe() == "the most common values on the trial database"
+
+
+def test_values_are_quoted_as_literals():
+    stats = [{"schema": "public", "table_name": "orders", "column_name": "status",
+              "common_value": "x'); DROP TABLE orders; --", "middle_bound": None, "upper_quarter_bound": None,
+              "last_bound": None}]
+    s = samples("SELECT * FROM orders WHERE status = $1", stats=stats)
+    assert s.values == {1: "CAST('x''); DROP TABLE orders; --' AS character varying(20))"}
+
+
+def test_parameters_without_a_sample_are_reported():
+    s = samples("SELECT * FROM orders WHERE created_at > $1 AND flag = $2 AND lower(status) = $3 AND customer_id = $4",
+                stats=[])
+    assert s.missing == [1, 2, 3, 4] and s.values == {} and s.describe() == ""
+    s = samples("SELECT * FROM orders WHERE created_at > $1 AND customer_id = $2")
+    assert s.missing == [1] and 2 in s.values
+
+
+def test_param_uses_keep_columns_and_kinds():
+    uses = param_uses("SELECT * FROM orders o WHERE o.customer_id <= $1 AND $2::bigint = o.customer_id", TYPES)
+    assert (uses[1].kind, uses[1].table, uses[1].column) == ("upper", "orders", "customer_id")
+    assert (uses[2].kind, uses[2].type_, uses[2].column_type) == ("equal", "BIGINT", "bigint")
+
+
+# --- classification ---------------------------------------------------------------------------------------
+
+
+def test_classification():
+    m = Measurement
+    assert T.classify(False, m(5000, 10, 3), m(10, 1, 3), 100, 1) == TRIAL_NOT_USED
+    assert T.classify(True, m(5000, 10, 3), m(2500, 5, 3), 100, 99) == TRIAL_CONFIRMED
+    assert T.classify(True, m(5000, 10, 3), m(2600, 5, 3), 100, 1) == TRIAL_SMALL_GAIN
+    assert T.classify(True, m(0, 1, 3), m(0, 1, 3), 100, 1) == TRIAL_SMALL_GAIN
+    assert T.classify(True, None, None, 100, 50) == TRIAL_CONFIRMED
+    assert T.classify(True, None, None, 100, 60) == TRIAL_SMALL_GAIN
+    assert T.classify(True, m(runs=3, timed_out=True), m(12, 1, 3), 100, 99) == TRIAL_CONFIRMED
+    assert T.classify(True, m(5000, 10, 3), m(runs=3, timed_out=True), 100, 10) == TRIAL_CONFIRMED
+
+
+# --- a whole trial against the fake database ------------------------------------------------------------------
+
+
+def test_run_trials_confirms_and_drops_every_index(fake_trial):
+    made, _ = fake_trial
+    review = review_with(finding(), finding(PRESENCE, PRESENCE_INDEX, 2, 3_100_000, "UserPresenceSessions"),
+                         finding(candidate=None, rank=3))
+    summary = T.run_trials(review, trial_cfg(), demo_source())
+    db = made[0]
+    assert summary.reason == "" and summary.tested == 2 and summary.candidates == 2
+    assert (summary.database, summary.role, summary.host) == ("staging", "mirqab_trial", "staging.internal:5432")
+    first = review.findings[0].trial
+    assert first.status == TRIAL_CONFIRMED and first.measured
+    assert (first.measured_before.blocks, first.measured_after.blocks) == (5200, 24)
+    assert first.plan_before.node == "Seq Scan" and first.plan_after.index == "the trial index"
+    assert first.index_bytes == 2_200_000 and first.build_seconds is not None
+    assert first.trial_rows == 2_000_000 and first.production_rows == 2_400_000
+    assert review.findings[2].trial is None
+    assert len(db.created) == 2 and db.existing == set() and db.closed
+    assert sorted(db.dropped) == sorted(re.search(r'"(mirqab_trial_\w+)"', c).group(1) for c in db.created)
+    assert len(db.analyzed) == 2 * 2 * 4
+    assert all("SELECT 1 FROM" in a or "SELECT * FROM orders" in a for a in db.analyzed)
+    assert not any("UPDATE" in s for s in db.statements)
+    order = [s.split()[0] for s in db.statements if s.startswith(("CREATE", "DROP"))]
+    assert order == ["CREATE", "DROP", "CREATE", "DROP"]
+
+
+def test_run_trials_drops_leftovers_first(fake_trial):
+    made, options = fake_trial
+    options["leftovers"] = ["mirqab_trial_deadbeef"]
+    summary = T.run_trials(review_with(finding()), trial_cfg(), demo_source())
+    assert made[0].dropped[0] == "mirqab_trial_deadbeef"
+    assert summary.warnings == ["Dropped 1 trial index left by an earlier run."]
+
+
+def test_index_not_used_and_small_gain(fake_trial):
+    _, options = fake_trial
+    options["use_index"] = False
+    review = review_with(finding())
+    T.run_trials(review, trial_cfg(), demo_source())
+    assert review.findings[0].trial.status == TRIAL_NOT_USED
+    options.update(use_index=True, after=(3000, 100.0))
+    review = review_with(finding())
+    T.run_trials(review, trial_cfg(), demo_source())
+    assert review.findings[0].trial.status == TRIAL_SMALL_GAIN
+
+
+def test_missing_sample_compares_plans_only(fake_trial):
+    made, options = fake_trial
+    options["responses"] = {"trial_stats": []}
+    review = review_with(finding())
+    T.run_trials(review, trial_cfg(), demo_source())
+    t = review.findings[0].trial
+    assert t.status == TRIAL_CONFIRMED and not t.measured and t.missing_samples == [1, 2]
+    assert made[0].analyzed == []
+
+
+def test_untestable_findings_say_why(fake_trial):
+    review = review_with(
+        finding(candidate=candidate_index_sql("missing_table", ["a"])),
+        finding(candidate=candidate_index_sql("orders", ["customer_id", "nope"]), rank=2),
+        finding("INSERT INTO orders SELECT * FROM orders WHERE customer_id = $1", rank=3),
+        finding("SELECT * FROM orders WHERE customer_id = $1 FOR UPDATE", rank=4),
+    )
+    summary = T.run_trials(review, trial_cfg(), demo_source())
+    reasons = [f.trial.reason for f in review.findings]
+    assert all(f.trial.status == TRIAL_UNTESTED for f in review.findings)
+    assert reasons[0] == "table missing_table does not exist on the trial database"
+    assert reasons[1] == "column nope of orders does not exist on the trial database"
+    assert reasons[2] == "a INSERT statement cannot be turned into a SELECT"
+    assert reasons[3].startswith("the statement cannot run as a read-only SELECT")
+    assert summary.tested == 0 and summary.reason == ""
+
+
+def test_a_role_without_ownership_is_reported(fake_trial):
+    TRIAL_TABLES["orders"]["owns"] = False
+    try:
+        review = review_with(finding())
+        T.run_trials(review, trial_cfg(), demo_source())
+    finally:
+        TRIAL_TABLES["orders"]["owns"] = True
+    assert review.findings[0].trial.reason == "role mirqab_trial does not own orders on the trial database"
+
+
+@pytest.mark.parametrize("stage", ["analyze_after", "explain_after", "trial_index_size", "create"])
+def test_a_failure_does_not_fail_the_run_and_the_index_is_dropped(fake_trial, stage):
+    made, options = fake_trial
+    options["fail"] = {stage: T.TrialTimeout("canceling statement due to statement timeout", "QueryCanceled")
+                       if stage == "create" else T.TrialError(f"{stage} broke", "InternalError")}
+    review = review_with(finding(), finding(rank=2))
+    summary = T.run_trials(review, trial_cfg(), demo_source())
+    db = made[0]
+    assert db.existing == set() and db.current is None and db.closed
+    assert len(db.dropped) == len(db.created) == 2
+    t = review.findings[0].trial
+    if stage == "analyze_after":
+        assert t.status == TRIAL_UNTESTED
+        assert t.reason == "the statement failed on the trial database with the sample values (InternalError)"
+    elif stage == "create":
+        assert t.reason == "canceling statement due to statement timeout"
+    else:
+        assert t.reason == f"{stage} broke"
+    assert summary.tested == 0 and summary.reason == ""
+
+
+def test_failure_messages_do_not_carry_sample_values(fake_trial):
+    _, options = fake_trial
+    options["fail"] = {"analyze_before": T.TrialError('invalid input syntax for type bigint: "4711"',
+                                                      "InvalidTextRepresentation")}
+    review = review_with(finding())
+    T.run_trials(review, trial_cfg(), demo_source())
+    assert "4711" not in review.findings[0].trial.reason
+    assert "InvalidTextRepresentation" in review.findings[0].trial.reason
+
+
+@pytest.mark.parametrize("responses, reason", [
+    ({"trial_server": [{"version_num": 170002, "version": "17.2", "database": "staging", "role": "r",
+                        "in_recovery": True}]}, "standby"),
+    ({"instance": [instance_row()]}, T.SAME_DATABASE),
+    ({"trial_tables": [{"total": 12, "indexable": 0}]}, "can index none of the 12 user tables"),
+])
+def test_session_problems_mark_every_finding_and_create_nothing(fake_trial, responses, reason):
+    made, options = fake_trial
+    options["responses"] = responses
+    review = review_with(finding(), finding(rank=2))
+    summary = T.run_trials(review, trial_cfg(), demo_source())
+    assert reason in summary.reason
+    assert all(f.trial.status == TRIAL_UNTESTED and reason in f.trial.reason for f in review.findings)
+    assert made[0].created == [] and made[0].closed
+
+
+def test_another_running_trial_blocks_this_one(fake_trial):
+    _, options = fake_trial
+    options["fail"] = {"locked": True}
+    summary = T.run_trials(review_with(finding()), trial_cfg(), demo_source())
+    assert summary.reason == "another Mirqab trial is running on this database"
+
+
+def test_connection_failure_is_redacted(monkeypatch):
+    def refuse(dsn, settings):
+        raise T.TrialError(f"could not connect to the trial database: bad password in {dsn}")
+
+    monkeypatch.setattr(T, "open_trial", refuse)
+    review = review_with(finding())
+    summary = T.run_trials(review, trial_cfg(), demo_source())
+    assert "stagingSECRET99" not in summary.reason and "could not connect" in summary.reason
+    assert review.findings[0].trial.status == TRIAL_UNTESTED
+
+
+def test_placeholder_plans_on_older_trial_servers(fake_trial):
+    made, options = fake_trial
+    options["responses"] = {"trial_server": [{"version_num": 150004, "version": "15.4", "database": "staging",
+                                              "role": "mirqab_trial", "in_recovery": False}]}
+    review = review_with(finding())
+    T.run_trials(review, trial_cfg(), demo_source())
+    explains = [s for s in made[0].statements if s.startswith("EXPLAIN") and "ANALYZE" not in s]
+    assert explains and all(s.startswith("EXPLAIN (FORMAT JSON) ") and "(SELECT NULL::bigint)" in s
+                            for s in explains)
+    assert review.findings[0].trial.status == TRIAL_CONFIRMED
+
+
+# --- reports ------------------------------------------------------------------------------------------------
+
+
+def result(status: str, **kw) -> TrialResult:
+    base = dict(database="staging", trial_rows=2_000_000, production_rows=2_400_000, build_seconds=1.24,
+                index_bytes=2_200_000, plan_before=PlanSummary("Seq Scan", None, 7629),
+                plan_after=PlanSummary("Index Scan", "the trial index", 8.4, True),
+                measured_before=Measurement(5200, 210.0, 3), measured_after=Measurement(24, 0.3, 3),
+                sample_values="the most common values on the trial database")
+    base.update(kw)
+    return TrialResult(status, **base)
+
+
+def rendered(t: TrialResult) -> tuple[str, str, str]:
+    f = finding()
+    f.trial = t
+    review = review_with(f)
+    return render_summary(review), render_finding(f, review), render_markdown(review)
+
+
+def test_confirmed_rendering():
+    summary, detail, markdown = rendered(result(TRIAL_CONFIRMED))
+    assert "Scans all ~2.4M rows of orders: 25,000 blocks per call. Trial: confirmed, 5,200 → 24 blocks." in summary
+    block = detail.split("*Tested on staging*\n")[1].split("\n\n")[0]
+    assert block == (
+        "• Result: The planner uses the index, and blocks per call fall from 5,200 to 24.\n"
+        "• Planner: Seq Scan, cost 7,629 → Index Scan using the trial index, cost 8.4\n"
+        "• Measured: 5,200 → 24 blocks per call · 210 ms → 0.3 ms · median of 3 runs with the most common values "
+        "on the trial database\n"
+        "• Index: built in 1.2 s · 2.1 MB on the trial database")
+    assert detail.index("*What to try*") < detail.index("*Tested on staging*") < detail.index("*Statement*")
+    assert "Tested on staging:\n\n- Result: The planner uses the index, and blocks per call fall from 5,200 to 24." \
+           in markdown
+    assert "— Scans all ~2.4M rows of orders: 25,000 blocks per call. Trial: confirmed, 5,200 → 24 blocks." \
+           in markdown
+
+
+def test_small_trial_table_adds_the_size_note():
+    _, detail, markdown = rendered(result(TRIAL_CONFIRMED, trial_rows=50_000))
+    note = ("The trial table has 50k rows; production has ~2.4M. This shows the index is used, not how much time "
+            "production saves.")
+    assert f"• {note}" in detail and f"- {note}" in markdown
+
+
+def test_unmeasured_small_gain_not_used_and_untested_rendering():
+    summary, detail, _ = rendered(result(TRIAL_CONFIRMED, measured_before=None, measured_after=None,
+                                         missing_samples=[2], sample_values=""))
+    assert "Trial: confirmed, cost 7,629 → 8.4." in summary
+    assert "• Result: The planner uses the index, and the estimated cost falls from 7,629 to 8.4." in detail
+    assert ("• Measured: not measured: no sample value for $2 in the trial database's statistics, so only the plans "
+            "are compared") in detail
+    summary, detail, _ = rendered(result(TRIAL_SMALL_GAIN, measured_after=Measurement(3000, 150.0, 3)))
+    assert "Trial: index used, small gain." in summary
+    assert "but blocks per call fall by less than half (5,200 to 3,000)" in detail
+    summary, detail, _ = rendered(result(TRIAL_NOT_USED, plan_after=PlanSummary("Seq Scan", None, 7629)))
+    assert "Trial: index not used." in summary
+    assert "• Result: The planner does not use the index on the trial database." in detail
+    summary, detail, markdown = rendered(TrialResult(TRIAL_UNTESTED, reason="table orders does not exist on the "
+                                                                            "trial database", database="staging"))
+    assert "Trial: could not test." in summary
+    assert detail.split("*Tested on staging*\n")[1].split("\n\n")[0] == (
+        "• Result: Could not test: table orders does not exist on the trial database.")
+    assert "- Result: Could not test: table orders does not exist on the trial database." in markdown
+    for text in (summary,):
+        for banned in ("!", "fix", "Fix", "|", "#", "\n "):
+            assert banned not in text
+
+
+def test_timed_out_rendering():
+    _, detail, _ = rendered(result(TRIAL_CONFIRMED, measured_before=Measurement(runs=3, timed_out=True)))
+    assert "• Result: The planner uses the index. Without it, the statement ran past the time limit." in detail
+    assert ("• Measured: without the index, the statement ran past the time limit · with it 24 blocks per call, "
+            "0.3 ms · median of 3 runs") in detail
+
+
+def test_report_details_has_a_staging_trial_line():
+    from mirqab.models import TrialSummary
+
+    review = review_with(finding())
+    review.trial = TrialSummary("staging", "staging.internal:5432", "mirqab_trial", 3, 2)
+    text = render_report_details(review)
+    assert "*Staging trial*\n• staging at staging.internal:5432 as mirqab_trial · 2 of 3 candidate indexes tested" \
+           in text
+    review.trial = TrialSummary(host="staging.internal:5432", reason="skipped in a dry run (add --trial to include it)")
+    assert ("*Staging trial*\n• Did not run: skipped in a dry run (add --trial to include it) "
+            "(staging.internal:5432)") in render_report_details(review)
+    assert "- Staging trial: Did not run" in render_markdown(review)
+
+
+def test_llm_evidence_has_only_status_and_numbers():
+    f = finding()
+    f.trial = result(TRIAL_CONFIRMED, reason="secret table detail")
+    item = llm.finding_evidence(f)["staging_trial"]
+    assert item == {"status": "confirmed", "blocks_per_call_before": 5200.0, "blocks_per_call_after": 24.0,
+                    "ms_before": 210.0, "ms_after": 0.3, "estimated_cost_before": 7629.0,
+                    "estimated_cost_after": 8.4}
+    assert "staging_trial" not in llm.finding_evidence(finding())
+
+
+# --- command line ---------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def run_env(tmp_path, monkeypatch, fake_trial):
+    config = tmp_path / "config.toml"
+    save_config(Config(source_type="postgres", slack_method="bot", slack_channel="C0123",
+                       trial=TrialSettings(confirmed_not_production=True)), config)
+    monkeypatch.setenv("MIRQAB_POSTGRES_DSN", "postgresql://reader:hunter2hunter2@db.internal:5432/shop")
+    monkeypatch.setenv("MIRQAB_SLACK_TOKEN", "xoxb-9999-8888-TOPSECRETTOKEN")
+    monkeypatch.setenv("MIRQAB_TRIAL_DSN", TRIAL_DSN)
+    monkeypatch.setattr(cli, "make_source", lambda cfg: demo_source())
+    made, _ = fake_trial
+    return tmp_path, config, made
+
+
+def flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def run_args(tmp, config, *extra):
+    return ["run", "--config", str(config), "--state", str(tmp / "s.db"), "--output", str(tmp / "r.md"), *extra]
+
+
+def test_dry_run_skips_the_trial_unless_asked(run_env):
+    tmp, config, made = run_env
+    result = CliRunner().invoke(cli.app, run_args(tmp, config, "--dry-run"))
+    assert result.exit_code == 0, result.output
+    assert made == []
+    assert "Staging trial skipped in a dry run; add --trial to include it." in result.output
+    assert "• Did not run: skipped in a dry run (add --trial to include it)" in result.output
+    result = CliRunner().invoke(cli.app, run_args(tmp, config, "--dry-run", "--trial"))
+    assert result.exit_code == 0, result.output
+    assert len(made) == 1 and made[0].created and made[0].existing == set()
+    assert "*Tested on staging*" in result.output and "Trial: confirmed, 5,200 → 24 blocks." in result.output
+    assert "stagingSECRET99" not in result.output
+
+
+def test_normal_run_tests_by_default_and_no_trial_turns_it_off(run_env):
+    tmp, config, made = run_env
+    result = CliRunner().invoke(cli.app, run_args(tmp, config, "--no-slack"))
+    assert result.exit_code == 0, result.output
+    assert len(made) == 1 and "Tested 2 of 2 candidate indexes on staging." in result.output
+    assert "Tested on staging:" in (tmp / "r.md").read_text()
+    result = CliRunner().invoke(cli.app, run_args(tmp, config, "--no-slack", "--no-trial"))
+    assert result.exit_code == 0 and len(made) == 1
+    assert "Staging trial: Did not run: turned off with --no-trial" in (tmp / "r.md").read_text()
+
+
+def test_trial_errors_never_fail_the_run(run_env, monkeypatch):
+    tmp, config, made = run_env
+
+    def broken(dsn, settings):
+        raise RuntimeError("connection reset")
+
+    monkeypatch.setattr(T, "open_trial", broken)
+    result = CliRunner().invoke(cli.app, run_args(tmp, config, "--dry-run", "--trial"))
+    assert result.exit_code == 0, result.output
+    assert "Staging trial did not run: connection reset" in result.output
+    assert "Trial: could not test." in result.output
+
+
+def test_unconfigured_trial_is_silent_unless_asked(run_env, tmp_path):
+    tmp, config, made = run_env
+    save_config(Config(source_type="postgres", slack_method="bot", slack_channel="C0123"), config)
+    result = CliRunner().invoke(cli.app, run_args(tmp, config, "--dry-run"))
+    assert result.exit_code == 0 and "Staging trial" not in result.output and made == []
+    result = CliRunner().invoke(cli.app, run_args(tmp, config, "--dry-run", "--trial"))
+    assert result.exit_code == 0 and "Staging trial skipped: it is not configured." in result.output
+
+
+def test_check_shows_the_trial_row(run_env, fake_trial):
+    tmp, config, _ = run_env
+    _, options = fake_trial
+    args = ["check", "--config", str(config), "--state", str(tmp / "s.db")]
+    result = CliRunner().invoke(cli.app, args)
+    assert result.exit_code == 0, result.output
+    assert ("Staging trial ready: database staging at staging.internal:5432 as mirqab_trial, can index 38 of 40 "
+            "tables") in flat(result.output)
+    options["responses"] = {"instance": [instance_row()]}
+    result = CliRunner().invoke(cli.app, args)
+    assert result.exit_code == 0
+    assert "problem: the trial database is the database being reviewed" in flat(result.output)
+    save_config(Config(source_type="postgres", slack_method="bot", slack_channel="C0123"), config)
+    result = CliRunner().invoke(cli.app, args)
+    assert re.search(r"Staging trial\s+not configured", result.output)
+
+
+# --- init -----------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def init_env(tmp_path, monkeypatch, fake_trial):
+    monkeypatch.setattr(cli, "make_source", lambda cfg: demo_source())
+    for var in ("MIRQAB_POSTGRES_DSN", "MIRQAB_SLACK_TOKEN", "MIRQAB_CONFIG", "MIRQAB_TRIAL_DSN"):
+        monkeypatch.delenv(var, raising=False)
+    made, options = fake_trial
+    return tmp_path / "config.toml", made, options
+
+
+BASE_ANSWERS = ["postgres", "postgresql://reader:hunter2hunter2@db.internal:5432/shop", "", "none", "none"]
+
+
+def test_init_interactive_trial_step(init_env):
+    path, made, _ = init_env
+    answers = BASE_ANSWERS + ["y", "", "staging.internal", "5432", "staging", "mirqab_trial", "stagingSECRET99", "y",
+                              "14", "y"]
+    result = CliRunner().invoke(cli.app, ["init", "--config", str(path)], input="\n".join(answers) + "\n")
+    assert result.exit_code == 0, result.output
+    out = result.output
+    assert "4. Staging trial (optional)" in out
+    assert "creates one temporary index on that database" in out and "never production" in out
+    assert "only a table owner can create an index" in out
+    assert "Test suggested indexes on a staging database? [y/N]" in out
+    assert "Staging endpoint (host)" in out and "Password or token (hidden)" in out
+    assert re.search(r"Separate from the reviewed database\s+yes, a different PostgreSQL server", out)
+    assert re.search(r"Tables it can index\s+38 of 40 user tables", out)
+    assert ("Mirqab will create and drop temporary indexes on database staging at staging.internal:5432. Confirm "
+            "this is not a production database [y/N]") in out
+    assert "stagingSECRET99" not in out
+    cfg = load_config(path, env={})
+    assert cfg.trial_configured()
+    assert cfg.trial_dsn == "postgresql://mirqab_trial:stagingSECRET99@staging.internal:5432/staging"
+    assert made[0].created == [] and made[0].closed
+
+
+def test_init_without_confirmation_does_not_save_the_trial(init_env):
+    path, _, _ = init_env
+    answers = BASE_ANSWERS + ["y", TRIAL_DSN, "n", "14", "y"]
+    result = CliRunner().invoke(cli.app, ["init", "--config", str(path)], input="\n".join(answers) + "\n")
+    assert result.exit_code == 0, result.output
+    assert "The staging trial was not saved." in result.output
+    cfg = load_config(path, env={})
+    assert not cfg.trial_configured() and cfg.trial_dsn == "" and cfg.source_type == "postgres"
+
+
+def test_init_refuses_a_trial_role_that_owns_nothing(init_env):
+    path, _, options = init_env
+    options["responses"] = {"trial_tables": [{"total": 12, "indexable": 0}]}
+    answers = BASE_ANSWERS + ["y", TRIAL_DSN, "14", "y"]
+    result = CliRunner().invoke(cli.app, ["init", "--config", str(path)], input="\n".join(answers) + "\n")
+    assert result.exit_code == 0, result.output
+    assert "The staging trial was not saved: role mirqab_trial can index none of the 12 user tables" in flat(
+        result.output)
+    assert "Confirm this is not a production database" not in result.output
+    assert not load_config(path, env={}).trial_configured()
+
+
+def test_init_refuses_the_reviewed_database_as_trial(init_env):
+    path, _, options = init_env
+    options["responses"] = {"instance": [instance_row()]}
+    answers = BASE_ANSWERS + ["y", TRIAL_DSN, "14", "y"]
+    result = CliRunner().invoke(cli.app, ["init", "--config", str(path)], input="\n".join(answers) + "\n")
+    assert result.exit_code == 0, result.output
+    assert "the trial database is the database being reviewed" in flat(result.output)
+    assert not load_config(path, env={}).trial_configured()
+
+
+def test_init_yes_needs_trial_flag_and_env(init_env, monkeypatch):
+    path, made, _ = init_env
+    monkeypatch.setenv("MIRQAB_POSTGRES_DSN", "postgresql://reader:hunter2hunter2@db.internal:5432/shop")
+    base = ["init", "--yes", "--config", str(path), "--source", "postgres", "--slack-method", "none"]
+    result = CliRunner().invoke(cli.app, base + ["--trial"])
+    assert result.exit_code == 2 and "--yes --trial needs MIRQAB_TRIAL_DSN" in result.output
+    assert not path.exists()
+    monkeypatch.setenv("MIRQAB_TRIAL_DSN", TRIAL_DSN)
+    result = CliRunner().invoke(cli.app, base)
+    assert result.exit_code == 0 and made == []
+    assert "Staging trial: not configured." in result.output
+    assert not load_config(path, env={}).trial.confirmed_not_production
+    result = CliRunner().invoke(cli.app, base + ["--trial"])
+    assert result.exit_code == 0, result.output
+    assert "Staging trial on: database staging at staging.internal:5432 (confirmed by --trial)." in flat(result.output)
+    text = path.read_text()
+    assert "confirmed_not_production = true" in text and "stagingSECRET99" not in text
+    assert "MIRQAB_TRIAL_DSN is read from the environment" in result.output
+    assert load_config(path).trial_configured()
+    result = CliRunner().invoke(cli.app, base)
+    assert result.exit_code == 0 and "Staging trial: kept as configured." in result.output
+    assert load_config(path, env={}).trial.confirmed_not_production
+    result = CliRunner().invoke(cli.app, base + ["--no-trial"])
+    assert result.exit_code == 0 and "Staging trial: off." in result.output
+    assert "[trial]" not in path.read_text() and not load_config(path).trial_configured()
+
+
+def test_init_yes_trial_with_a_bad_database_saves_the_rest_and_fails(init_env, monkeypatch):
+    path, _, options = init_env
+    options["responses"] = {"instance": [instance_row()]}
+    monkeypatch.setenv("MIRQAB_POSTGRES_DSN", "postgresql://reader:hunter2hunter2@db.internal:5432/shop")
+    monkeypatch.setenv("MIRQAB_TRIAL_DSN", TRIAL_DSN)
+    result = CliRunner().invoke(cli.app, ["init", "--yes", "--config", str(path), "--source", "postgres",
+                                          "--slack-method", "none", "--trial"])
+    assert result.exit_code == 1
+    assert "the staging trial was not saved: the trial database is the database being reviewed" in flat(result.output)
+    cfg = load_config(path, env={})
+    assert cfg.source_type == "postgres" and not cfg.trial.confirmed_not_production
+
+
+def test_schedule_mentions_the_trial_secret(run_env):
+    tmp, config, _ = run_env
+    result = CliRunner().invoke(cli.app, ["schedule", "--config", str(config)])
+    assert "MIRQAB_TRIAL_DSN: ${{ secrets.MIRQAB_TRIAL_DSN }}" in result.output
+    assert "stagingSECRET99" not in result.output
+
+
+
+def test_init_keeps_a_configured_trial_when_enter_is_pressed(init_env):
+    path, _, _ = init_env
+    save_config(trial_cfg(), path)
+    answers = BASE_ANSWERS + ["", "", "y", "14", "y"]
+    result = CliRunner().invoke(cli.app, ["init", "--config", str(path)], input="\n".join(answers) + "\n")
+    assert result.exit_code == 0, result.output
+    assert "Test suggested indexes on a staging database? [Y/n]" in result.output
+    cfg = load_config(path, env={})
+    assert cfg.trial_configured() and cfg.trial_dsn == TRIAL_DSN
+    answers = BASE_ANSWERS + ["n", "14", "y"]
+    result = CliRunner().invoke(cli.app, ["init", "--config", str(path)], input="\n".join(answers) + "\n")
+    assert result.exit_code == 0 and "The staging trial is turned off." in result.output
+    assert not load_config(path, env={}).trial_configured()

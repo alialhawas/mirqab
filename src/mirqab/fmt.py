@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import UTC, datetime
 
 
 def num(value: float) -> str:
@@ -58,6 +58,14 @@ def plural(n: int, word: str, words: str | None = None) -> str:
 
 def day(value: datetime | None) -> str:
     return value.strftime("%Y-%m-%d") if value else "never"
+
+
+def when(value: datetime | None) -> str:
+    if value is None:
+        return "never"
+    if value.tzinfo is not None:
+        value = value.astimezone(UTC)
+    return value.strftime("%Y-%m-%d %H:%M UTC")
 
 
 def rows(value: float) -> str:

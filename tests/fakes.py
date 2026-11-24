@@ -3,7 +3,9 @@ import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from mirqab.config import TrialSettings
 from mirqab.sources.base import Source, SourceError
+from mirqab.trial import TrialDatabase
 
 PLANS = Path(__file__).parent / "fixtures" / "plans"
 NOW = datetime(2026, 11, 22, 6, 0, tzinfo=UTC)
@@ -196,7 +198,15 @@ def demo_responses(now: datetime = NOW, scale: float = 1.0, stats_reset: datetim
         "foreign_keys": fks,
         "columns": demo_columns(),
         "readonly": [readonly_row()],
+        "instance": [instance_row()],
     }
+
+
+def instance_row(**kw) -> dict:
+    row = {"db": "shop", "started": "2026-08-24 06:00:00.123456", "addr": "10.0.0.5", "port": 5432,
+           "in_recovery": False}
+    row.update(kw)
+    return row
 
 
 DEMO_COLUMNS = {
@@ -234,3 +244,135 @@ def demo_source(now: datetime = NOW, scale: float = 1.0, *, supports_generic_pla
                 **kw) -> FakeSource:
     return FakeSource(demo_responses(now, scale, **kw), demo_explains(),
                       supports_generic_plan=supports_generic_plan)
+
+
+TRIAL_TABLES = {
+    "orders": {"schema": "public", "name": "orders", "relkind": "r", "reltuples": 2_000_000.0,
+               "total_bytes": 700 * 2**20, "owns": True, "schema_create": True,
+               "columns": json.dumps(["id", "customer_id", "status", "created_at"])},
+    "UserPresenceSessions": {"schema": "public", "name": "UserPresenceSessions", "relkind": "r",
+                             "reltuples": 3_000_000.0, "total_bytes": 1_000 * 2**20, "owns": True,
+                             "schema_create": True,
+                             "columns": json.dumps(["Id", "UserId", "ConnectionId", "ConnectedAt", "DisconnectedAt",
+                                                    "EndReason"])},
+}
+
+TRIAL_STATS = [
+    {"schema": "public", "table_name": "orders", "column_name": "customer_id", "common_value": "4711",
+     "middle_bound": "2000", "upper_quarter_bound": "3000", "last_bound": "3999"},
+    {"schema": "public", "table_name": "orders", "column_name": "status", "common_value": "open",
+     "middle_bound": None, "upper_quarter_bound": None, "last_bound": None},
+    {"schema": "public", "table_name": "UserPresenceSessions", "column_name": "ConnectionId", "common_value": None,
+     "middle_bound": "conn-500", "upper_quarter_bound": "conn-750", "last_bound": "conn-999"},
+]
+
+
+def plan_output(node: str, relation: str, cost: float, index: str | None = None, blocks: float | None = None,
+                ms: float | None = None) -> dict:
+    plan = {"Node Type": node, "Relation Name": relation, "Total Cost": cost}
+    if index:
+        plan["Index Name"] = index
+    if blocks is not None:
+        plan["Shared Hit Blocks"] = int(blocks * 0.9)
+        plan["Shared Read Blocks"] = blocks - int(blocks * 0.9)
+    out = {"Plan": plan}
+    if ms is not None:
+        out["Execution Time"] = ms
+    return out
+
+
+class FakeTrialDatabase(TrialDatabase):
+    """Answers the trial module's queries from canned rows; plans change while a trial index exists."""
+
+    def __init__(self, *, settings: TrialSettings | None = None, responses: dict | None = None,
+                 before=(5200, 210.0), after=(24, 0.3), cost=(7629.0, 8.4), use_index: bool = True,
+                 fail: dict | None = None, leftovers: list[str] | None = None):
+        super().__init__(None, settings or TrialSettings(confirmed_not_production=True), "staging.internal:5432")
+        self.responses = {
+            "trial_server": [{"version_num": 170002, "version": "17.2", "database": "staging",
+                              "role": "mirqab_trial", "in_recovery": False}],
+            "instance": [instance_row(db="staging", started="2026-11-01 00:00:00.000001", addr="10.9.0.7")],
+            "trial_tables": [{"total": 40, "indexable": 38}],
+            "trial_stats": TRIAL_STATS,
+            "trial_index_size": [{"bytes": 2_200_000}],
+            "columns": demo_columns(),
+            **(responses or {}),
+        }
+        self.before, self.after, self.cost, self.use_index = before, after, cost, use_index
+        self.fail = fail or {}
+        self.existing: set[str] = set(leftovers or [])
+        self.current: str | None = None
+        self.statements: list[str] = []
+        self.created: list[str] = []
+        self.dropped: list[str] = []
+        self.analyzed: list[str] = []
+        self.closed = False
+
+    def _maybe_fail(self, key: str) -> None:
+        if key in self.fail:
+            raise self.fail[key]
+
+    def _plan(self, analyze: bool) -> list[dict]:
+        relation = "orders"
+        for name in ("UserPresenceSessions", "orders"):
+            if name in self.statements[-1]:
+                relation = name
+                break
+        if self.current and self.use_index:
+            blocks, ms = self.after
+            out = plan_output("Index Scan", relation, self.cost[1], self.current,
+                              blocks if analyze else None, ms if analyze else None)
+        else:
+            blocks, ms = self.before
+            out = plan_output("Seq Scan", relation, self.cost[0], None, blocks if analyze else None,
+                              ms if analyze else None)
+        return [{"QUERY PLAN": [out]}]
+
+    def _execute(self, text: str) -> list[dict]:
+        self.statements.append(text)
+        if text.startswith("SET "):
+            return []
+        if text.startswith("SELECT pg_try_advisory_lock"):
+            return [{"locked": not self.fail.get("locked")}]
+        if text.startswith("CREATE INDEX CONCURRENTLY"):
+            name = re.search(r'"(mirqab_trial_[0-9a-f]{8})"', text).group(1)
+            self.created.append(text)
+            self.existing.add(name)
+            self._maybe_fail("create")
+            self.current = name
+            return []
+        if text.startswith("DROP INDEX CONCURRENTLY"):
+            name = re.search(r'"(mirqab_trial_[0-9a-f]{8})"$', text).group(1)
+            self.dropped.append(name)
+            self.existing.discard(name)
+            if self.current == name:
+                self.current = None
+            return []
+        if text.startswith("EXPLAIN"):
+            self._maybe_fail("explain_after" if self.current else "explain_before")
+            return self._plan(analyze=False)
+        tag = re.search(r"/\* mirqab:(\w+) \*/", text)
+        key = tag.group(1) if tag else ""
+        self._maybe_fail(key)
+        if key == "trial_table":
+            name = re.search(r"to_regclass\('\"((?:[^\"]|\"\")+)\"'\)", text).group(1)
+            return [dict(TRIAL_TABLES[name])] if name in TRIAL_TABLES else []
+        if key == "trial_locate":
+            name = re.search(r"relname = '([^']+)'", text).group(1)
+            return [{"schema": "public", "name": name}] if name in self.existing else []
+        if key == "trial_leftovers":
+            return [{"name": n} for n in sorted(self.existing)]
+        if key not in self.responses:
+            raise SourceError(f"unexpected trial query: {text[:80]}")
+        rows = self.responses[key]
+        return [dict(r) for r in (rows() if callable(rows) else rows)]
+
+    def _execute_read_only(self, text: str, timeout_ms: int) -> list[dict]:
+        self.statements.append(text)
+        self.analyzed.append(text)
+        self._maybe_fail("analyze_after" if self.current else "analyze_before")
+        return self._plan(analyze=True)
+
+    def close(self) -> None:
+        super().close()
+        self.closed = True

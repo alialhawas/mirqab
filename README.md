@@ -18,17 +18,22 @@ plain language from the measurements Mirqab already took (see [What is sent to t
 With `none`, nothing leaves your network except the Slack message.
 
 ```
-*Database review: shop — 14 days (2026-11-08 to 2026-11-22)*
-7 findings cover 98% of database time.
+*Mirqab review: shop*
+2026-11-08 to 2026-11-22 · 14 days
 
-1. `UPDATE on UserPresenceSessions` — 83,000 calls/day — 46% of database time — index finds many rows, filter discards most
-2. `SELECT on orders` — 9,000 calls/day — 20% of database time — reads a whole big table; likely missing index
+*7 findings · 98% of database time*
+
+*1. UPDATE on UserPresenceSessions* · *46%* of database time
+> Reads many rows through an index to return few · 83,000 calls/day · 36 ms per call
+
+*2. SELECT on orders* · *20%* of database time
+> Reads a whole big table; likely missing index · 9,000 calls/day · 140 ms per call
 ...
 ```
 
 ## Read-only guarantee
 
-Mirqab never writes to your database.
+Mirqab never writes to the database it reviews. It only reads it.
 
 - Every query passes a guard before it is sent: the first keyword must be `SELECT`, `WITH`,
   `EXPLAIN` or `SHOW`; more than one statement is refused; `EXPLAIN ANALYZE` is refused (it
@@ -41,7 +46,33 @@ Mirqab never writes to your database.
   statement.
 
 The guard is a second line of defence. The first is a reader role that cannot write, and Mirqab
-checks it every time (below).
+checks it every time (below). Nothing in this section changes when the staging trial is turned on.
+
+### The one place Mirqab writes: the optional trial database
+
+If you set up a [staging trial](#staging-trial), Mirqab opens a second, separately configured connection to a
+database that is not production. That database is the only place Mirqab ever writes, and the only thing it writes
+there is one temporary index at a time, which Mirqab creates and drops again itself:
+
+- The trial connection runs with `default_transaction_read_only = on`. It is turned off only around one
+  `CREATE INDEX CONCURRENTLY` or `DROP INDEX CONCURRENTLY IF EXISTS` statement, and turned on again right after.
+- The `CREATE INDEX` accepts only the exact text Mirqab's candidate generator produces. Mirqab parses it, checks it is
+  byte for byte what the generator would write for those parts, renames the index to `mirqab_trial_<8 hex
+  characters>`, and rebuilds the statement with psycopg's SQL composition (identifiers and literals are quoted by
+  psycopg, nothing is pasted). Other DDL, several statements, a system schema, an expression index or a partial-index
+  condition with anything but columns, constants, `=`, `<>`, `IS [NOT] NULL/TRUE/FALSE`, `NOT` and `AND` is refused.
+- `DROP` accepts only names that match `mirqab_trial_[0-9a-f]{8}`.
+- Every other statement on the trial connection passes the same guard as above. The statement under test is only
+  ever run as a `SELECT` (an `UPDATE` or `DELETE` becomes `SELECT 1 FROM … WHERE …`), inside a `READ ONLY`
+  transaction with `SET LOCAL statement_timeout`. Mirqab never executes a write statement there.
+- The index is dropped in a `finally` block, also when anything fails or times out (a failed concurrent build
+  leaves an invalid index; that is dropped too). A session starts by dropping any `mirqab_trial_…` index a crashed
+  run left behind, and holds an advisory lock so two Mirqab runs never test on the same database at once.
+- Before every session Mirqab checks that the trial database is not a standby and is not the reviewed database
+  ([same-instance guard](#same-instance-guard)).
+
+Building an index makes PostgreSQL refresh the table's size estimate in `pg_class`; Mirqab does not run `ANALYZE`
+or change anything else.
 
 ### Read-only check
 
@@ -112,13 +143,13 @@ mirqab run                  # collect, analyse, post
 mirqab schedule             # prints a crontab and a GitHub Actions workflow
 ```
 
-Other commands: `mirqab check` (connection, read-only access, privileges, Slack and LLM settings),
+Other commands: `mirqab check` (connection, read-only access, privileges, Slack, LLM and staging trial settings),
 `mirqab snapshot` (store counters; run daily). Every command runs without prompts when the config
 file or the environment provides what it needs; `mirqab init --yes` accepts defaults.
 
 ## Set-up
 
-`mirqab init` walks through three steps, then asks for the review period.
+`mirqab init` walks through three steps and an optional fourth, then asks for the review period.
 
 1. **Database.** Choose `metabase` or `postgres`.
    - Metabase: Mirqab explains where to create the API key and asks for the URL, the key (hidden)
@@ -145,6 +176,7 @@ file or the environment provides what it needs; `mirqab init --yes` accepts defa
    - `openai`: base URL `https://api.openai.com/v1` by default; type the model name your endpoint
      expects. The key may be empty for a local server.
    - Mirqab offers to send one short test request.
+4. **Staging trial (optional).** See [Staging trial](#staging-trial). Default: no.
 
 The last question is whether to store the secrets in the config file. Answer no to supply them by
 environment variable instead.
@@ -159,6 +191,7 @@ sends no Slack test message and does not call `auth.test`.
 | `--app-roles` | application roles, comma-separated |
 | `--slack-method`, `--slack-channel`, `--no-browser` | Slack step |
 | `--llm-provider`, `--llm-model`, `--llm-base-url` | LLM step |
+| `--trial`, `--no-trial` | staging trial step (with `--yes`, `--trial` needs `MIRQAB_TRIAL_DSN`) |
 | `--period-days` | review period |
 
 Secrets have no flags; use the environment variables below.
@@ -169,7 +202,8 @@ One request per run, covering at most 8 findings. For each finding: the statemen
 stores it (values are already replaced by `$1`, `$2`…), calls, share of time, mean time, rows and
 blocks per call, the diagnosis and Mirqab's own explanation, the plan shape, the candidate index, and
 the tables involved with row counts, sizes and existing index names and columns, plus the other
-reviewed statements that read or write the candidate's table. For the database: its name, version,
+reviewed statements that read or write the candidate's table, and, when a staging trial ran, its status and
+the before and after numbers (blocks and time per call, estimated cost). For the database: its name, version,
 the period, the number of findings and the index hygiene counts. Table rows are never sent.
 
 The answer is used only when it is valid JSON. Text for a finding is dropped, and Mirqab's built-in
@@ -178,8 +212,8 @@ Any failure (key, rate limit, network, refusal, invalid answer, timeout) prints 
 explanations skipped: …", and the run continues with the built-in report.
 
 In the report, the LLM text comes first under "In plain words"; Mirqab's measurements and candidate
-SQL follow unchanged. The overview goes at the top of the Markdown report and into the Slack summary,
-with the footer "Explanations written by <model> from the measurements shown. Verify before acting."
+SQL follow unchanged. The overview goes at the top of the Markdown report and into the Slack
+"Report details" reply, with the footer "Explanations written by <model> from the measurements shown. Verify before acting."
 
 Turn it off for one run with `mirqab run --no-llm`, or for good with `provider = "none"`.
 `--dry-run` still asks the LLM, because it previews what would be posted.
@@ -196,6 +230,7 @@ precedence and are never written to the file by `init`:
 | `MIRQAB_SLACK_TOKEN` | Slack bot token (`chat:write` scope) |
 | `MIRQAB_SLACK_WEBHOOK_URL` | Slack incoming webhook |
 | `MIRQAB_LLM_API_KEY` | LLM API key (Anthropic or OpenAI-compatible) |
+| `MIRQAB_TRIAL_DSN` | staging trial database connection string |
 | `MIRQAB_CONFIG`, `MIRQAB_STATE` | config and state paths |
 
 Secrets are masked in all output.
@@ -222,12 +257,30 @@ Secrets are masked in all output.
 | `base_url` | `https://api.openai.com/v1` | OpenAI-compatible endpoint (openai only) |
 | `api_key` | empty | stored only if you chose to store secrets; `MIRQAB_LLM_API_KEY` wins |
 
+### Staging trial (`[trial]` in the config)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `dsn` | empty | stored only if you chose to store secrets; `MIRQAB_TRIAL_DSN` wins |
+| `confirmed_not_production` | false | set by `init` after you confirm; without it no trial runs |
+| `runs` | 3 | measured runs per statement, after one warm-up; the median is reported |
+| `statement_timeout_ms` | 30000 | limit for each read on the trial database |
+| `build_timeout_s` | 600 | limit for building (and dropping) one trial index |
+
 ### Slack
 
 - **Bot token** (`chat:write`): the summary goes to a channel id (`C…`, invite the bot) or a user id
-  (`U…`, a direct message); each finding's detail is a thread reply.
-- **Incoming webhook**: one message; details are appended up to Slack's size limit, followed by the
-  path of the full Markdown report.
+  (`U…`, a direct message). The thread holds the detail: "Report details" (period, notes, roles,
+  thresholds, staging trial, statements no longer running), one reply per finding, other database users and
+  index clean-up.
+- **Incoming webhook**: one message; the detail is appended below the summary up to Slack's size
+  limit, followed by the path of the full Markdown report.
+
+The summary has one bold line per finding (label and share of database time) and one sentence that
+names the rule and the measured numbers that triggered it, for example "Filters after a row-by-row
+join: 11,916 blocks per call for 1 row." The Markdown report's Summary uses the same sentence. When a staging
+trial tested the finding, a short clause follows: "Trial: confirmed, 5,200 → 24 blocks.", "Trial: index used, small
+gain.", "Trial: index not used." or "Trial: could not test."
 
 ## How the two-week window works
 
@@ -238,6 +291,11 @@ one closest to `period_days` ago (anything from half to twice the period is acce
 
 - **First run** (no usable snapshot): the figures are totals since the statistics were last reset,
   and the report says so: "first run: figures cover N days since the statistics were last reset".
+  Totals that old can include statements whose code was since changed or removed. When a snapshot
+  at least 30 minutes old exists (taken after the reset), a statement whose call count has not
+  moved since then, although its average rate predicts at least 50 calls in that gap, is not
+  ranked; the report lists it under "No longer running". Its time stays in the totals. Without
+  such a snapshot, the report says that stopped statements can still appear.
 - A statement whose counters went backwards (reset, or evicted and re-added) uses zero as its
   baseline. On 17+, a statement whose `stats_since` is newer than the baseline does too, and its
   per-day rate uses its own age.
@@ -292,7 +350,7 @@ Each finding has one diagnosis:
 | `lock_wait` | a write with mean ≥ 100 ms but < 200 blocks per call: it waits on locks; an index will not help |
 | `repeated_subquery` | the plan runs the same lookup several times (SubPlans/InitPlans/lateral); rewrite the query |
 | `seq_scan_big_table` | a sequential scan with a filter on a big table; candidate index on the filter columns |
-| `index_then_filter` | an index finds many rows and a filter throws most away; candidate partial or composite index |
+| `index_then_filter` | an index scan reads many blocks per row returned and a filter is checked on each row; candidate partial or composite index, which helps only if the filter is what removes the rows |
 | `join_then_filter` | a join looks up one row per outer row and filters after the lookup; no single-table index fixes it |
 | `sort_before_limit` | sorts all matching rows to return a few |
 | `high_frequency` | cheap per call but ≥ 50,000 calls/day; reduce the calls |
@@ -302,7 +360,105 @@ Each finding has one diagnosis:
 Every candidate index comes with its consequences: the table's size and existing indexes, the
 other reviewed statements that write to the table (each call maintains one more index entry) and
 read it (their plans may change). The benefit is bounded by the statement's share of time.
-**Candidates are not verified fixes. Test them on a copy of the database before applying.**
+**Candidates are not verified fixes. Test them on a copy of the database before applying.** The
+[staging trial](#staging-trial) does the first part of that test for you.
+
+## Staging trial
+
+When Mirqab suggests a candidate index, it can test it on a staging database you connect during set-up, and report
+whether the index works there and how much it changes the statement.
+
+**What it shows.** Whether the planner on that database chooses the candidate index for the statement, the plan
+before and after (scan node, index, estimated cost), and, when sample values are available, the measured shared
+blocks and execution time per call before and after (median of `runs` runs after one warm-up), plus how long the
+index took to build and its size. Each finding gets a block "Tested on <database>" after "What to try", with a
+result: `confirmed` (the planner uses the index and blocks, or the estimated cost when nothing was measured, fall by
+at least half), `used_small_gain`, `not_used`, or "could not test: <reason>".
+
+**What it cannot show.** How much time production saves. A staging database is usually smaller, has different data
+and cache, other hardware and no production load, so its timings do not carry over. Blocks per call and the plan
+choice carry over better, and only when the data is similar. When the trial table has fewer than 10% of
+production's rows, the finding says: "The trial table has N rows; production has ~M. This shows the index is used,
+not how much time production saves." The trial also does not measure what the index costs writes, or how it
+changes other statements' plans; the finding's "What the change touches" still applies.
+
+**How a finding is tested.** One finding at a time, never two trial indexes at once:
+
+1. The candidate's table and columns must exist on the trial database, and the role must be able to index it.
+2. The statement, without comments, becomes a `SELECT`. `UPDATE` and `DELETE` use their `SELECT 1 FROM … WHERE …`
+   form; other statements cannot be tested.
+3. Each `$n` gets a sample value from that database's own `pg_stats` (no table rows are read): `col = $n`, `IN` and
+   `LIKE` take the column's most common value (or the middle histogram bound when there are no common values),
+   `= ANY($n)` a one-element array of it, `>`/`>=` the histogram bound three quarters of the way up, `<`/`<=` the
+   last bound, `LIMIT` the statement's rows per call, `OFFSET` 0, a bare condition `true`. Values are quoted by psycopg
+   and cast to the column type. The report names the kind of value ("the most common values on the trial database")
+   but never the values themselves. If any `$n` has no sample, nothing is measured and only the plans are compared;
+   the report says which parameters had none.
+4. Before: the plan (`EXPLAIN (GENERIC_PLAN)` on PostgreSQL 16+, placeholder values below 16), then
+   `EXPLAIN (ANALYZE, BUFFERS)` of the `SELECT` in a `READ ONLY` transaction.
+5. The trial index is built with `CREATE INDEX CONCURRENTLY` under `build_timeout_s`.
+6. After: the same plan and measurement.
+7. The index is dropped, whatever happened.
+
+A trial failure never fails the review; the finding then says "could not test" and why.
+
+**Set-up.** `mirqab init` step 4 explains the above and asks "Test suggested indexes on a staging database? [y/N]".
+Give a DSN (hidden) or leave it empty to enter the staging endpoint (host), port, database, user and password or
+token one by one. Mirqab then checks and prints: that it connects, that it is not a standby, that it is not the
+reviewed database, and on how many user tables the role can create an index (it refuses when none). Last, it asks
+"Mirqab will create and drop temporary indexes on database <db> at <host>. Confirm this is not a production
+database [y/N]". Without that confirmation the trial is not saved; the rest of the set-up still is.
+`mirqab check` shows a "Staging trial" row: not configured, ready (database, role, tables it can index), or the
+problem.
+
+The trial needs a direct PostgreSQL connection (Metabase cannot create indexes); the reviewed database can still be
+read through Metabase.
+
+**The role it needs.** Only a table's owner (or a member of the owner role) can create an index on it, and creating
+one also needs `CREATE` on the table's schema. On the staging server, as an administrator:
+
+```sql
+CREATE ROLE mirqab_trial LOGIN PASSWORD '<choose a password>';
+GRANT app_owner TO mirqab_trial;                 -- the role that owns the application tables
+GRANT CREATE ON SCHEMA public TO mirqab_trial;   -- only if app_owner does not have it already
+```
+
+This role can change the staging data. Mirqab does not use that ability beyond the trial index, but use a database
+you could restore, never production.
+
+**Flags.**
+
+| Command | Flag | Meaning |
+|---|---|---|
+| `run` | (none) | trials run when the trial is configured and confirmed |
+| `run` | `--dry-run` | trials do not run (a dry run does not write anywhere by surprise); Mirqab says so |
+| `run` | `--trial` | run trials, also in a dry run |
+| `run` | `--no-trial` | do not run trials |
+| `init` | `--trial` | skip the first question; with `--yes`, enables the trial from `MIRQAB_TRIAL_DSN` and counts as the confirmation |
+| `init` | `--no-trial` | remove a configured trial |
+
+`init --yes` without either flag keeps whatever is configured. If `init --yes --trial` finds a problem, it saves the
+rest of the set-up, prints the problem and exits with status 1.
+
+### Same-instance guard
+
+`init`, `check` and every trial session run this query on the reviewed source (through Metabase too) and on the trial
+connection:
+
+```sql
+SELECT current_database() AS db,
+       to_char(pg_postmaster_start_time() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') AS started,
+       inet_server_addr()::text AS addr, inet_server_port() AS port, pg_is_in_recovery() AS in_recovery
+```
+
+When `db` and `started` are equal, the two connections reach the same database on the same running server, and
+the trial is refused: "the trial database is the database being reviewed". The address and port are not needed for
+that decision, because one server can be reached through several addresses. Mirqab does not use the system
+identifier: a staging database restored from a production backup shares it.
+
+Two cases the guard cannot refuse, so it warns instead: a different database on the same server as the reviewed one
+(the index build then uses that server's disk and CPU), and a reviewed database that is a standby (Mirqab cannot
+tell whether the trial database is its primary).
 
 ## Getting endpoint names in the report
 
@@ -325,6 +481,7 @@ instead of the table names. `pg_stat_statements` keeps the comment of the first 
 - Index usage on read replicas is not visible: an index that is unused on the primary may serve
   replica traffic.
 - Only the database you connect to is reviewed.
+- The staging trial shows plan choice and blocks on staging data; it cannot predict production timings.
 - Through Metabase, statement text containing a `?` operator (jsonb) may not plan, because the
   JDBC driver treats `?` as a parameter marker.
 
@@ -333,7 +490,7 @@ instead of the table names. `pg_stat_statements` keeps the comment of the first 
 ```bash
 uv sync
 uv run pytest -q                  # unit tests
-uv run pytest -q -m integration   # starts postgres:17-alpine in Docker (pipeline and read-only check)
+uv run pytest -q -m integration   # starts postgres:17-alpine in Docker (pipeline, read-only check, staging trial)
 uv run ruff check
 ```
 

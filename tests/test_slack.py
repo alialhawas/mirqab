@@ -1,4 +1,5 @@
 import json
+import re
 
 import httpx
 import pytest
@@ -36,15 +37,26 @@ def test_messages_are_under_the_limit_and_contain_no_secrets(review):
 
 
 def test_summary_is_short_and_numbered(review):
-    summary = render_slack(review).summary
+    report = render_slack(review)
+    summary = report.summary_message()
     lines = summary.splitlines()
-    assert lines[0].startswith("*Database review: shop — 14 days")
-    assert "findings cover" in summary
-    numbered = [line for line in lines if line[:2].rstrip(".").isdigit()]
+    assert lines[0] == "*Mirqab review: shop* · 14 days to 2026-11-22"
+    assert lines[1] == (f"{len(review.findings)} findings cover 98% of database time. "
+                        "First run: totals since the statistics reset.")
+    numbered = [i for i, line in enumerate(lines) if re.match(r"\*\d+\. ", line)]
     assert len(numbered) == len(review.findings)
-    assert all(" calls/day — " in line and "% of database time — " in line for line in numbered)
-    assert "Unused indexes: 2, 350.0 MB in total." in summary
-    assert "Ignored: " in summary and "rdsadmin (managed-service monitoring)" in summary
+    assert numbered == list(range(3, 3 + 2 * len(review.findings), 2))
+    for i, f in zip(numbered, review.findings, strict=True):
+        assert re.fullmatch(r"\*\d+\. .+ · \d[\d.]*%\*", lines[i])
+        assert lines[i + 1] == f.reason and lines[i + 1][0].isupper() and lines[i + 1].endswith(".")
+    assert "*1. UPDATE on UserPresenceSessions · 46%*\nIndex scan reads 507 blocks per call to return 1 row." in summary
+    assert lines[-2:] == ["Indexes: 2 unused (350.0 MB) · 1 duplicate · 1 invalid · 1 foreign key without an index.",
+                          "_Full detail in the thread._"]
+    assert len(summary) < 1000
+    for banned in ("!", "fix", "Fix", "|", "#", "\n "):
+        assert banned not in summary
+    assert report.thread_messages()[0] == summary
+    assert report.details[0].startswith("*Report details*\n")
 
 
 def test_split_long_message_keeps_code_blocks_closed():
@@ -60,8 +72,19 @@ def test_webhook_message_truncates_and_points_to_report():
     report = SlackReport("summary", ["detail " + "y" * 3000, "more " + "z" * 3000])
     text = report.webhook_message("mirqab-2026-11-22.md")
     assert len(text) <= SLACK_LIMIT
+    assert text.startswith("summary\n_Detail below is shortened; the full report has all of it._\n\ndetail ")
     assert text.endswith("_Full report: mirqab-2026-11-22.md_")
-    assert "Details truncated" in text
+    assert "Details truncated" in text and "in the thread" not in text
+    assert report.webhook_message(None).startswith("summary\n_Detail below is shortened._\n\n")
+
+
+def test_webhook_pointer_says_the_detail_follows_below():
+    report = SlackReport("summary", ["*Report details*", "*Finding 1 of 1*"])
+    assert report.webhook_message("r.md") == ("summary\n_Full detail below._\n\n*Report details*\n\n"
+                                              "*Finding 1 of 1*\n\n_Full report: r.md_")
+    assert report.summary_message() == "summary\n_Full detail in the thread._"
+    alone = SlackReport("summary")
+    assert alone.summary_message() == "summary" and alone.webhook_message(None) == "summary"
 
 
 def test_mrkdwn_is_escaped(review):
@@ -83,7 +106,7 @@ def test_bot_transport_posts_summary_then_thread_replies():
     bot = BotTransport(TOKEN, "U024BE7LH", transport=httpx.MockTransport(handler))
     sent = bot.send_report(SlackReport("summary", ["one", "two"]))
     assert sent == 3
-    assert [p["text"] for p in posted] == ["summary", "one", "two"]
+    assert [p["text"] for p in posted] == ["summary\n_Full detail in the thread._", "one", "two"]
     assert "thread_ts" not in posted[0]
     assert all(p["thread_ts"] == "1700000000.000100" for p in posted[1:])
     assert all(p["channel"] == "U024BE7LH" for p in posted)
@@ -109,7 +132,7 @@ def test_webhook_transport_single_post():
     assert hook.send_report(SlackReport("summary", ["detail"]), "r.md") == 1
     assert len(posted) == 1
     assert posted[0][0] == WEBHOOK
-    assert posted[0][1]["text"].startswith("summary\n\ndetail")
+    assert posted[0][1]["text"] == "summary\n_Full detail below._\n\ndetail\n\n_Full report: r.md_"
 
 
 def test_webhook_error():
@@ -118,10 +141,11 @@ def test_webhook_error():
         hook.post("x")
 
 
-def test_other_database_users_in_summary_and_thread(review):
+def test_other_database_users_only_in_the_thread(review):
     report = render_slack(review)
-    assert "Other database users: `metabase` used" in report.summary
+    assert "metabase" not in report.summary and "Other database users" not in report.summary
     detail = next(d for d in report.details if d.startswith("*Other database users*"))
+    assert "*metabase* · *2.3%* of database time (52 min) · 2 statements average more than 30 s each\n" in detail
     assert "SELECT * FROM orders WHERE created_at &gt; '2026-01-01'" in detail
     assert "rdsadmin" not in detail
     assert "## Other database users" in render_markdown(review)
@@ -137,16 +161,26 @@ def test_join_then_filter_renders_without_a_suggested_index():
 
     stmt = PeriodStatement("app", "9", 70_000, 2_100_000.0, 1_260_000, 822_990_000, 0, 0.0, EVENTS_JOIN, 14.0)
     diag = Diagnosis("join_then_filter", "The plan walks ConversationEvents and, for each row, looks up its "
-                                         "Conversations row by PK_Conversations.")
+                                         "Conversations row by PK_Conversations.",
+                     reason="Filters after a row-by-row join: 11,757 blocks per call for 18 rows.")
     finding = make_finding(1, stmt, diag, 40.0, [], "placeholder plan")
     review = Review(database="db", source_name="s", server_version="17",
                     generated_at=datetime(2026, 11, 22, tzinfo=UTC), period=None, findings=[finding])
     markdown = render_markdown(review)
     assert "- Diagnosis: `join_then_filter` — joins row by row, filters after the join" in markdown
     assert "Suggested index" not in markdown and "Consequences:" not in markdown
-    detail = render_slack(review).details[0]
-    assert "_joins row by row, filters after the join_" in detail
-    assert "Suggested index" not in detail and "CREATE INDEX" not in detail
+    assert ("1. **SELECT on ConversationEvents, Conversations** — 40% of database time — Filters after a "
+            "row-by-row join: 11,757 blocks per call for 18 rows.") in markdown
+    report = render_slack(review)
+    assert ("*1. SELECT on ConversationEvents, Conversations · 40%*\n"
+            "Filters after a row-by-row join: 11,757 blocks per call for 18 rows.") in report.summary
+    detail = report.details[1]
+    assert detail.startswith("*Finding 1 of 1 · SELECT on ConversationEvents, Conversations*\n"
+                             "> *Joins row by row, filters after the join*\n")
+    assert "*What is wrong*\nThe plan walks ConversationEvents" in detail
+    assert "What to try" not in detail and "CREATE INDEX" not in detail
+    assert "What the change touches" not in detail
+    assert detail.endswith("```\n_Plan: placeholder plan_")
 
 
 def test_create_app_link_has_only_chat_write():
@@ -205,3 +239,295 @@ def test_check_token_rejected():
     with pytest.raises(SlackError, match="invalid_auth") as exc:
         check_token(TOKEN, transport=auth_test_transport({"ok": False, "error": "invalid_auth"}))
     assert TOKEN not in str(exc.value)
+
+
+def _finding(query: str, rank: int = 1, flags=None, **kw):
+    from mirqab.analyze.statements import Diagnosis, make_finding
+    from mirqab.models import PeriodStatement
+
+    stmt = PeriodStatement("app", str(rank), kw.get("calls", 140_000), kw.get("total", 2_100_000.0), 140_000,
+                           kw.get("blocks", 1_400_000), 0, kw.get("read_time", 0.0), query, 14.0)
+    diag = Diagnosis("review_manually", "No clear pattern.", reason="No known pattern matched: 15 ms and 10 blocks "
+                                                                    "per call.")
+    return make_finding(rank, stmt, diag, kw.get("share", 7.5), flags or [], "")
+
+
+def _review(findings, **kw):
+    from datetime import UTC, datetime
+
+    from mirqab.models import Review
+
+    return Review(database="db", source_name="s", server_version="17", generated_at=datetime(2026, 11, 22, tzinfo=UTC),
+                  period=None, findings=findings, **kw)
+
+
+def test_summary_shortens_labels_with_more_than_two_tables():
+    four = _finding("SELECT * FROM a JOIN b ON a.id = b.id JOIN c ON c.id = b.id JOIN d ON d.id = c.id")
+    two = _finding("SELECT * FROM a JOIN b ON a.id = b.id", rank=2)
+    report = render_slack(_review([four, two]))
+    assert "*1. SELECT on a +3 · 7.5%*\n" in report.summary
+    assert "*2. SELECT on a, b · 7.5%*\n" in report.summary
+    assert report.details[1].startswith("*Finding 1 of 2 · SELECT on a, b, c, d*")
+
+
+def test_finding_with_a_candidate_index_shows_what_to_try_and_its_reach(review):
+    detail = render_slack(review).details[1]
+    assert detail.startswith("*Finding 1 of 7 · UPDATE on UserPresenceSessions*\n"
+                             "> *Reads many rows through an index to return few*\n\n")
+    assert "*46%* of database time (11.6 h) · *83,000* calls/day (1,162,000 in the period) · *36 ms* per call\n" \
+           "507 blocks per call · 1 row per call · disk time 5.0%\n" in detail
+    assert "\n*What to try* · candidate, test on a copy of the database before applying\n```CREATE INDEX " in detail
+    assert ("*What the change touches*\n• Table UserPresenceSessions: ~3.1M rows, 1.2 GB, 4 existing indexes\n"
+            "• Writes that maintain one more index entry: INSERT 83,000 calls/day\n"
+            "• Reads whose plan may change: SELECT on UserPresenceSessions 20,000 calls/day (0.6%)\n"
+            "• Benefit is at most 46% of database time (this statement's share; an upper bound)") in detail
+    for old in ("Why it is slow", "Evidence:", "Consequences", "◦", " — "):
+        assert old not in detail
+
+
+def test_flags_already_shown_in_the_numbers_are_dropped():
+    from mirqab.report_slack import remaining_flags
+
+    shown = "*12.5%* of database time · *10,000* calls/day\n10 blocks per call · 1 row per call · disk time 62%"
+    flags = ["disk-bound: 62% of its time is reading from disk", "called very often (10,000 calls/day)",
+             "reads 1,000 blocks per call", "disk-bound: 6% of its time"]
+    assert remaining_flags(flags, shown) == ["reads 1,000 blocks per call", "disk-bound: 6% of its time"]
+
+    f = _finding("SELECT * FROM a", blocks=140_000_000, read_time=1_302_000.0,
+                 flags=["disk-bound: 62% of its time is reading from disk", "reads 1,000 blocks per call",
+                        "called very often (77 calls/day)"])
+    detail = render_slack(_review([f])).details[1]
+    assert "disk time 62%" in detail and "disk-bound" not in detail
+    assert "1,000 blocks per call · " in detail and "reads 1,000" not in detail
+    assert "\n_Also: called very often (77 calls/day)_\n" in detail
+    assert detail.count("Also:") == 1
+
+
+def _index(i, name, table="t", mb=1.0):
+    from mirqab.models import IndexInfo
+
+    return IndexInfo(i, 1, "public", table, name, f"CREATE INDEX {name}", int(mb * 2**20), 0, None, False, False,
+                     True, False, "btree", None, ["c"], ["int4_ops"], False)
+
+
+def test_cut_lists_say_how_many_more():
+    from mirqab.models import (
+        Consequences,
+        DuplicateIndex,
+        ForeignKeyInfo,
+        Hygiene,
+        MissingFkIndex,
+        StatementRef,
+        UnusedIndex,
+    )
+    from mirqab.report_slack import consequence_bullets, render_hygiene
+
+    hygiene = Hygiene(
+        unused=[UnusedIndex(_index(i, f"unused_{i}"), 5) for i in range(11)],
+        duplicates=[DuplicateIndex(_index(100 + i, f"dup_{i}"), _index(200 + i, f"wide_{i}")) for i in range(33)],
+        invalid=[_index(300 + i, f"bad_{i}") for i in range(12)],
+        fk_missing=[MissingFkIndex(ForeignKeyInfo(400 + i, f"fk_{i}", 1, "public", "t", "u", ["u_id"]), 10.0)
+                    for i in range(13)],
+    )
+    text = render_hygiene(_review([], hygiene=hygiene))
+    assert "*Unused indexes (11, 11.0 MB)*" in text and "• and 1 more in the full report\n_A low scan" in text
+    assert "*Duplicate indexes (33, 33.0 MB)*" in text and "• and 23 more in the full report" in text
+    assert "*Invalid indexes (12, 12.0 MB)*" in text and "• and 2 more in the full report" in text
+    assert "*Foreign keys without an index (13)*" in text and text.endswith("• and 3 more in the full report")
+    assert "• `dup_9` is covered by `wide_9` · 1.0 MB" in text and "dup_10" not in text
+
+    refs = [StatementRef(f"UPDATE on t{'x' if i == 6 else ''}", "UPDATE", 0, 0.1, 1400 * (7 - i), 14.0)
+            for i in range(7)]
+    lines = consequence_bullets(Consequences("t", 1e6, 2**30, 3, refs, refs, 1, 9.0))
+    assert lines[1] == ("• Writes that maintain one more index entry: UPDATE 700 calls/day · UPDATE 600 calls/day · "
+                        "UPDATE 500 calls/day · UPDATE 400 calls/day · UPDATE 300 calls/day · and 2 more")
+    assert lines[2].startswith("• Reads whose plan may change: UPDATE on t 700 calls/day (0.1%) · ")
+    assert lines[2].endswith(" · and 2 more")
+    assert lines[3] == "• 1 more statement below the minimum call count also uses this table"
+
+
+def test_split_messages_stay_valid_under_the_limit(review):
+    report = render_slack(review)
+    for text in [report.summary, *report.details]:
+        for limit in (300, 700, 1500):
+            parts = split_message(text, limit=limit)
+            assert all(0 < len(p) <= limit for p in parts)
+            assert all(p.count("```") % 2 == 0 for p in parts)
+            assert all(p.strip() for p in parts)
+            assert all(not p.startswith("\n") and not p.endswith("\n") for p in parts)
+            kept = "\n".join(parts)
+            for line in text.splitlines():
+                if not line.startswith("```"):
+                    assert line[:200] in kept
+    finding = report.details[1]
+    parts = split_message(finding, limit=900)
+    assert len(parts) > 1
+    assert parts[0].startswith("*Finding 1 of 7")
+    assert any(p.startswith("*What to try*") for p in parts)
+
+
+VOXA_FINDINGS = [
+    ('SELECT count(*) FROM "WhatsAppMessages" w JOIN "WhatsAppSourceAttributions" a ON a."Id" = w."Id" '
+     'JOIN "WhatsAppSessions" s ON s."Id" = w."Id" JOIN "WhatsAppBusinessAccounts" b ON b."Id" = w."Id"', 6.6,
+     "Index scan reads 17,883 blocks per call to return 0.77 rows."),
+    ('SELECT count(*) FROM "CallContactSuggestions" c JOIN "Calls" c0 ON c."CallId" = c0."Id"', 4.4,
+     "Filters after a row-by-row join: 11,916 blocks per call for 1 row."),
+    ('SELECT count(*) FROM "ConversationEvents" c JOIN "Conversations" c0 ON c."ConversationId" = c0."Id"', 2.9,
+     "Filters after a row-by-row join: 4,732 blocks per call for 1 row."),
+    ('SELECT count(*) FROM "Contacts" c WHERE NOT EXISTS (SELECT 1 FROM "BlockedContacts" b '
+     'WHERE b."ContactId" = c."Id")', 2.5, "Called 84,010 times a day at 44 ms each."),
+    ('UPDATE "UserPresenceSessions" SET "EndReason" = $1 WHERE "ConnectionId" = $2', 2.5,
+     "Index scan reads 527 blocks per call to return 1 row."),
+    ('SELECT c."Id" FROM "ConversationEvents" c JOIN "Conversations" c0 ON c."ConversationId" = c0."Id"', 2.2,
+     "Filters after a row-by-row join: 2,689 blocks per call for 21 rows."),
+    ('SELECT count(*) FROM "WhatsAppMessages" w WHERE w."WorkspaceId" = $1', 2.0,
+     "Reads 1,590 blocks per call; no known pattern matched."),
+    ('SELECT c."Id" FROM "Contacts" AS c WHERE c."WorkspaceId" = $1', 1.5,
+     "Called 213,683 times a day at 11 ms each."),
+]
+
+
+def voxa_review(**kw):
+    from datetime import UTC, datetime
+
+    from mirqab.analyze.statements import FIRST_RUN_NOTE, Diagnosis, make_finding
+    from mirqab.models import (
+        DuplicateIndex,
+        ForeignKeyInfo,
+        Hygiene,
+        InactiveStatement,
+        MissingFkIndex,
+        Period,
+        PeriodStatement,
+        Review,
+        UnusedIndex,
+    )
+
+    findings = []
+    for rank, (query, share, reason) in enumerate(VOXA_FINDINGS, start=1):
+        stmt = PeriodStatement("voxa", str(rank), 3_838_838, 168_000_000.0, 3_838_838, 24_000_000_000, 0, 0.0,
+                               query, 46.0)
+        findings.append(make_finding(rank, stmt, Diagnosis("review_manually", "x", reason=reason), share, [], ""))
+    hygiene = Hygiene(
+        unused=[UnusedIndex(_index(i, f"IX_Unused_{i}", mb=270.0), 5) for i in range(5)],
+        duplicates=[DuplicateIndex(_index(100 + i, f"dup_{i}"), _index(200 + i, f"wide_{i}")) for i in range(33)],
+        fk_missing=[MissingFkIndex(ForeignKeyInfo(400 + i, f"fk_{i}", 1, "public", "t", "u", ["u_id"]), 10.0)
+                    for i in range(2)])
+    inactive = [InactiveStatement("SELECT on ConversationEvents, Conversations, Calls", 4.3, 699_016, 46.0, 78_000)
+                for _ in range(6)]
+    reason = "first run: figures cover 46 days since the statistics were last reset"
+    period = Period([], datetime(2026, 10, 9, 21, 13, tzinfo=UTC), datetime(2026, 11, 24, 13, 56, tzinfo=UTC),
+                    first_run=True, reason=reason)
+    defaults = dict(
+        database="Voxa", source_name="s", server_version="17", generated_at=datetime(2026, 11, 24, tzinfo=UTC),
+        period=period, findings=findings, hygiene=hygiene, inactive=inactive,
+        previous_reading=datetime(2026, 11, 24, 0, 15, tzinfo=UTC), app_roles=["voxa"],
+        ignored_roles={"metabase_user": "this tool's reader role", "postgres": "not listed in app_roles"},
+        notes=[f"{reason} (2026-10-10, from pg_stat_statements_info.stats_reset)", FIRST_RUN_NOTE,
+               "Plans use placeholder values."])
+    defaults.update(kw)
+    return Review(**defaults)
+
+
+def test_summary_of_eight_real_shaped_findings_is_short():
+    report = render_slack(voxa_review())
+    summary = report.summary_message()
+    assert len(summary) < 1300
+    assert summary.splitlines()[:5] == [
+        "*Mirqab review: Voxa* · 46 days to 2026-11-24",
+        "8 findings cover 25% of database time. First run: totals since the statistics reset.",
+        "",
+        "*1. SELECT on WhatsAppMessages +3 · 6.6%*",
+        "Index scan reads 17,883 blocks per call to return 0.77 rows.",
+    ]
+    assert summary.endswith("\n*8. SELECT on Contacts · 1.5%*\nCalled 213,683 times a day at 11 ms each.\n\n"
+                            "Not ranked: 6 statements that stopped running since the last reading.\n"
+                            "Indexes: 5 unused (1.3 GB) · 33 duplicates · 2 foreign keys without an index.\n"
+                            "_Full detail in the thread._")
+    assert "\n\n*" not in summary.split("\n\n*1. ", 1)[1]
+
+
+def test_roles_thresholds_and_first_run_text_move_to_report_details():
+    from mirqab.analyze.statements import FIRST_RUN_NOTE
+    from mirqab.models import LlmExplanations
+
+    review = voxa_review(llm=LlmExplanations(model="m-1", overview="Two joins take most of the time."),
+                         roles_auto_selected=True)
+    report = render_slack(review)
+    summary, details = report.summary, report.details[0]
+    moved = ["Reviewed", "Ignored", "metabase_user", "Minimum 1,000 calls", "figures cover", FIRST_RUN_NOTE,
+             "No longer running", "Two joins take most", "Explanations written by", "Plans use placeholder",
+             "2026-10-09"]
+    for text in moved:
+        assert text not in summary
+        assert text in details
+    assert details == (
+        "*Report details*\n\n"
+        "*Period*\n"
+        "• 2026-10-09 21:13 UTC to 2026-11-24 13:56 UTC · 46 days\n"
+        "• First run: figures cover 46 days since the statistics were last reset (2026-10-10, from "
+        "pg_stat_statements_info.stats_reset)\n"
+        f"• {FIRST_RUN_NOTE}\n\n"
+        "*Notes*\n"
+        "• Plans use placeholder values.\n\n"
+        "*Overview*\nTwo joins take most of the time.\n\n"
+        "*Roles*\n"
+        "• Reviewed: voxa (picked automatically)\n"
+        "• Ignored: metabase_user (this tool's reader role) · postgres (not listed in app_roles)\n\n"
+        "*Thresholds*\n"
+        "• Minimum 1,000 calls and 1.0% of the reviewed roles' time in the period. Percentages are of the "
+        "reviewed roles' time.\n\n"
+        "*No longer running*\n"
+        "6 statements had no calls since the previous reading (2026-11-24 00:15 UTC), where about 468,000 were "
+        "expected. They are not ranked: their code was probably changed or removed.\n"
+        + "• SELECT on ConversationEvents, Conversations, Calls · 4.3% of database time in the period · "
+          "15,196 calls/day in the period\n" * 5
+        + "• SELECT on ConversationEvents, Conversations, Calls · 4.3% of database time in the period · "
+          "15,196 calls/day in the period\n\n"
+        "_Explanations written by m-1 from the measurements shown. Verify before acting._")
+    assert report.details[1].startswith("*Finding 1 of 8 · ")
+
+
+def test_report_details_states_the_first_run_even_without_notes():
+    from mirqab.analyze.statements import FIRST_RUN_NOTE
+
+    details = render_slack(voxa_review(notes=[], inactive_unchecked=True)).details[0]
+    assert ("*Period*\n• 2026-10-09 21:13 UTC to 2026-11-24 13:56 UTC · 46 days\n"
+            "• First run: figures cover 46 days since the statistics were last reset\n"
+            f"• {FIRST_RUN_NOTE}\n\n*Roles*") in details
+
+
+def test_tail_lines_appear_only_when_they_have_something_to_say():
+    from mirqab.models import Hygiene, InactiveStatement, IndexInfo
+
+    quiet = render_slack(voxa_review(inactive=[], hygiene=Hygiene())).summary
+    assert "Not ranked" not in quiet
+    assert quiet.endswith("Called 213,683 times a day at 11 ms each.\n\nIndexes: nothing to report.")
+    invalid = IndexInfo(1, 1, "public", "t", "bad", "CREATE INDEX bad", 2**20, 0, None, False, False, False, False,
+                        "btree", None, ["c"], ["int4_ops"], False)
+    one = render_slack(voxa_review(hygiene=Hygiene(invalid=[invalid]),
+                                   inactive=[InactiveStatement("UPDATE on Stages", 4.6, 1, 46.0, 60)])).summary
+    assert one.endswith("\n\nNot ranked: 1 statement that stopped running since the last reading.\n"
+                        "Indexes: 1 invalid.")
+    assert "unused" not in one and "duplicate" not in one
+
+
+def test_review_without_findings_still_reports():
+    from mirqab.models import Hygiene
+
+    report = render_slack(voxa_review(findings=[], inactive=[], hygiene=Hygiene()))
+    assert report.summary_message() == (
+        "*Mirqab review: Voxa* · 46 days to 2026-11-24\n"
+        "No statement passed the thresholds this period. First run: totals since the statistics reset.\n\n"
+        "Indexes: nothing to report.\n_Full detail in the thread._")
+    assert [d.split("\n", 1)[0] for d in report.details] == ["*Report details*"]
+
+
+def test_stopped_review_is_the_title_and_the_stop_message():
+    from mirqab.pipeline import PSS_HELP
+
+    report = render_slack(voxa_review(period=None, findings=[], stopped=PSS_HELP))
+    assert report.summary == f"*Mirqab review: Voxa*\n\n{esc(PSS_HELP)}"
+    assert report.details == []
+    assert report.thread_messages() == [report.summary]
+    assert report.webhook_message("r.md") == report.summary + "\n\n_Full report: r.md_"

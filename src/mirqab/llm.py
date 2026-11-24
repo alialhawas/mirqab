@@ -5,7 +5,7 @@ import httpx
 
 from mirqab import fmt
 from mirqab.config import Config
-from mirqab.models import Explanation, Finding, LlmExplanations, Review, StatementRef
+from mirqab.models import Explanation, Finding, LlmExplanations, Review, StatementRef, TrialResult
 
 DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
@@ -106,6 +106,8 @@ def finding_evidence(f: Finding) -> dict:
         "tables": [{"name": t.name, "rows": round(t.reltuples), "size": fmt.size(t.total_bytes),
                     "existing_indexes": t.indexes} for t in f.table_facts],
     }
+    if f.trial is not None:
+        item["staging_trial"] = trial_evidence(f.trial)
     c = f.consequences
     if c is not None:
         item["candidate_consequences"] = {
@@ -117,6 +119,22 @@ def finding_evidence(f: Finding) -> dict:
             "benefit_upper_bound_pct": _round(c.benefit_upper_bound_pct),
         }
     return item
+
+
+def trial_evidence(t: TrialResult) -> dict:
+    def num(value) -> float | None:
+        return None if value is None else _round(value, 1)
+
+    before, after = t.measured_before, t.measured_after
+    return {
+        "status": t.status,
+        "blocks_per_call_before": num(before.blocks) if before else None,
+        "blocks_per_call_after": num(after.blocks) if after else None,
+        "ms_before": num(before.ms) if before else None,
+        "ms_after": num(after.ms) if after else None,
+        "estimated_cost_before": num(t.plan_before.cost) if t.plan_before else None,
+        "estimated_cost_after": num(t.plan_after.cost) if t.plan_after else None,
+    }
 
 
 def evidence(review: Review) -> dict:

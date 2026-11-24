@@ -79,6 +79,10 @@ class _Resolver:
         self.all_tables = list(tree.find_all(exp.Table))
 
     def column_type(self, column: exp.Column) -> str | None:
+        ref = self.column_ref(column)
+        return ref[1] if ref else None
+
+    def column_ref(self, column: exp.Column) -> tuple[str, str] | None:
         name = _identifier(column.this)
         qualifier = _identifier(column.args.get("table")) if column.args.get("table") else ""
         for scope in _scopes(column):
@@ -86,20 +90,24 @@ class _Resolver:
             if qualifier:
                 for t in tables:
                     if qualifier in (_alias(t), _table_name(t)):
-                        return self.by_table.get(_table_name(t), {}).get(name)
+                        return self._lookup(_table_name(t), name)
             else:
-                hits = [self.by_table[_table_name(t)][name] for t in tables
+                hits = [(_table_name(t), self.by_table[_table_name(t)][name]) for t in tables
                         if name in self.by_table.get(_table_name(t), {})]
-                if len(set(hits)) == 1:
+                if len({type_ for _, type_ in hits}) == 1:
                     return hits[0]
         if qualifier:
             for t in self.all_tables:
                 if qualifier in (_alias(t), _table_name(t)):
-                    return self.by_table.get(_table_name(t), {}).get(name)
+                    return self._lookup(_table_name(t), name)
             return None
-        hits = {self.by_table[_table_name(t)][name] for t in self.all_tables
-                if name in self.by_table.get(_table_name(t), {})}
-        return hits.pop() if len(hits) == 1 else None
+        hits = [(_table_name(t), self.by_table[_table_name(t)][name]) for t in self.all_tables
+                if name in self.by_table.get(_table_name(t), {})]
+        return hits[0] if len({type_ for _, type_ in hits}) == 1 else None
+
+    def _lookup(self, table: str, name: str) -> tuple[str, str] | None:
+        type_ = self.by_table.get(table, {}).get(name)
+        return (table, type_) if type_ else None
 
 
 def _strip(node: exp.Expression) -> exp.Expression:
@@ -108,55 +116,104 @@ def _strip(node: exp.Expression) -> exp.Expression:
     return node
 
 
-def _infer(param: exp.Parameter, resolver: _Resolver, limit_value: int) -> str | None:
-    node: exp.Expression = param
+@dataclass
+class ParamUse:
+    """How a $n is used. kind: equal, any, lower, upper (a range bound), fixed (value known) or typed."""
+    kind: str
+    type_: str | None = None
+    table: str = ""
+    column: str = ""
+    column_type: str | None = None
+    fixed: str | None = None
+    cast: bool = False
+
+    def placeholder(self) -> str | None:
+        if self.fixed is not None:
+            return self.fixed
+        if not self.type_:
+            return None
+        if self.kind == "any" and not self.cast:
+            array = self.type_ if self.type_.endswith("[]") else f"{self.type_}[]"
+            return f"{_null(array)}::{array}"
+        return _null(self.type_)
+
+
+_RANGE = {exp.GT: "lower", exp.GTE: "lower", exp.LT: "upper", exp.LTE: "upper"}
+_FLIPPED = {"lower": "upper", "upper": "lower"}
+
+
+def _climb(node: exp.Expression) -> tuple[exp.Expression, exp.Expression | None]:
     parent = node.parent
     while isinstance(parent, exp.Paren) and not isinstance(parent.parent, exp.Any):
         node, parent = parent, parent.parent
-    if isinstance(parent, exp.Cast):
-        return _null(parent.to.sql(dialect="postgres"))
-    if isinstance(parent, exp.Limit):
-        return str(limit_value)
-    if isinstance(parent, exp.Offset):
-        return "0"
-    if isinstance(parent, exp.Select) and node.arg_key == "expressions":
-        return "1"
-    if isinstance(parent, exp.Alias) and isinstance(parent.parent, exp.Select):
-        return "1"
+    return node, parent
+
+
+def _column_use(kind: str, column: exp.Expression, resolver: _Resolver, type_: str | None = None) -> ParamUse | None:
+    target = _strip(column)
+    if not isinstance(target, exp.Column):
+        return None
+    ref = resolver.column_ref(target)
+    table, column_type = ref if ref else ("", None)
+    if type_ is None:
+        type_ = column_type
+    return ParamUse(kind, type_, table, _identifier(target.this), column_type)
+
+
+def _compared(node: exp.Expression, parent: exp.Expression | None, resolver: _Resolver) -> ParamUse | None:
     if isinstance(parent, _COMPARISONS):
         other = parent.expression if node.arg_key == "this" else parent.this
         while isinstance(other, exp.Paren):
             other = other.this
+        kind = _RANGE.get(type(parent), "equal")
+        if node.arg_key == "this" and kind in _FLIPPED:
+            kind = _FLIPPED[kind]
         if isinstance(other, exp.Cast) and isinstance(_strip(other), exp.Column):
-            return _null(other.to.sql(dialect="postgres"))
+            return _column_use(kind, other, resolver, other.to.sql(dialect="postgres"))
         if isinstance(_strip(other), exp.Column):
-            type_ = resolver.column_type(_strip(other))
-            return _null(type_) if type_ else None
-        return None
+            return _column_use(kind, other, resolver)
+        return ParamUse("unknown")
     if isinstance(parent, exp.Paren) and isinstance(parent.parent, exp.Any):
         comparison = parent.parent.parent
         if isinstance(comparison, _COMPARISONS):
-            column = _strip(comparison.this if parent.parent.arg_key == "expression" else comparison.expression)
-            if isinstance(column, exp.Column) and (type_ := resolver.column_type(column)):
-                array = type_ if type_.endswith("[]") else f"{type_}[]"
-                return f"{_null(array)}::{array}"
-        return None
+            column = comparison.this if parent.parent.arg_key == "expression" else comparison.expression
+            return _column_use("any", column, resolver) or ParamUse("unknown")
+        return ParamUse("unknown")
     if isinstance(parent, exp.In) and node.arg_key == "expressions":
-        column = _strip(parent.this)
-        if isinstance(column, exp.Column) and (type_ := resolver.column_type(column)):
-            return _null(type_)
-        return None
+        return _column_use("equal", parent.this, resolver) or ParamUse("unknown")
     if isinstance(parent, exp.Between) and node.arg_key in ("low", "high"):
-        column = _strip(parent.this)
-        if isinstance(column, exp.Column) and (type_ := resolver.column_type(column)):
-            return _null(type_)
-        return None
+        kind = "lower" if node.arg_key == "low" else "upper"
+        return _column_use(kind, parent.this, resolver) or ParamUse("unknown")
+    return None
+
+
+def _infer_use(param: exp.Parameter, resolver: _Resolver, limit_value: int) -> ParamUse | None:
+    node, parent = _climb(param)
+    if isinstance(parent, exp.Cast):
+        type_ = parent.to.sql(dialect="postgres")
+        outer, outer_parent = _climb(parent)
+        use = _compared(outer, outer_parent, resolver)
+        if use is not None and use.kind != "unknown":
+            return ParamUse(use.kind, type_, use.table, use.column, use.column_type, cast=True)
+        return ParamUse("typed", type_, cast=True)
+    if isinstance(parent, exp.Limit):
+        return ParamUse("fixed", fixed=str(limit_value))
+    if isinstance(parent, exp.Offset):
+        return ParamUse("fixed", fixed="0")
+    if isinstance(parent, exp.Select) and node.arg_key == "expressions":
+        return ParamUse("fixed", fixed="1")
+    if isinstance(parent, exp.Alias) and isinstance(parent.parent, exp.Select):
+        return ParamUse("fixed", fixed="1")
+    use = _compared(node, parent, resolver)
+    if use is not None:
+        return use
     if isinstance(parent, exp.Tuple) and isinstance(parent.parent, exp.Values):
         insert = parent.parent.parent
         if isinstance(insert, exp.Insert):
-            return _insert_value(insert, parent, node, resolver)
+            type_ = _insert_value(insert, parent, node, resolver)
+            return ParamUse("typed", type_) if type_ else None
     if isinstance(parent, _BOOLEAN_PARENTS) or (isinstance(parent, exp.Join) and node.arg_key == "on"):
-        return "true"
+        return ParamUse("fixed", fixed="true")
     return None
 
 
@@ -173,7 +230,7 @@ def _insert_value(insert: exp.Insert, row: exp.Tuple, node: exp.Expression, reso
         columns = list(known)
     index = row.expressions.index(node) if node in row.expressions else -1
     if 0 <= index < len(columns) and (type_ := known.get(columns[index])):
-        return _null(type_)
+        return type_
     return None
 
 
@@ -190,16 +247,16 @@ def _spaced(sql: str) -> str:
     return "".join(out) + sql[last:]
 
 
-def substitute_params(sql: str, column_types: ColumnTypes, rows_per_call: float | None = None,
-                      *, untyped_fallback: bool = True) -> Substitution:
+def param_uses(sql: str, column_types: ColumnTypes, rows_per_call: float | None = None) -> dict[int, ParamUse | None]:
+    """How each $n in `sql` is used, for the placeholder values of a plan or for sample values."""
     limit_value = DEFAULT_LIMIT if rows_per_call is None else min(MAX_LIMIT, max(1, round(rows_per_call)))
     masked = mask_sql(sql)
     numbers = sorted({int(m.group(1)) for m in _PARAM.finditer(masked)})
+    uses: dict[int, ParamUse | None] = {}
     if not numbers:
-        return Substitution(sql)
-    replacements: dict[int, str] = {}
+        return uses
     for m in _TYPED_LITERAL.finditer(masked):
-        replacements.setdefault(int(m.group(2)), _null(m.group(1).lower()))
+        uses.setdefault(int(m.group(2)), ParamUse("typed", m.group(1).lower()))
     try:
         tree = sqlglot.parse_one(_spaced(_rewrite_typed_literals(sql, masked)), read="postgres")
     except Exception:
@@ -207,16 +264,37 @@ def substitute_params(sql: str, column_types: ColumnTypes, rows_per_call: float 
     if tree is not None:
         resolver = _Resolver(tree, column_types)
         for param in tree.find_all(exp.Parameter):
-            if not param.name.isdigit() or int(param.name) in replacements:
+            if not param.name.isdigit():
                 continue
-            value = _infer(param, resolver, limit_value)
-            if value is not None:
-                replacements[int(param.name)] = value
-    untyped = [n for n in numbers if n not in replacements]
+            n = int(param.name)
+            current = uses.get(n)
+            if current is not None and current.placeholder() is not None:
+                continue
+            found = _infer_use(param, resolver, limit_value)
+            if current is None or (found is not None and found.placeholder() is not None):
+                uses[n] = found
+    return {n: uses.get(n) for n in numbers}
+
+
+def substitute_params(sql: str, column_types: ColumnTypes, rows_per_call: float | None = None,
+                      *, untyped_fallback: bool = True) -> Substitution:
+    uses = param_uses(sql, column_types, rows_per_call)
+    if not uses:
+        return Substitution(sql)
+    replacements: dict[int, str] = {}
+    for n, use in uses.items():
+        if use is not None and (value := use.placeholder()) is not None:
+            replacements[n] = value
+    untyped = [n for n in uses if n not in replacements]
     if untyped_fallback:
         for n in untyped:
             replacements[n] = "(SELECT NULL)"
-    return Substitution(_apply(sql, masked, replacements), replacements, untyped)
+    return Substitution(apply_values(sql, replacements), replacements, untyped)
+
+
+def apply_values(sql: str, values: dict[int, str]) -> str:
+    """Replace each $n that has a value; placeholders inside literals, comments and identifiers stay."""
+    return _apply(sql, mask_sql(sql), values)
 
 
 def _rewrite_typed_literals(sql: str, masked: str) -> str:

@@ -111,6 +111,14 @@ def pick_baseline(candidates: list[SnapshotMeta], now: datetime, period_days: fl
     return best
 
 
+def pick_previous(candidates: list[SnapshotMeta], now: datetime, min_age: timedelta,
+                  stats_reset: datetime | None = None) -> SnapshotMeta | None:
+    """The most recent snapshot at least `min_age` old and not older than the statistics reset."""
+    usable = [m for m in candidates if now - m.taken_at >= min_age
+              and not (stats_reset and m.taken_at < stats_reset)]
+    return max(usable, key=lambda m: m.taken_at, default=None)
+
+
 def compute_period(current: Snapshot, baseline: Snapshot | None, *, fallback_start: datetime | None = None,
                    reason: str = "") -> Period:
     now = current.taken_at

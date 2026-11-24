@@ -3,7 +3,17 @@ from pathlib import Path
 from mirqab import fmt
 from mirqab.analyze.indexes import UNUSED_CAUTION
 from mirqab.analyze.statements import SLOW_STATEMENT_MS
-from mirqab.models import Consequences, Finding, Review
+from mirqab.models import (
+    TRIAL_CONFIRMED,
+    TRIAL_NOT_USED,
+    TRIAL_SMALL_GAIN,
+    Consequences,
+    Finding,
+    PlanSummary,
+    Review,
+    TrialResult,
+    TrialSummary,
+)
 from mirqab.sqllex import split_comments
 
 CANDIDATE_LABEL = "candidate — test before applying"
@@ -25,12 +35,31 @@ def llm_lines(review: Review, f: Finding) -> list[tuple[str, str]]:
     return [(label, getattr(text, attr)) for label, attr in LLM_FIELDS]
 
 
-def period_title(review: Review) -> str:
+def review_title(review: Review) -> str:
+    return f"Mirqab review: {review.database}"
+
+
+def period_text(review: Review) -> str:
     p = review.period
     if p is None:
-        return f"Database review: {review.database}"
-    return (f"Database review: {review.database} — {fmt.duration(p.days)} "
-            f"({fmt.day(p.start)} to {fmt.day(p.end)})")
+        return ""
+    return f"{fmt.day(p.start)} to {fmt.day(p.end)} · {fmt.duration(p.days)}"
+
+
+def inactive_intro(review: Review) -> str:
+    n = len(review.inactive)
+    expected = sum(s.expected_calls for s in review.inactive)
+    if n == 1:
+        return (f"1 statement had no calls since the previous reading ({fmt.when(review.previous_reading)}), "
+                f"where about {fmt.num(expected)} were expected. It is not ranked: its code was probably changed "
+                "or removed.")
+    return (f"{n} statements had no calls since the previous reading ({fmt.when(review.previous_reading)}), "
+            f"where about {fmt.num(expected)} were expected. They are not ranked: their code was probably changed "
+            "or removed.")
+
+
+def inactive_parts(s) -> list[str]:
+    return [s.label, f"{fmt.pct(s.share_pct)} of database time in the period", f"{s.rate} in the period"]
 
 
 def evidence(f: Finding) -> list[str]:
@@ -52,23 +81,144 @@ def consequences_lines(c: Consequences, limit: int = 10) -> list[str]:
     if c.writers:
         lines.append("Writers (each call maintains one more index entry):")
         lines += [f"  - {w.label} — {w.kind} — {w.rate}" for w in c.writers[:limit]]
+        if len(c.writers) > limit:
+            lines.append(f"  - and {len(c.writers) - limit} more")
     else:
         lines.append("Writers: no other reviewed statement writes to this table.")
     if c.readers:
         lines.append("Readers (their plan may change):")
         lines += [f"  - {r.label} — {r.rate} — {fmt.pct(r.share_pct)}"
                   for r in c.readers[:limit]]
+        if len(c.readers) > limit:
+            lines.append(f"  - and {len(c.readers) - limit} more")
     else:
         lines.append("Readers: no other reviewed statement reads this table.")
     if c.low_volume_statements:
-        lines.append(f"{c.low_volume_statements} more statements below the minimum call count also use this table.")
+        lines.append(low_volume_text(c.low_volume_statements) + ".")
     lines.append(f"Benefit is at most {fmt.pct(c.benefit_upper_bound_pct)} of database time (this statement's "
                  "share; an upper bound). Test the candidate on a copy of the database before applying.")
     return lines
 
 
+def trial_title(t: TrialResult) -> str:
+    return f"Tested on {t.database}" if t.database else "Tested on the trial database"
+
+
+def trial_clause(t: TrialResult) -> str:
+    if t.status == TRIAL_CONFIRMED:
+        if t.measured:
+            return (f"Trial: confirmed, {fmt.num(t.measured_before.blocks)} → {fmt.num(t.measured_after.blocks)} "
+                    "blocks.")
+        if t.plan_before and t.plan_after and not (t.measured_before and t.measured_before.timed_out):
+            return f"Trial: confirmed, cost {fmt.num(t.plan_before.cost)} → {fmt.num(t.plan_after.cost)}."
+        return "Trial: confirmed."
+    if t.status == TRIAL_SMALL_GAIN:
+        return "Trial: index used, small gain."
+    if t.status == TRIAL_NOT_USED:
+        return "Trial: index not used."
+    return "Trial: could not test."
+
+
+def _ends(text: str) -> str:
+    return text if text.endswith(".") else text + "."
+
+
+def trial_result_sentence(t: TrialResult) -> str:
+    if t.status == TRIAL_NOT_USED:
+        return "The planner does not use the index on the trial database."
+    if t.status in (TRIAL_CONFIRMED, TRIAL_SMALL_GAIN):
+        before, after = t.measured_before, t.measured_after
+        if t.measured:
+            change = f"blocks per call fall from {fmt.num(before.blocks)} to {fmt.num(after.blocks)}"
+            if t.status == TRIAL_CONFIRMED:
+                return f"The planner uses the index, and {change}."
+            return (f"The planner uses the index, but blocks per call fall by less than half "
+                    f"({fmt.num(before.blocks)} to {fmt.num(after.blocks)}).")
+        if before is not None and before.timed_out and after is not None and after.blocks is not None:
+            return "The planner uses the index. Without it, the statement ran past the time limit."
+        cost = f"{fmt.num(t.plan_before.cost)} to {fmt.num(t.plan_after.cost)}" if t.plan_before and t.plan_after \
+            else "unknown"
+        if t.status == TRIAL_CONFIRMED:
+            return f"The planner uses the index, and the estimated cost falls from {cost}."
+        return f"The planner uses the index, but the estimated cost falls by less than half ({cost})."
+    return _ends(f"Could not test: {t.reason or 'unknown reason'}")
+
+
+def _plan_text(p: PlanSummary) -> str:
+    text = p.node + (f" using {p.index}" if p.index else "")
+    return f"{text}, cost {fmt.num(p.cost)}"
+
+
+def _measure_text(t: TrialResult) -> str:
+    if t.missing_samples:
+        names = ", ".join(f"${n}" for n in t.missing_samples)
+        return (f"not measured: no sample value for {names} in the trial database's statistics, so only the plans "
+                "are compared")
+    before, after = t.measured_before, t.measured_after
+    if before is None or after is None:
+        return ""
+    runs = f"median of {fmt.plural(after.runs or before.runs, 'run')}"
+    if t.sample_values:
+        runs += f" with {t.sample_values}"
+    if after.timed_out:
+        return f"with the index, the statement ran past the time limit · {runs}"
+    if before.timed_out:
+        return (f"without the index, the statement ran past the time limit · with it "
+                f"{fmt.num(after.blocks)} blocks per call, {fmt.ms(after.ms)} · {runs}")
+    return (f"{fmt.num(before.blocks)} → {fmt.num(after.blocks)} blocks per call · {fmt.ms(before.ms)} → "
+            f"{fmt.ms(after.ms)} · {runs}")
+
+
+SMALL_TRIAL_RATIO = 0.1
+
+
+def trial_size_note(t: TrialResult) -> str:
+    if t.trial_rows is None or not t.production_rows or t.trial_rows >= SMALL_TRIAL_RATIO * t.production_rows:
+        return ""
+    return (f"The trial table has {fmt.rows(t.trial_rows)} rows; production has ~{fmt.rows(t.production_rows)}. "
+            "This shows the index is used, not how much time production saves.")
+
+
+def trial_bullets(t: TrialResult) -> list[tuple[str, str]]:
+    out = [("Result", trial_result_sentence(t))]
+    if not t.tested:
+        return out
+    if t.plan_before and t.plan_after:
+        out.append(("Planner", f"{_plan_text(t.plan_before)} → {_plan_text(t.plan_after)}"))
+    if measured := _measure_text(t):
+        out.append(("Measured", measured))
+    parts = []
+    if t.build_seconds is not None:
+        parts.append(f"built in {fmt.ms(t.build_seconds * 1000)}")
+    if t.index_bytes is not None:
+        parts.append(f"{fmt.size(t.index_bytes)} on the trial database")
+    if parts:
+        out.append(("Index", " · ".join(parts)))
+    if note := trial_size_note(t):
+        out.append(("", note))
+    return out
+
+
+def trial_summary_text(summary: TrialSummary) -> str:
+    where = " at ".join(p for p in (summary.database, summary.host) if p)
+    if summary.role:
+        where += f" as {summary.role}"
+    if summary.reason:
+        return f"Did not run: {summary.reason}" + (f" ({where})" if where else "")
+    word = "candidate index" if summary.candidates == 1 else "candidate indexes"
+    return f"{where} · {summary.tested} of {summary.candidates} {word} tested"
+
+
+def low_volume_text(n: int) -> str:
+    if n == 1:
+        return "1 more statement below the minimum call count also uses this table"
+    return f"{n} more statements below the minimum call count also use this table"
+
+
 def render_markdown(review: Review, slack_preview: list[str] | None = None) -> str:
-    out: list[str] = [f"# {period_title(review)}", ""]
+    out: list[str] = [f"# {review_title(review)}", ""]
+    if p := review.period:
+        out.append(f"- Period: {fmt.day(p.start)} to {fmt.day(p.end)} ({fmt.duration(p.days)})")
     out.append(f"- Source: `{review.source_name}`, PostgreSQL {review.server_version}")
     out.append(f"- Generated: {review.generated_at:%Y-%m-%d %H:%M} UTC")
     if review.stopped:
@@ -76,6 +226,9 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
         return "\n".join(out)
     for note in review.notes:
         out.append(f"- Note: {note}")
+    if review.trial is not None:
+        out.append(f"- Staging trial: {trial_summary_text(review.trial)}")
+        out += [f"- Staging trial note: {w}" for w in review.trial.warnings]
     if review.llm and review.llm.overview:
         out += ["", "## Overview", "", review.llm.overview]
     out += ["", "## Summary", ""]
@@ -88,8 +241,12 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
         out.append("No statement passed the thresholds.")
     out.append("")
     for f in review.findings:
-        out.append(f"{f.rank}. **{f.label}** — {fmt.calls_rate(f.statement.calls, f.statement.days)} — "
-                   f"{fmt.pct(f.share_pct)} — {f.headline}")
+        clause = f" {trial_clause(f.trial)}" if f.trial is not None else ""
+        out.append(f"{f.rank}. **{f.label}** — {fmt.pct(f.share_pct)} of database time — {f.reason}{clause}")
+    if review.inactive:
+        out += ["", "## No longer running", "", inactive_intro(review), ""]
+        out += [f"- {' · '.join(inactive_parts(s))} · about {fmt.num(s.expected_calls)} calls expected since "
+                "the previous reading" for s in review.inactive]
     out += ["", "## Findings", ""]
     for f in review.findings:
         out += [f"### {f.rank}. {f.label}", ""]
@@ -108,6 +265,10 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
         out += ["", f.explanation, ""]
         if f.candidate_index:
             out += [f"Suggested index ({CANDIDATE_LABEL}):", "", "```sql", f.candidate_index, "```", ""]
+        if f.trial is not None:
+            out += [f"{trial_title(f.trial)}:", ""]
+            out += [f"- {label}: {text}" if label else f"- {text}" for label, text in trial_bullets(f.trial)]
+            out.append("")
         if f.consequences:
             out += ["Consequences:", ""] + [f"- {line}" if not line.startswith("  ") else line
                                             for line in consequences_lines(f.consequences)] + [""]
@@ -124,22 +285,33 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
     return "\n".join(out).rstrip() + "\n"
 
 
-def other_statement_line(s) -> str:
+def other_statement_parts(s) -> tuple[str, list[str]]:
     text = " ".join(split_comments(s.query)[1].split())
     text = text if len(text) <= 120 else text[:120] + "…"
-    return (f"{text} — {s.calls:,} calls, mean {s.mean_ms / 1000:,.1f} s, "
-            f"{fmt.num(s.blocks_per_call)} blocks per call")
+    return text, [f"{s.calls:,} calls", f"mean {s.mean_ms / 1000:,.1f} s",
+                  f"{fmt.num(s.blocks_per_call)} blocks per call"]
+
+
+def other_statement_line(s) -> str:
+    text, stats = other_statement_parts(s)
+    return f"{text} — {', '.join(stats)}"
+
+
+def slow_statements_text(u) -> str:
+    limit = SLOW_STATEMENT_MS // 1000
+    if u.slow_statements == 1:
+        return f"1 statement averages more than {limit} s"
+    if u.slow_statements > 1:
+        return f"{u.slow_statements} statements average more than {limit} s each"
+    return ""
 
 
 def other_user_summary(review: Review) -> str:
     parts = []
     for u in review.other_users:
         part = f"`{u.rolname}` used {fmt.pct(u.share_pct)} of database time"
-        limit = SLOW_STATEMENT_MS // 1000
-        if u.slow_statements == 1:
-            part += f"; 1 statement averages more than {limit} s"
-        elif u.slow_statements > 1:
-            part += f"; {u.slow_statements} statements average more than {limit} s each"
+        if slow := slow_statements_text(u):
+            part += f"; {slow}"
         parts.append(part + ".")
     return "Other database users: " + " ".join(parts) if parts else ""
 

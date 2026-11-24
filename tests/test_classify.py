@@ -63,6 +63,20 @@ def test_case_a_presence_update_is_index_then_filter_with_partial_index():
     assert "IX_CheckoutSessions_ConnectionId" in d.explanation
 
 
+def test_index_then_filter_states_only_what_is_measured():
+    from mirqab.analyze.statements import HEADLINES
+
+    s = stmt(PRESENCE_UPDATE, 83_000, 36.0, 507)
+    d = run(PRESENCE_UPDATE, s, plan("presence_update.json"))
+    assert HEADLINES["index_then_filter"] == "reads many rows through an index to return few"
+    assert "then the filter \"DisconnectedAt\" IS NULL is checked on each of them. Each call reads 507 blocks " \
+           "to return 1 row." in d.explanation
+    assert "helps only if the filter is what removes the rows" in d.explanation
+    assert "column order" in d.explanation
+    for claim in ("thrown away", "most of them", "discard"):
+        assert claim not in d.explanation
+
+
 def test_case_b_stages_update_is_lock_wait():
     s = stmt(STAGES_UPDATE, 150, 1454.0, 30)
     d = run(STAGES_UPDATE, s, plan("stages_update.json"))
@@ -277,3 +291,63 @@ def test_to_list_accepts_json_text_and_lists():
     assert to_list('["a", "b"]') == ["a", "b"]
     assert to_list(["a"]) == ["a"]
     assert to_list(None) == []
+
+
+def test_every_rule_states_its_reason_with_measured_numbers():
+    small = TableIndex([t for t in tables() if t.name != "orders"] + [TableInfo(**table_row(3, "orders", 5_000))])
+    seq = stmt(ORDERS_SEQ, 9_000, 140.0, 25_000)
+    cases = {
+        "index_then_filter": run(PRESENCE_UPDATE, stmt(PRESENCE_UPDATE, 83_000, 36.0, 507),
+                                 plan("presence_update.json")),
+        "join_then_filter": diagnose(stmt(EVENTS_JOIN, 5_000, 30.0, 11_757, rows_per_call=18), "SELECT",
+                                     join_plan(), join_tables(), SETTINGS, join_indexes()),
+        "lock_wait": run(STAGES_UPDATE, stmt(STAGES_UPDATE, 150, 1454.0, 30), plan("stages_update.json")),
+        "repeated_subquery": run(ORDERS_SUBPLANS, stmt(ORDERS_SUBPLANS, 12_000, 40.0, 400),
+                                 plan("orders_repeated_subplans.json")),
+        "seq_scan_big_table": run(ORDERS_SEQ, seq, plan("orders_seq_scan.json")),
+        "sort_before_limit": run(EVENTS_SORT, stmt(EVENTS_SORT, 10_000, 45.0, 3_000, rows_per_call=20),
+                                 plan("events_sort_limit.json")),
+        "high_frequency": run(USERS_PK, stmt(USERS_PK, 900_000, 0.6, 4), plan("users_pk.json")),
+        "heavy_read": diagnose(seq, "SELECT", plan("orders_seq_scan.json"), small, SETTINGS),
+        "review_manually": run(USERS_PK, stmt(USERS_PK, 2_000, 5.0, 50), plan("users_pk.json")),
+    }
+    expected = {
+        "index_then_filter": "Index scan reads 507 blocks per call to return 1 row.",
+        "join_then_filter": "Filters after a row-by-row join: 11,757 blocks per call for 18 rows.",
+        "lock_wait": "Waits on locks: 1.5 s per call, only 30 blocks read.",
+        "repeated_subquery": "Runs the same lookup on order_items 3 times per call.",
+        "seq_scan_big_table": "Scans all ~2.4M rows of orders: 25,000 blocks per call.",
+        "sort_before_limit": "Sorts all matches before the limit: 3,000 blocks per call for 20 rows.",
+        "high_frequency": "Called 900,000 times a day at 0.6 ms each.",
+        "heavy_read": "Reads 25,000 blocks per call; no known pattern matched.",
+        "review_manually": "No known pattern matched: 5 ms and 50 blocks per call.",
+    }
+    from mirqab.analyze.statements import HEADLINES
+
+    assert set(cases) == set(HEADLINES)
+    for code, d in cases.items():
+        assert d.code == code
+        assert d.reason == expected[code]
+        assert len(d.reason) <= 100 and any(ch.isdigit() for ch in d.reason)
+    no_plan = run("SELECT sum(x) FROM ledger", stmt("SELECT sum(x) FROM ledger", 400, 900.0, 1),
+                  PlanResult(error="permission denied"))
+    assert no_plan.reason == "No known pattern matched: 900 ms and 1 block per call."
+    heavy = run("SELECT sum(x) FROM ledger", stmt("SELECT sum(x) FROM ledger", 400, 900.0, 90_000),
+                PlanResult(error="permission denied"))
+    assert heavy.reason == "Reads 90,000 blocks per call; no plan was available."
+
+
+def test_reason_uses_singular_and_plural_and_stays_short_with_long_names():
+    one = stmt(EVENTS_JOIN, 5_000, 30.0, 11_757, rows_per_call=0.77)
+    d = diagnose(one, "SELECT", join_plan(), join_tables(), SETTINGS, join_indexes())
+    assert d.reason == "Filters after a row-by-row join: 11,757 blocks per call for 0.77 rows."
+    long_name = "orders_" + "x" * 60
+    renamed = [t for t in tables() if t.name != "orders"] + [TableInfo(**table_row(3, long_name, 2_400_000))]
+    data = normalize_plan(plan_fixture("orders_seq_scan.json"))
+    for node in [data, *data.get("Plans", [])]:
+        if node.get("Relation Name") == "orders":
+            node["Relation Name"] = long_name
+    d = diagnose(stmt(ORDERS_SEQ, 9_000, 140.0, 25_000), "SELECT", PlanResult(plan=data), TableIndex(renamed),
+                 SETTINGS)
+    assert d.code == "seq_scan_big_table"
+    assert d.reason == "Scans the whole table: 25,000 blocks per call."

@@ -31,8 +31,9 @@ def test_run_dry_run_end_to_end(env):
     result = CliRunner().invoke(cli.app, ["run", "--dry-run", "--config", str(config), "--state",
                                           str(tmp / "state.db"), "--output", str(out)])
     assert result.exit_code == 0, result.output
-    assert "Slack message 1 of" in result.output
-    assert "*Database review: shop — 14 days" in result.output
+    assert "Slack message 1 of" in result.output and "(summary, " in result.output
+    assert "(thread reply 1, detail, " in result.output
+    assert "*Mirqab review: shop* · 14 days to 2026-11-22\n" in result.output
     assert "nothing was sent" in result.output
     assert "hunter2" not in result.output and TOKEN not in result.output
     markdown = out.read_text()
@@ -40,6 +41,19 @@ def test_run_dry_run_end_to_end(env):
     assert 'ON "CheckoutSessions" ("ConnectionId") WHERE "DisconnectedAt" IS NULL' in markdown
     assert "orders_legacy_ref_idx" in markdown
     assert "hunter2" not in markdown
+
+
+def test_webhook_dry_run_is_one_message_with_the_detail_below(env):
+    tmp, config = env
+    save_config(Config(source_type="postgres", slack_method="webhook"), config)
+    out = tmp / "report.md"
+    result = CliRunner().invoke(cli.app, ["run", "--dry-run", "--config", str(config), "--state",
+                                          str(tmp / "state.db"), "--output", str(out)])
+    assert result.exit_code == 0, result.output
+    assert "Slack message 1 of 1 (webhook: summary, then detail, " in result.output
+    assert "\n_Detail below is shortened; the full report has all of it._\n\n*Report details*" in result.output
+    assert "in the thread" not in result.output
+    assert f"_Full report: {out}_" in result.output
 
 
 def test_run_without_slack_config_fails_unless_dry_run(env, monkeypatch):
@@ -109,12 +123,12 @@ def interactive(tmp_path, monkeypatch, no_network_or_browser):
 
 def test_init_interactive_writes_config(interactive):
     path, seen = interactive
-    answers = "\n".join(["postgres", DSN, "", "bot", TOKEN, "C0123", "n", "none", "7", "y"]) + "\n"
+    answers = "\n".join(["postgres", DSN, "", "bot", TOKEN, "C0123", "n", "none", "n", "7", "y"]) + "\n"
     result = CliRunner().invoke(cli.app, ["init", "--config", str(path)], input=answers)
     assert result.exit_code == 0, result.output
     assert "hunter2" not in result.output and TOKEN not in result.output
     assert "no (monitoring)" in result.output and "no (ad-hoc)" in result.output
-    for heading in ("1. Database", "2. Slack", "3. LLM", "Review period"):
+    for heading in ("1. Database", "2. Slack", "3. LLM", "4. Staging trial (optional)", "Review period"):
         assert heading in result.output
     assert "CREATE ROLE mirqab_reader LOGIN PASSWORD '<choose a password>';" in result.output
     assert "Read-only access" in result.output and "cannot change data" in result.output
@@ -132,7 +146,7 @@ def test_init_interactive_writes_config(interactive):
 def test_init_builds_the_dsn_from_parts(interactive):
     path, seen = interactive
     answers = "\n".join(["postgres", "", "db.internal", "6543", "shop", "reader", "p@ss:w/rd", "", "none",
-                         "none", "14", "y"]) + "\n"
+                         "none", "", "14", "y"]) + "\n"
     result = CliRunner().invoke(cli.app, ["init", "--config", str(path)], input=answers)
     assert result.exit_code == 0, result.output
     assert seen["dsn"] == "postgresql://reader:p%40ss%3Aw%2Frd@db.internal:6543/shop"
@@ -144,8 +158,8 @@ def test_init_anthropic_llm_without_secret_storage(interactive, monkeypatch):
     path, _ = interactive
     pinged = []
     monkeypatch.setattr(cli.llm_mod, "ping", lambda cfg: pinged.append(cfg.llm_model) or "")
-    answers = "\n".join(["postgres", DSN, "", "none", "anthropic", "", "sk-ant-SECRETSECRET", "y", "14",
-                         "n"]) + "\n"
+    answers = "\n".join(["postgres", DSN, "", "none", "anthropic", "", "sk-ant-SECRETSECRET", "y", "n",
+                         "14", "n"]) + "\n"
     result = CliRunner().invoke(cli.app, ["init", "--config", str(path)], input=answers)
     assert result.exit_code == 0, result.output
     assert "It never sends table rows" in result.output
@@ -227,7 +241,7 @@ def test_run_adds_llm_explanations_unless_no_llm(env, monkeypatch):
     assert result.exit_code == 0, result.output
     assert calls == [1]
     assert "Two statements use most of the time." in result.output
-    assert "*In plain words:*" in result.output
+    assert "*In plain words*" in result.output
     assert "Explanations written by claude-opus-5-5 from the measurements shown. Verify before acting." in result.output
     assert "## Overview" in (tmp / "r.md").read_text()
     result = CliRunner().invoke(cli.app, args + ["--no-llm"])
@@ -246,14 +260,14 @@ def test_run_continues_when_the_llm_fails(env, monkeypatch):
                                           "--output", str(tmp / "r.md")])
     assert result.exit_code == 0, result.output
     assert "LLM explanations skipped: the API key was rejected (HTTP 401)" in result.output
-    assert "*Why it is slow:*" in result.output and "In plain words" not in result.output
+    assert "*What is wrong*" in result.output and "In plain words" not in result.output
 
 
 def test_init_metabase_prints_the_how_to(interactive, monkeypatch):
     path, _ = interactive
     monkeypatch.setattr(cli, "_print_metabase_databases", lambda cfg: None)
     answers = "\n".join(["metabase", "https://mb.example.com", "mb_SECRETKEY123456", "7", "", "webhook",
-                         "https://hooks.slack.com/services/T/B/SECRETHOOK", "n", "none", "14", "y"]) + "\n"
+                         "https://hooks.slack.com/services/T/B/SECRETHOOK", "n", "none", "n", "14", "y"]) + "\n"
     result = CliRunner().invoke(cli.app, ["init", "--config", str(path)], input=answers)
     assert result.exit_code == 0, result.output
     assert "Admin → Settings → Authentication → API keys" in result.output

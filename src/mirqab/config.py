@@ -12,6 +12,7 @@ ENV_SECRETS = {
     "slack_token": "MIRQAB_SLACK_TOKEN",
     "slack_webhook_url": "MIRQAB_SLACK_WEBHOOK_URL",
     "llm_api_key": "MIRQAB_LLM_API_KEY",
+    "trial_dsn": "MIRQAB_TRIAL_DSN",
 }
 
 LLM_PROVIDERS = ("anthropic", "openai", "none")
@@ -48,6 +49,14 @@ class ReviewSettings:
 
 
 @dataclass
+class TrialSettings:
+    confirmed_not_production: bool = False
+    runs: int = 3
+    statement_timeout_ms: int = 30_000
+    build_timeout_s: int = 600
+
+
+@dataclass
 class Config:
     source_type: str = ""
     metabase_url: str = ""
@@ -62,11 +71,21 @@ class Config:
     llm_model: str = ""
     llm_base_url: str = ""
     llm_api_key: str = ""
+    trial_dsn: str = ""
     review: ReviewSettings = field(default_factory=ReviewSettings)
+    trial: TrialSettings = field(default_factory=TrialSettings)
 
     def secrets(self) -> list[str]:
         return [s for s in (self.metabase_api_key, self.postgres_dsn, self.slack_token,
-                            self.slack_webhook_url, self.llm_api_key, dsn_password(self.postgres_dsn)) if s]
+                            self.slack_webhook_url, self.llm_api_key, dsn_password(self.postgres_dsn),
+                            self.trial_dsn, dsn_password(self.trial_dsn)) if s]
+
+    def trial_configured(self) -> bool:
+        return bool(self.trial_dsn and self.trial.confirmed_not_production)
+
+    def clear_trial(self) -> None:
+        self.trial_dsn = ""
+        self.trial = TrialSettings()
 
     def llm_enabled(self) -> bool:
         return self.llm_provider in ("anthropic", "openai")
@@ -96,6 +115,11 @@ def load_config(path: Path | None = None, *, env: dict[str, str] | None = None) 
     unknown = sorted(set(review_raw) - set(known))
     if unknown:
         raise ConfigError(f"unknown [review] settings in {path}: {', '.join(unknown)}")
+    trial_raw = dict(raw.get("trial", {}))
+    trial_dsn = trial_raw.pop("dsn", "")
+    unknown = sorted(set(trial_raw) - set(TrialSettings.__dataclass_fields__))
+    if unknown:
+        raise ConfigError(f"unknown [trial] settings in {path}: {', '.join(unknown)}")
     provider = llm.get("provider", "")
     if provider and provider not in LLM_PROVIDERS:
         raise ConfigError(f"[llm] provider in {path} must be one of {', '.join(LLM_PROVIDERS)}")
@@ -113,7 +137,9 @@ def load_config(path: Path | None = None, *, env: dict[str, str] | None = None) 
         llm_model=llm.get("model", ""),
         llm_base_url=llm.get("base_url", ""),
         llm_api_key=llm.get("api_key", ""),
+        trial_dsn=trial_dsn,
         review=ReviewSettings(**review_raw),
+        trial=TrialSettings(**trial_raw),
     )
     for attr, var in ENV_SECRETS.items():
         if env.get(var):
@@ -155,6 +181,8 @@ def to_toml(cfg: Config, *, include_secrets: bool = True) -> str:
             llm["base_url"] = cfg.llm_base_url
         doc["llm"] = _drop_empty(llm)
     doc["review"] = asdict(cfg.review)
+    if cfg.trial.confirmed_not_production:
+        doc["trial"] = _drop_empty({"dsn": keep(cfg.trial_dsn), **asdict(cfg.trial)})
     return tomli_w.dumps(doc)
 
 

@@ -1,7 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
 from mirqab.models import Snapshot, StatementStat
-from mirqab.state import SnapshotMeta, StateStore, compute_period, pick_baseline
+from mirqab.state import SnapshotMeta, StateStore, compute_period, pick_baseline, pick_previous
 
 T0 = datetime(2026, 11, 1, tzinfo=UTC)
 
@@ -87,3 +87,14 @@ def test_store_round_trip(tmp_path):
     assert loaded.stats_reset == T0 - timedelta(days=1)
     assert [m.id for m in store.list("k")] == [sid]
     assert store.list("other") == []
+
+
+def test_pick_previous_takes_the_latest_reading_old_enough_and_after_the_reset():
+    now = T0 + timedelta(days=2)
+    metas = [SnapshotMeta(i, now - age, None) for i, age in
+             enumerate([timedelta(days=1), timedelta(hours=1), timedelta(minutes=31), timedelta(minutes=10)])]
+    gap = timedelta(minutes=30)
+    assert pick_previous(metas, now, gap).id == 2
+    assert pick_previous(metas[3:], now, gap) is None
+    assert pick_previous(metas[:2], now, gap, stats_reset=now - timedelta(hours=2)).id == 1
+    assert pick_previous(metas[:1], now, gap, stats_reset=now - timedelta(hours=2)) is None

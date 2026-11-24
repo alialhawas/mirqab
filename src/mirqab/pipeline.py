@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from mirqab import collect, fmt
 from mirqab.analyze import indexes as hygiene_rules
@@ -6,9 +6,9 @@ from mirqab.analyze import statements as S
 from mirqab.analyze.plans import build_tree, plan_shape
 from mirqab.analyze.sqltext import analyze_sql
 from mirqab.config import Config, ReviewSettings
-from mirqab.models import IndexInfo, Review, ServerInfo, Snapshot, StatementStat, TableFact
+from mirqab.models import InactiveStatement, IndexInfo, Review, ServerInfo, Snapshot, StatementStat, TableFact
 from mirqab.sources.base import Source, SourceError
-from mirqab.state import StateStore, compute_period, pick_baseline
+from mirqab.state import StateStore, compute_period, pick_baseline, pick_previous
 
 PSS_HELP = ("pg_stat_statements is not installed in this database. Enable it: add pg_stat_statements to "
             "shared_preload_libraries (managed services: the parameter group / server flags), restart, "
@@ -80,7 +80,18 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
     }
 
     review.other_users = S.other_users(period.statements, review.roles, app_roles, info.reader)
-    scope = S.select_scope(period.statements, settings, app_roles)
+    expected: dict[tuple[str, str], float] = {}
+    if baseline is None:
+        prev_meta = pick_previous(candidates, snap.taken_at, timedelta(minutes=S.INACTIVE_MIN_GAP_MINUTES),
+                                  stats_reset=info.stats_reset)
+        if prev_meta is None:
+            review.inactive_unchecked = True
+            review.notes.append(S.FIRST_RUN_NOTE)
+        else:
+            gap_days = (snap.taken_at - prev_meta.taken_at).total_seconds() / 86400
+            review.previous_reading = prev_meta.taken_at
+            expected = S.inactive_statements(period.statements, store.load(prev_meta.id).statements, gap_days)
+    scope = S.select_scope(period.statements, settings, app_roles, frozenset(expected))
     review.scope_statements = len(scope.statements)
     review.scope_total_ms = scope.total_ms
 
@@ -97,6 +108,9 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
 
     def share_of(stmt) -> float:
         return 100 * stmt.total_exec_time / scope.total_ms if scope.total_ms else 0.0
+
+    review.inactive = [InactiveStatement(S.statement_label(s.query), share_of(s), s.calls, s.days,
+                                         expected[(s.rolname, s.queryid)]) for s in scope.stopped]
 
     app_statements = [s for s in period.statements if s.rolname in set(app_roles)]
     referenced = []

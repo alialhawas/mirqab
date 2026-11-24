@@ -226,6 +226,65 @@ class TableFact:
     indexes: list[str] = field(default_factory=list)
 
 
+TRIAL_CONFIRMED = "confirmed"
+TRIAL_SMALL_GAIN = "used_small_gain"
+TRIAL_NOT_USED = "not_used"
+TRIAL_UNTESTED = "untested"
+
+
+@dataclass
+class PlanSummary:
+    node: str
+    index: str | None
+    cost: float
+    uses_trial_index: bool = False
+
+
+@dataclass
+class Measurement:
+    blocks: float | None = None
+    ms: float | None = None
+    runs: int = 0
+    timed_out: bool = False
+
+
+@dataclass
+class TrialResult:
+    status: str
+    reason: str = ""
+    database: str = ""
+    trial_rows: float | None = None
+    production_rows: float | None = None
+    build_seconds: float | None = None
+    index_bytes: int | None = None
+    plan_before: PlanSummary | None = None
+    plan_after: PlanSummary | None = None
+    measured_before: Measurement | None = None
+    measured_after: Measurement | None = None
+    sample_values: str = ""
+    missing_samples: list[int] = field(default_factory=list)
+
+    @property
+    def tested(self) -> bool:
+        return self.status != TRIAL_UNTESTED
+
+    @property
+    def measured(self) -> bool:
+        return bool(self.measured_before and self.measured_after and self.measured_before.blocks is not None
+                    and self.measured_after.blocks is not None)
+
+
+@dataclass
+class TrialSummary:
+    database: str = ""
+    host: str = ""
+    role: str = ""
+    candidates: int = 0
+    tested: int = 0
+    reason: str = ""
+    warnings: list[str] = field(default_factory=list)
+
+
 @dataclass
 class Finding:
     rank: int
@@ -237,12 +296,14 @@ class Finding:
     diagnosis: str
     headline: str
     explanation: str
+    reason: str = ""
     candidate_index: str | None = None
     consequences: Consequences | None = None
     flags: list[str] = field(default_factory=list)
     plan_note: str = ""
     plan_shape: list[str] = field(default_factory=list)
     table_facts: list[TableFact] = field(default_factory=list)
+    trial: TrialResult | None = None
 
     @property
     def label(self) -> str:
@@ -325,6 +386,21 @@ class LlmExplanations:
 
 
 @dataclass
+class InactiveStatement:
+    label: str
+    share_pct: float
+    calls: int
+    days: float
+    expected_calls: float
+
+    @property
+    def rate(self) -> str:
+        from mirqab.fmt import calls_rate
+
+        return calls_rate(self.calls, self.days)
+
+
+@dataclass
 class Review:
     database: str
     source_name: str
@@ -345,6 +421,10 @@ class Review:
     stopped: str = ""
     other_users: list[OtherUser] = field(default_factory=list)
     llm: LlmExplanations | None = None
+    previous_reading: datetime | None = None
+    inactive: list[InactiveStatement] = field(default_factory=list)
+    inactive_unchecked: bool = False
+    trial: TrialSummary | None = None
 
     @property
     def covered_share_pct(self) -> float:

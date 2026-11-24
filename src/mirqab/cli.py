@@ -13,6 +13,7 @@ from rich.table import Table
 from mirqab import __version__, fmt, readonly
 from mirqab import collect as collect_mod
 from mirqab import llm as llm_mod
+from mirqab import trial as trial_mod
 from mirqab.analyze import statements as S
 from mirqab.analyze.sqltext import short_query
 from mirqab.config import (
@@ -22,12 +23,14 @@ from mirqab.config import (
     ConfigError,
     default_config_path,
     default_state_path,
+    dsn_password,
     load_config,
     mask,
     redact,
     save_config,
     to_toml,
 )
+from mirqab.models import Review, TrialSummary
 from mirqab.pipeline import build_review, source_key, take_snapshot
 from mirqab.readonly import ReadOnlyReport
 from mirqab.report_markdown import write_markdown
@@ -111,10 +114,15 @@ def check(config: ConfigOpt = None, state: StateOpt = None) -> None:
         except SourceError as exc:
             _fail(str(exc), cfg)
         access = _assess(source, cfg)
+        trial_text, trial_warnings = _trial_status(cfg, source)
     store = _store(state)
     snapshots = len(store.list(source_key(source, info)))
     store.close()
-    console.print(_check_table(source, info, hidden, cfg, snapshots, access))
+    table = _check_table(source, info, hidden, cfg, snapshots, access)
+    table.add_row("Staging trial", trial_text)
+    console.print(table)
+    for warning in trial_warnings:
+        err.print(f"[yellow]warning:[/yellow] {escape(warning)}", soft_wrap=True)
     if not access.ok:
         _print_guidance(access, cfg)
         raise typer.Exit(1)
@@ -170,6 +178,27 @@ def _check_table(source: Source, info, hidden: int | None, cfg: Config | None, s
     return table
 
 
+def _inspect_trial(dsn: str, cfg: Config, source: Source) -> trial_mod.TrialCheck:
+    hidden = cfg.secrets() + [dsn, dsn_password(dsn)]
+    try:
+        with trial_mod.open_trial(dsn, cfg.trial) as db:
+            return trial_mod.inspect(db, source)
+    except (trial_mod.TrialError, SourceError) as exc:
+        return trial_mod.TrialCheck(host=trial_mod.describe_host(dsn), problem=redact(str(exc), hidden))
+
+
+def _trial_status(cfg: Config, source: Source) -> tuple[str, list[str]]:
+    if not cfg.trial_configured():
+        if cfg.trial.confirmed_not_production:
+            return "[yellow]confirmed, but no DSN: set MIRQAB_TRIAL_DSN[/yellow]", []
+        return "not configured", []
+    check = _inspect_trial(cfg.trial_dsn, cfg, source)
+    if check.problem:
+        return f"[red]problem[/red]: {escape(check.problem)}", check.warnings
+    return escape(f"ready: database {check.database} at {check.host} as {check.role}, can index "
+                  f"{check.indexable:,} of {check.tables:,} tables"), check.warnings
+
+
 def _llm_text(cfg: Config) -> str:
     if not cfg.llm_enabled():
         return "none (built-in explanations only)"
@@ -206,6 +235,9 @@ def run(
     output: Annotated[Path | None, typer.Option("--output", help="Markdown report path.")] = None,
     no_slack: Annotated[bool, typer.Option("--no-slack", help="Write the report only.")] = False,
     no_llm: Annotated[bool, typer.Option("--no-llm", help="Use the built-in explanations only.")] = False,
+    trial: Annotated[bool | None, typer.Option(
+        "--trial/--no-trial", help="Test candidate indexes on the staging trial database. Default: on when it is "
+                                   "configured, off in --dry-run.")] = None,
     config: ConfigOpt = None,
     state: StateOpt = None,
 ) -> None:
@@ -221,6 +253,7 @@ def run(
             review = build_review(source, cfg, store, period_days=period_days)
         except SourceError as exc:
             _fail(str(exc), cfg)
+        _run_trials(review, cfg, source, trial, dry_run)
     store.close()
     if cfg.llm_enabled() and not no_llm and review.findings and not review.stopped:
         review.llm, reason = llm_mod.explain(review, cfg)
@@ -235,7 +268,10 @@ def run(
         else:
             messages = report.thread_messages()
         for i, text in enumerate(messages):
-            label = "summary" if i == 0 else f"thread reply {i}"
+            if cfg.slack_method == "webhook":
+                label = "webhook: summary, then detail"
+            else:
+                label = "summary" if i == 0 else f"thread reply {i}, detail"
             typer.echo(f"----- Slack message {i + 1} of {len(messages)} ({label}, {len(text)} chars) -----")
             typer.echo(text)
         typer.echo(f"----- end of dry run; nothing was sent. Report: {path} -----")
@@ -254,6 +290,32 @@ def run(
     except SlackError as exc:
         _fail(str(exc), cfg)
     typer.echo(f"Posted {sent} Slack message(s).")
+
+
+def _run_trials(review: Review, cfg: Config, source: Source, requested: bool | None, dry_run: bool) -> None:
+    if review.stopped:
+        return
+    host = trial_mod.describe_host(cfg.trial_dsn) if cfg.trial_dsn else ""
+    if requested is False:
+        if cfg.trial_configured():
+            review.trial = TrialSummary(host=host, reason="turned off with --no-trial")
+        return
+    if not cfg.trial_configured():
+        if requested:
+            err.print("Staging trial skipped: it is not configured. Run `mirqab init` to set it up.")
+            review.trial = TrialSummary(reason="not configured")
+        return
+    if dry_run and not requested:
+        typer.echo("Staging trial skipped in a dry run; add --trial to include it.")
+        review.trial = TrialSummary(host=host, reason="skipped in a dry run (add --trial to include it)")
+        return
+    typer.echo("Testing candidate indexes on the trial database, one at a time…")
+    summary = trial_mod.run_trials(review, cfg, source)
+    if summary.reason:
+        err.print(escape(redact(f"Staging trial did not run: {summary.reason}", cfg.secrets())), soft_wrap=True)
+    else:
+        tested = fmt.plural(summary.candidates, "candidate index", "candidate indexes")
+        typer.echo(f"Tested {summary.tested} of {tested} on {summary.database}.")
 
 
 @app.command()
@@ -294,6 +356,7 @@ jobs:
       MIRQAB_SLACK_TOKEN: ${{{{ secrets.MIRQAB_SLACK_TOKEN }}}}
       MIRQAB_SLACK_WEBHOOK_URL: ${{{{ secrets.MIRQAB_SLACK_WEBHOOK_URL }}}}
       MIRQAB_LLM_API_KEY: ${{{{ secrets.MIRQAB_LLM_API_KEY }}}}
+      MIRQAB_TRIAL_DSN: ${{{{ secrets.MIRQAB_TRIAL_DSN }}}}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -351,6 +414,20 @@ column and index names, sizes, counters and plan shapes. It never sends table ro
 local; the report then uses the built-in explanations."""
 
 
+TRIAL_EXPLAINER = """Mirqab can test each suggested index on a staging database and report whether the planner uses it
+and how much less the statement reads. For each suggested index it creates one temporary index on that database,
+runs the slow statement there as a read-only SELECT before and after, and drops the index again. Only one
+temporary index exists at a time. The sample values for the statement come from that database's own statistics
+(pg_stats); no table rows are read.
+Use a staging or test database, never production. The role must own the tables (or be a member of the owner role)
+and have CREATE on their schema, because only a table owner can create an index. For example, on the staging server
+as an administrator:"""
+
+TRIAL_ROLE_SQL = """CREATE ROLE mirqab_trial LOGIN PASSWORD '<choose a password>';
+GRANT "<role that owns the tables>" TO mirqab_trial;
+GRANT CREATE ON SCHEMA "<schema>" TO mirqab_trial;   -- only if the owner role does not have it already"""
+
+
 def _step(title: str) -> None:
     console.print()
     console.rule(f"[bold]{escape(title)}[/bold]", align="left")
@@ -372,10 +449,15 @@ def init(
                                                      help="OpenAI-compatible base URL")] = None,
     app_roles: Annotated[str | None, typer.Option("--app-roles", help="Comma-separated role names")] = None,
     period_days: Annotated[int | None, typer.Option("--period-days", min=1)] = None,
+    trial: Annotated[bool | None, typer.Option(
+        "--trial/--no-trial", help="Turn the staging trial on (with --yes: uses MIRQAB_TRIAL_DSN and counts as the "
+                                   "confirmation that it is not production) or off.")] = None,
 ) -> None:
-    """Guided set-up: database (read-only), Slack, LLM. Writes the config file (mode 0600)."""
+    """Guided set-up: database (read-only), Slack, LLM, optional staging trial. Writes the config file (mode 0600)."""
     path = config or default_config_path()
     cfg = _load(path)
+    if yes and trial and not os.environ.get(ENV_SECRETS["trial_dsn"]):
+        _fail(f"--yes --trial needs {ENV_SECRETS['trial_dsn']} in the environment", cfg, code=2)
 
     def ask(text: str, default=None, hide: bool = False, type_=str):
         if yes:
@@ -509,11 +591,14 @@ def init(
         else:
             console.print("The LLM answered.")
 
+    _step("4. Staging trial (optional)")
+    trial_problem = _trial_step(cfg, yes, trial)
+
     _step("Review period")
     cfg.review.period_days = period_days or ask("Review period in days", default=cfg.review.period_days,
                                                 type_=int)
-    keep_secret = confirm("Store the secrets (database, Slack, LLM key) in the config file (mode 0600)? "
-                          "Answer no to supply them by environment variable instead", True)
+    keep_secret = confirm("Store the secrets (database, Slack, LLM key, staging DSN) in the config file "
+                          "(mode 0600)? Answer no to supply them by environment variable instead", True)
     file_cfg = load_config(path, env={})
     to_write = Config(**{**cfg.__dict__})
     from_env = []
@@ -534,6 +619,75 @@ def init(
     for var in needed:
         console.print(f"Set {var} in the environment that runs mirqab.")
     console.print("Next: `mirqab run --dry-run`, then `mirqab schedule`.")
+    if trial_problem:
+        _fail(f"the staging trial was not saved: {trial_problem}", cfg)
+
+
+def _trial_step(cfg: Config, yes: bool, requested: bool | None) -> str:
+    """Returns a problem only when --yes --trial asked for a trial that could not be set up."""
+    if requested is False:
+        cfg.clear_trial()
+        console.print("Staging trial: off.")
+        return ""
+    if yes:
+        if not requested:
+            console.print("Staging trial: " + ("kept as configured." if cfg.trial_configured() else "not configured."))
+            return ""
+        dsn = os.environ[ENV_SECRETS["trial_dsn"]]
+        check = _print_trial_check(dsn, cfg)
+        if not check.ok:
+            cfg.clear_trial()
+            return check.problem
+        cfg.trial_dsn, cfg.trial.confirmed_not_production = dsn, True
+        console.print(escape(f"Staging trial on: database {check.database} at {check.host} "
+                             "(confirmed by --trial)."))
+        return ""
+    console.print(escape(TRIAL_EXPLAINER), soft_wrap=True)
+    console.print(escape(TRIAL_ROLE_SQL), soft_wrap=True, style="cyan")
+    if not requested and not typer.confirm("Test suggested indexes on a staging database?",
+                                           default=cfg.trial_configured()):
+        if cfg.trial_configured():
+            console.print("The staging trial is turned off.")
+        cfg.clear_trial()
+        return ""
+    dsn = typer.prompt("Staging DSN, e.g. postgresql://mirqab_trial@staging-host:5432/app (hidden). Leave empty to "
+                       "enter the parts one by one", default=cfg.trial_dsn or "", hide_input=True,
+                       show_default=False)
+    if not dsn:
+        dsn = build_dsn(typer.prompt("Staging endpoint (host)"), typer.prompt("Port", default=5432, type=int),
+                        typer.prompt("Database"), typer.prompt("User", default="mirqab_trial"),
+                        typer.prompt("Password or token (hidden)", default="", hide_input=True, show_default=False))
+    check = _print_trial_check(dsn, cfg)
+    if not check.ok:
+        err.print(escape(f"The staging trial was not saved: {check.problem}."), soft_wrap=True)
+        cfg.clear_trial()
+        return ""
+    if not typer.confirm(f"Mirqab will create and drop temporary indexes on database {check.database} at "
+                         f"{check.host}. Confirm this is not a production database", default=False):
+        console.print("The staging trial was not saved.")
+        cfg.clear_trial()
+        return ""
+    cfg.trial_dsn, cfg.trial.confirmed_not_production = dsn, True
+    console.print("Staging trial on.")
+    return ""
+
+
+def _print_trial_check(dsn: str, cfg: Config) -> trial_mod.TrialCheck:
+    console.print("\nChecking the staging database…")
+    with _source(cfg) as source:
+        check = _inspect_trial(dsn, cfg, source)
+    table = Table(show_header=False, box=None, pad_edge=False)
+    table.add_column(style="bold")
+    table.add_column()
+    if not check.rows:
+        table.add_row("Connection", f"[red]no[/red]: {escape(check.problem)}")
+    for label, text in check.rows:
+        table.add_row(escape(label), f"[red]{escape(text)}[/red]" if text.startswith(("no:", "none:"))
+                      else escape(text))
+    console.print(table)
+    for warning in check.warnings:
+        err.print(f"[yellow]warning:[/yellow] {escape(warning)}", soft_wrap=True)
+    return check
 
 
 def _slack_app_guide(no_browser: bool) -> None:

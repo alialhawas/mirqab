@@ -71,6 +71,14 @@
         "what_to_try": "Test the candidate on a copy first.",
         "watch_out": "Every write to the table maintains one more index."
       },
+      "hypothetical": {
+        "status": "would_not_use",
+        "reason": null,
+        "cost_before": 1191.44,
+        "cost_after": 1191.44,
+        "index_bytes": null,
+        "plan_node": "ModifyTable"
+      },
       "trial": {
         "status": "already_present",
         "sentence": "The trial database already has this index under the name IX_UserPresenceSessions_ConnectionId_Open, so Mirqab did not build another. The planner uses that index for this statement.",
@@ -126,6 +134,14 @@
         "what_to_try": "Test the candidate on a copy first.",
         "watch_out": "Every write to the table maintains one more index."
       },
+      "hypothetical": {
+        "status": "would_use",
+        "reason": null,
+        "cost_before": 61230.77,
+        "cost_after": 8.4,
+        "index_bytes": 125829120,
+        "plan_node": "Bitmap Index Scan"
+      },
       "trial": {
         "status": "confirmed",
         "sentence": "The planner uses the index, and blocks per call fall from 5,200 to 24.",
@@ -173,6 +189,7 @@
       "plan_note": "generic plan",
       "statement": "-- GetCurrentUser\nSELECT * FROM \"Users\" AS u WHERE u.\"Id\" = $1 LIMIT 1",
       "explained": null,
+      "hypothetical": null,
       "trial": null
     },
     {
@@ -201,6 +218,7 @@
       "plan_note": "generic plan",
       "statement": "/* route='%2Fapi%2Forders',controller='orders',action='index' */ SELECT o.id, (SELECT count(*) FROM order_items i WHERE i.order_id = o.id), (SELECT sum(i.price) FROM order_items i WHERE i.order_id = o.id), (SELECT max(i.price) FROM order_items i WHERE i.order_id = o.id) FROM orders o WHERE o.customer_id = $1",
       "explained": null,
+      "hypothetical": null,
       "trial": null
     },
     {
@@ -228,6 +246,7 @@
       "plan_note": "plan not available: permission denied for table ledger_entries",
       "statement": "SELECT tenant_id, sum(amount) FROM ledger_entries WHERE created_at > $1 GROUP BY tenant_id",
       "explained": null,
+      "hypothetical": null,
       "trial": null
     },
     {
@@ -255,6 +274,7 @@
       "plan_note": "generic plan",
       "statement": "UPDATE \"Stages\" SET \"LastModificationTime\" = $1 WHERE \"Id\" = $2",
       "explained": null,
+      "hypothetical": null,
       "trial": null
     }
   ],
@@ -490,6 +510,12 @@
       ]
     }
   ],
+  "hypopg": {
+    "installed_version": "1.4.5",
+    "available_version": "1.4.5",
+    "used": true,
+    "note": null
+  },
   "llm": {
     "model": "fixture-model",
     "overview": "Two statements take most of the database time."

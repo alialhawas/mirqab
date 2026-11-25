@@ -16,12 +16,14 @@ ALLOWED_FIRST_KEYWORDS = {"SELECT", "WITH", "EXPLAIN", "SHOW"}
 
 _DATA_MODIFYING = re.compile(r"\b(INSERT|UPDATE|DELETE|MERGE|TRUNCATE|INTO|COPY)\b", re.IGNORECASE)
 _LOCKING = re.compile(r"\bFOR\s+(NO\s+KEY\s+UPDATE|UPDATE|KEY\s+SHARE|SHARE)\b", re.IGNORECASE)
-# Functions that change state even inside a read-only transaction.
+# Functions that change state even inside a read-only transaction. hypopg's functions change the session's
+# hypothetical indexes; Mirqab sends only the three statements `mirqab.hypothetical` builds, via
+# `Source.query_hypothetical`.
 _SIDE_EFFECT_FUNCTIONS = re.compile(
-    r"\b(pg_stat_statements_reset|pg_stat_reset\w*|pg_terminate_backend|pg_cancel_backend|pg_reload_conf"
+    r'(?<![\w$])"?(pg_stat_statements_reset|pg_stat_reset\w*|pg_terminate_backend|pg_cancel_backend|pg_reload_conf'
     r"|pg_rotate_logfile|pg_switch_wal|pg_create_restore_point|pg_promote|set_config|nextval|setval"
     r"|lo_\w+|dblink\w*|pg_advisory\w*|pg_notify|pg_file_write|pg_logical_emit_message"
-    r"|pg_create_\w+_replication_slot|pg_drop_replication_slot)\s*\(",
+    r'|pg_create_\w+_replication_slot|pg_drop_replication_slot|hypopg\w*)"?\s*\(',
     re.IGNORECASE,
 )
 
@@ -47,7 +49,7 @@ def check_read_only(sql: str) -> None:
             raise UnsafeQueryError(f"refusing to run a query containing {m.group(1).upper()}")
         if _LOCKING.search(body):
             raise UnsafeQueryError("refusing to run a query that locks rows (FOR UPDATE/SHARE)")
-        if m := _SIDE_EFFECT_FUNCTIONS.search(body):
+        if m := _SIDE_EFFECT_FUNCTIONS.search(mask_sql(sql, identifiers=False)):
             raise UnsafeQueryError(f"refusing to call {m.group(1)}(): it changes server state")
 
 
@@ -55,10 +57,18 @@ class Source(ABC):
     name: str = "source"
     max_rows: int | None = None
     supports_generic_plan: bool = True
+    one_session: bool = True
     last_truncated: bool = False
 
     def query(self, sql: str) -> list[dict]:
         check_read_only(sql)
+        return self._execute(sql)
+
+    def query_hypothetical(self, sql: str) -> list[dict]:
+        """Run one of the three hypopg statements `mirqab.hypothetical` builds; anything else is refused."""
+        from mirqab.hypothetical import check_statement
+
+        check_statement(sql)
         return self._execute(sql)
 
     @abstractmethod

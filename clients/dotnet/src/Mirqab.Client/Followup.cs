@@ -47,13 +47,13 @@ public sealed record Followup
     /// With <see cref="FollowupStatus.Applied"/> and the statement running: milliseconds per day the statement's
     /// reads saved (negative when it got slower); otherwise <c>null</c>.
     /// </summary>
-    public required double? ReadMsSavedPerDay { get; init; }
+    public double? ReadMsSavedPerDay { get; init; }
 
     /// <summary>
     /// With <see cref="FollowupStatus.Applied"/>: milliseconds per day the other writes on the table added, at the
     /// earlier call rates; <c>null</c> when no other write ran in both periods.
     /// </summary>
-    public required double? WriteMsAddedPerDay { get; init; }
+    public double? WriteMsAddedPerDay { get; init; }
 
     /// <summary>
     /// The <c>DROP INDEX CONCURRENTLY</c> statement suggested when an applied index made the statement worse, or slowed
@@ -62,7 +62,10 @@ public sealed record Followup
     public required string? RevertSql { get; init; }
 
     /// <summary>Remarks, for example that an equivalent index already existed at the previous review.</summary>
-    public required IReadOnlyList<string> Notes { get; init; }
+    public IReadOnlyList<string> Notes { get => _notes; init => _notes = value ?? []; }
+
+    // The source generator assigns null to an absent init-only property, overwriting an initializer.
+    private readonly IReadOnlyList<string> _notes = [];
 
     /// <summary><c>true</c> when Mirqab suggests dropping the applied index again; see <see cref="RevertSql"/>.</summary>
     [JsonIgnore]

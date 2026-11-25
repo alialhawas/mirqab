@@ -14,12 +14,14 @@ import httpx
 from fakes import (
     DAYS,
     NOW,
+    FakeHypopg,
     FakeSource,
     FakeTrialDatabase,
     demo_explains,
     demo_responses,
     demo_statements,
     existing_index_row,
+    hypopg_row,
     remember_previous,
 )
 
@@ -39,7 +41,7 @@ CONFIG = Config(source_type="postgres", postgres_dsn=f"postgresql://reader:{SECR
 EVENTS_SORT = "105"
 
 
-def _source(now, unchanged=frozenset(), *, with_pss: bool = True) -> FakeSource:
+def _source(now, unchanged=frozenset(), *, with_pss: bool = True, hypopg: bool = False) -> FakeSource:
     reset = NOW - timedelta(days=DAYS)
     scale = (now - reset) / timedelta(days=DAYS)
     before = {r["queryid"]: r for r in demo_statements()}
@@ -48,7 +50,9 @@ def _source(now, unchanged=frozenset(), *, with_pss: bool = True) -> FakeSource:
                                        for r in demo_statements(scale)]
     if not with_pss:
         responses["extension"] = []
-    return FakeSource(responses, demo_explains())
+    if hypopg:
+        responses["hypopg"] = [hypopg_row("1.4.5")]
+    return FakeSource(responses, demo_explains(), hypopg=FakeHypopg(uses=("orders",)) if hypopg else None)
 
 
 def _llm_answer(review: Review) -> httpx.MockTransport:
@@ -77,7 +81,7 @@ def full_review() -> Review:
     store = StateStore(":memory:")
     remember_previous(store)
     build_review(_source(NOW), CONFIG, store)
-    source = _source(NOW + timedelta(hours=2), frozenset({EVENTS_SORT}))
+    source = _source(NOW + timedelta(hours=2), frozenset({EVENTS_SORT}), hypopg=True)
     review = build_review(source, CONFIG, store)
     store.close()
     existing = {"UserPresenceSessions": [existing_index_row("IX_UserPresenceSessions_ConnectionId_Open",

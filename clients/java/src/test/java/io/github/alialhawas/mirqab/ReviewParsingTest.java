@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.ByteArrayInputStream;
@@ -54,6 +55,7 @@ class ReviewParsingTest {
         assertEquals(new TrialSummary("staging", "staging.internal:5432", "mirqab_trial", 2, 2, null, List.of()),
                 review.trial());
         assertEquals(new SlackDelivery(true, 11, null), review.slack());
+        assertEquals(new Hypopg("1.4.5", "1.4.5", true, null), review.hypopg());
     }
 
     @Test
@@ -101,6 +103,53 @@ class ReviewParsingTest {
         assertNull(trial.existingIndexUsed());
         assertEquals(List.of(), trial.missingSamples());
         assertEquals(List.of(), trial.unanalyzedTables());
+    }
+
+    @Test
+    void readsWhatTheProductionPlannerWouldDo() {
+        Review review = review();
+
+        assertEquals(new Hypothetical(HypotheticalStatus.WOULD_USE, null, 61230.77, 8.4, 125_829_120L,
+                "Bitmap Index Scan"), review.findings().get(1).hypothetical());
+        Hypothetical notUsed = review.findings().get(0).hypothetical();
+        assertEquals(HypotheticalStatus.WOULD_NOT_USE, notUsed.status());
+        assertEquals(1191.44, notUsed.costBefore());
+        assertEquals(1191.44, notUsed.costAfter());
+        assertNull(notUsed.indexBytes());
+        assertEquals("ModifyTable", notUsed.planNode());
+        assertNull(review.findings().get(2).hypothetical());
+    }
+
+    @Test
+    void readsUntestedAndNotRunPlannerResults() {
+        ObjectNode doc = Fixtures.tree("review.json");
+        ObjectNode untested = (ObjectNode) doc.get("findings").get(0).get("hypothetical");
+        untested.put("status", "untested").put("reason", "Metabase used different database sessions");
+        untested.putNull("cost_before").putNull("cost_after").putNull("plan_node");
+        ObjectNode notRun = (ObjectNode) doc.get("findings").get(1).get("hypothetical");
+        notRun.put("status", "not_run").put("reason", "hypopg is not installed");
+        notRun.putNull("cost_before").putNull("cost_after").putNull("index_bytes").putNull("plan_node");
+        ((ObjectNode) doc.get("hypopg")).putNull("installed_version").put("used", false)
+                .put("note", "hypopg 1.4.5 is available on shop but not installed.");
+
+        Review review = MirqabClient.parse(doc.toString());
+
+        assertEquals(new Hypothetical(HypotheticalStatus.UNTESTED, "Metabase used different database sessions", null,
+                null, null, null), review.findings().get(0).hypothetical());
+        assertEquals(new Hypothetical(HypotheticalStatus.NOT_RUN, "hypopg is not installed", null, null, null, null),
+                review.findings().get(1).hypothetical());
+        assertEquals(new Hypopg(null, "1.4.5", false, "hypopg 1.4.5 is available on shop but not installed."),
+                review.hypopg());
+    }
+
+    @Test
+    void readsEveryKnownHypotheticalStatus() {
+        for (HypotheticalStatus status : HypotheticalStatus.values()) {
+            if (status != HypotheticalStatus.UNKNOWN) {
+                assertEquals(status, HypotheticalStatus.fromJson(status.jsonValue()));
+            }
+        }
+        assertEquals(HypotheticalStatus.UNKNOWN, HypotheticalStatus.fromJson("would_love_it"));
     }
 
     @Test
@@ -249,6 +298,7 @@ class ReviewParsingTest {
         assertNull(review.period());
         assertNull(review.llm());
         assertNull(review.trial());
+        assertNull(review.hypopg());
         assertNull(review.previousReading());
         assertEquals(0.0, review.coveredSharePct());
         assertTrue(review.findings().isEmpty());
@@ -288,6 +338,8 @@ class ReviewParsingTest {
         finding.put("new_score", 0.5);
         ObjectNode trial = (ObjectNode) finding.get("trial");
         trial.put("status", "measured_twice");
+        ((ObjectNode) finding.get("hypothetical")).put("status", "asked_twice").put("new_cost", 1.0);
+        ((ObjectNode) doc.get("hypopg")).put("new_flag", true);
         trial.putArray("new_list").add("x");
         ((ObjectNode) doc.get("hygiene")).putArray("bloat").addObject().put("table", "orders");
         ((ObjectNode) doc.get("hygiene").get("unused").get(0)).put("new_field", "x");
@@ -305,8 +357,39 @@ class ReviewParsingTest {
         assertEquals(List.of("an equivalent index (x) already existed at the previous review"),
                 review.followups().get(0).notes());
         assertEquals(TrialStatus.UNKNOWN, review.findings().get(1).trial().status());
+        assertEquals(HypotheticalStatus.UNKNOWN, review.findings().get(1).hypothetical().status());
+        assertEquals(8.4, review.findings().get(1).hypothetical().costAfter());
         assertEquals(24.0, review.findings().get(1).trial().blocksAfter());
         assertEquals(2, review.hygiene().unused().size());
+    }
+
+    @Test
+    void readsADocumentFromAnOlderEngineWithoutTheNewerFields() {
+        ObjectNode doc = Fixtures.tree("review.json");
+        doc.remove("hypopg");
+        for (JsonNode finding : doc.get("findings")) {
+            ((ObjectNode) finding).remove("hypothetical");
+        }
+        ObjectNode withoutNewerFollowupFields = Fixtures.tree("review.json");
+        withoutNewerFollowupFields.remove("hypopg");
+        for (JsonNode followup : withoutNewerFollowupFields.get("followups")) {
+            ((ObjectNode) followup).remove(List.of("notes", "read_ms_saved_per_day", "write_ms_added_per_day"));
+        }
+        doc.remove("followups");
+
+        Review review = MirqabClient.parse(doc.toString());
+        Review olderFollowups = MirqabClient.parse(withoutNewerFollowupFields.toString());
+
+        assertNull(review.hypopg());
+        assertTrue(review.findings().stream().allMatch(f -> f.hypothetical() == null));
+        assertEquals(List.of(), review.followups());
+        assertEquals(6, review.findings().size());
+        Followup worse = olderFollowups.followups().get(0);
+        assertEquals(List.of(), worse.notes());
+        assertNull(worse.readMsSavedPerDay());
+        assertNull(worse.writeMsAddedPerDay());
+        assertEquals(FollowupStatus.APPLIED, worse.status());
+        assertNull(olderFollowups.hypopg());
     }
 
     @Test

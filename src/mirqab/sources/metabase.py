@@ -21,6 +21,7 @@ class MetabaseSource(Source):
     max_rows = METABASE_MAX_ROWS
     # Metabase's JDBC driver uses the extended protocol, so the server would treat $n as a bind parameter.
     supports_generic_plan = False
+    one_session = False
 
     def __init__(self, base_url: str, api_key: str, database_id: int, *, timeout: float = 120.0,
                  transport: httpx.BaseTransport | None = None):

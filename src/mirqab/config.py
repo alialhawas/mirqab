@@ -16,6 +16,7 @@ ENV_SECRETS = {
 }
 
 LLM_PROVIDERS = ("anthropic", "openai", "none")
+HYPOTHETICAL_MODES = ("auto", "off")
 
 
 class ConfigError(Exception):
@@ -46,6 +47,10 @@ class ReviewSettings:
     unused_index_min_mb: float = 10
     unused_index_days: int = 30
     big_table_rows: int = 100_000
+    hypothetical_indexes: str = "auto"
+
+    def hypothetical_enabled(self) -> bool:
+        return self.hypothetical_indexes != "off"
 
 
 @dataclass
@@ -115,6 +120,8 @@ def load_config(path: Path | None = None, *, env: dict[str, str] | None = None) 
     unknown = sorted(set(review_raw) - set(known))
     if unknown:
         raise ConfigError(f"unknown [review] settings in {path}: {', '.join(unknown)}")
+    if review_raw.get("hypothetical_indexes", "auto") not in HYPOTHETICAL_MODES:
+        raise ConfigError(f'[review] hypothetical_indexes in {path} must be "auto" or "off"')
     trial_raw = dict(raw.get("trial", {}))
     trial_dsn = trial_raw.pop("dsn", "")
     unknown = sorted(set(trial_raw) - set(TrialSettings.__dataclass_fields__))

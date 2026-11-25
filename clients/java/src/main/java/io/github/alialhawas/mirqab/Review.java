@@ -29,6 +29,8 @@ import java.util.List;
  *     first review
  * @param hygiene index clean-up suggestions
  * @param otherUsers database time used by roles that were not reviewed
+ * @param hypopg whether the reviewed database has hypopg and whether the review used it, or {@code null} when the
+ *     review stopped early
  * @param llm the language model that wrote the explanations, or {@code null} when none was used
  * @param trial the staging trial summary, or {@code null} when no trial was configured
  * @param slack what happened when the review was posted to Slack
@@ -54,6 +56,7 @@ public record Review(
         List<Followup> followups,
         Hygiene hygiene,
         List<OtherUser> otherUsers,
+        Hypopg hypopg,
         LlmInfo llm,
         TrialSummary trial,
         SlackDelivery slack,

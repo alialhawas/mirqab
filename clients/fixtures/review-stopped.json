@@ -29,6 +29,7 @@
     "fk_missing": []
   },
   "other_users": [],
+  "hypopg": null,
   "llm": null,
   "trial": null,
   "slack": {

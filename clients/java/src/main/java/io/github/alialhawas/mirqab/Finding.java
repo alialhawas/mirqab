@@ -30,6 +30,8 @@ import java.util.List;
  * @param planNote how the plan was obtained, or why there is none
  * @param statement the statement text as {@code pg_stat_statements} stores it
  * @param explained the language model's explanation, or {@code null} when none was written
+ * @param hypothetical what the reviewed database's planner did with {@link #candidateIndex()} as a hypothetical
+ *     index, or {@code null} when the finding has no candidate
  * @param trial the staging trial result for {@link #candidateIndex()}, or {@code null} when not tried
  */
 public record Finding(
@@ -55,6 +57,7 @@ public record Finding(
         String planNote,
         String statement,
         Explanation explained,
+        Hypothetical hypothetical,
         Trial trial) {
 
     /** Copies the lists so they cannot be changed. */

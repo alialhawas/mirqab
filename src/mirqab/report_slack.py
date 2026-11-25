@@ -4,16 +4,34 @@ from dataclasses import dataclass, field
 from mirqab import fmt
 from mirqab.analyze.indexes import UNUSED_CAUTION
 from mirqab.analyze.statements import FIRST_RUN_NOTE
-from mirqab.models import Consequences, Finding, Review
+from mirqab.models import (
+    FOLLOWUP_APPLIED,
+    FOLLOWUP_DECLINED,
+    FOLLOWUP_IN_PROGRESS,
+    FOLLOWUP_OPEN,
+    FOLLOWUP_STOPPED,
+    RESULT_WORSE,
+    Consequences,
+    Finding,
+    Followup,
+    Review,
+)
 from mirqab.report_markdown import (
+    FOLLOWUP_TITLES,
     LLM_LABEL,
+    REVERT_TEXT,
     evidence,
+    followup_bullets,
+    followup_intro,
+    followup_label,
+    followup_sentence,
     inactive_intro,
     inactive_parts,
     llm_footer,
     llm_lines,
     low_volume_text,
     other_statement_parts,
+    revert_note,
     review_title,
     scans_text,
     slow_statements_text,
@@ -31,6 +49,11 @@ SLACK_CANDIDATE_LABEL = "candidate, test on a copy of the database before applyi
 CONSEQUENCE_LIMIT = 5
 HYGIENE_LIMIT = 10
 INACTIVE_LIMIT = 10
+FOLLOWUP_SUMMARY_LIMIT = 3
+SUMMARY_TARGET = 1100
+FOLLOWUP_PRIORITY = (FOLLOWUP_IN_PROGRESS, FOLLOWUP_DECLINED, FOLLOWUP_OPEN, FOLLOWUP_STOPPED)
+MORE_IN_THREAD = " more in the thread."
+MORE_BELOW = " more below."
 
 
 def esc(text: str) -> str:
@@ -74,15 +97,16 @@ class SlackReport:
 
     def webhook_message(self, report_path: str | None) -> str:
         footer = f"\n\n_Full report: {esc(report_path)}_" if report_path else ""
+        summary = self.summary.replace(MORE_IN_THREAD, MORE_BELOW)
         if not self.details:
-            return truncate(self.summary, SLACK_LIMIT - len(footer)) + footer
+            return truncate(summary, SLACK_LIMIT - len(footer)) + footer
         body = "".join("\n\n" + d for d in self.details)
-        text = f"{self.summary}\n{WEBHOOK_POINTER}{body}"
+        text = f"{summary}\n{WEBHOOK_POINTER}{body}"
         if len(text) + len(footer) <= SLACK_LIMIT:
             return text + footer
         pointer = WEBHOOK_CUT_POINTER if report_path else "_Detail below is shortened._"
         note = "\n\n_Details truncated._" + footer
-        return truncate(f"{self.summary}\n{pointer}{body}", SLACK_LIMIT - len(note)) + note
+        return truncate(f"{summary}\n{pointer}{body}", SLACK_LIMIT - len(note)) + note
 
 
 def short_label(f: Finding) -> str:
@@ -113,11 +137,56 @@ def render_summary(review: Review) -> str:
     for f in review.findings:
         reason = f"{f.reason} {trial_clause(f.trial)}" if f.trial is not None else f.reason
         lines += [bold(f"{f.rank}. {esc(short_label(f))} · {fmt.pct(f.share_pct)}"), esc(reason)]
-    lines.append("")
+    tail = [""]
     if review.inactive:
-        lines.append(f"Not ranked: {fmt.plural(len(review.inactive), 'statement')} that stopped running since "
-                     "the last reading.")
-    lines.append(index_line(review))
+        tail.append(f"Not ranked: {fmt.plural(len(review.inactive), 'statement')} that stopped running since "
+                    "the last reading.")
+    tail.append(index_line(review))
+    if review.followups:
+        used = len("\n".join(lines + tail)) + len(THREAD_POINTER) + 2
+        lines += ["", *followup_summary(review, SUMMARY_TARGET - used)]
+    return "\n".join(lines + tail)
+
+
+def _priority(fu: Followup) -> int:
+    if fu.revert_suggested:
+        return 0
+    if fu.status == FOLLOWUP_APPLIED:
+        return 1
+    if fu.result == RESULT_WORSE:
+        return 2
+    return 3 + FOLLOWUP_PRIORITY.index(fu.status)
+
+
+def _more_line(n: int) -> str:
+    return f"• +{n}{MORE_IN_THREAD}"
+
+
+def followup_summary(review: Review, budget: int = SUMMARY_TARGET) -> list[str]:
+    """The most telling follow-ups first, as many as fit the budget (at least one, at most FOLLOWUP_SUMMARY_LIMIT)."""
+    ordered = sorted(review.followups, key=_priority)
+    lines = ["*Since the last review*"]
+    for fu in ordered[:FOLLOWUP_SUMMARY_LIMIT]:
+        line = f"• {esc(followup_label(fu))}: {esc(followup_sentence(fu, short=True))}"
+        rest = len(ordered) - len(lines)
+        reserve = len(_more_line(rest)) + 1 if rest else 0
+        if len(lines) > 1 and len("\n".join([*lines, line])) + reserve > budget:
+            break
+        lines.append(line)
+    if len(lines) - 1 < len(ordered):
+        lines.append(_more_line(len(ordered) - len(lines) + 1))
+    return lines
+
+
+def render_followups(review: Review) -> str | None:
+    if not review.followups:
+        return None
+    lines = ["*Since the last review*", esc(followup_intro(review))]
+    for fu in review.followups:
+        lines += ["", bold(f"{esc(fu.label)} · {FOLLOWUP_TITLES[fu.status]}")]
+        lines += [f"• {label}: {esc(text)}" if label else f"• {esc(text)}" for label, text in followup_bullets(fu)]
+        if fu.revert_sql:
+            lines += [italic(REVERT_TEXT), f"{FENCE}{esc(fu.revert_sql)}{FENCE}", esc(revert_note(fu))]
     return "\n".join(lines)
 
 
@@ -316,6 +385,8 @@ def render_slack(review: Review) -> SlackReport:
     if review.stopped:
         return report
     report.details = [render_report_details(review), *(render_finding(f, review) for f in review.findings)]
+    if followups := render_followups(review):
+        report.details.append(followups)
     if others := render_other_users(review):
         report.details.append(others)
     if hygiene := render_hygiene(review):

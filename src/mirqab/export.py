@@ -7,10 +7,12 @@ from typing import Any
 from mirqab import __version__
 from mirqab.models import (
     Finding,
+    Followup,
     Hygiene,
     InactiveStatement,
     LlmExplanations,
     OtherUser,
+    PerCall,
     Period,
     Review,
     TrialResult,
@@ -137,6 +139,31 @@ def _other_user(u: OtherUser) -> dict:
                           "blocks_per_call": _num(s.blocks_per_call)} for s in u.heaviest]}
 
 
+def _per_call(p: PerCall | None) -> dict | None:
+    return None if p is None else {"mean_ms": _num(p.mean_ms), "blocks_per_call": _num(p.blocks_per_call)}
+
+
+def _followup(fu: Followup) -> dict:
+    d = fu.decision
+    return {
+        "label": fu.label,
+        "queryid": fu.queryid,
+        "previous_rank": fu.previous_rank,
+        "previous_review_at": _iso(fu.previous_review_at),
+        "status": fu.status,
+        "index": fu.index,
+        "decision": None if d is None else {"kind": d.kind, "reason": d.reason or None, "pr_url": d.pr_url or None},
+        "result": fu.result,
+        "before": _per_call(fu.before),
+        "after": _per_call(fu.after),
+        "writes_slower": fu.writes_slower,
+        "read_ms_saved_per_day": _num(fu.read_ms_saved_per_day, 1),
+        "write_ms_added_per_day": _num(fu.write_ms_added_per_day, 1),
+        "revert_sql": fu.revert_sql,
+        "notes": list(fu.notes),
+    }
+
+
 def _trial_summary(t: TrialSummary | None) -> dict | None:
     if t is None:
         return None
@@ -163,6 +190,7 @@ def review_to_dict(review: Review) -> dict[str, Any]:
         "findings": [_finding(f, review) for f in review.findings],
         "inactive": [_inactive(s) for s in review.inactive],
         "previous_reading": _iso(review.previous_reading),
+        "followups": [_followup(fu) for fu in review.followups],
         "hygiene": _hygiene(review.hygiene),
         "other_users": [_other_user(u) for u in review.other_users],
         "llm": {"model": review.llm.model, "overview": review.llm.overview or None} if review.llm else None,

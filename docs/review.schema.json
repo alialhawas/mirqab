@@ -33,7 +33,8 @@
       "additionalProperties": false,
       "required": ["schema", "mirqab_version", "database", "source", "server_version", "generated_at", "stopped",
                    "period", "covered_share_pct", "notes", "roles", "thresholds", "findings", "inactive",
-                   "previous_reading", "hygiene", "other_users", "llm", "trial", "slack", "report_path"],
+                   "previous_reading", "followups", "hygiene", "other_users", "llm", "trial", "slack",
+                   "report_path"],
       "properties": {
         "schema": {"const": 1},
         "mirqab_version": {"type": "string"},
@@ -103,6 +104,11 @@
           }
         },
         "previous_reading": {"$ref": "#/$defs/nullableTimestamp"},
+        "followups": {
+          "type": "array",
+          "description": "Since the last review: what happened to the previous stored review's findings. Empty on the first review.",
+          "items": {"$ref": "#/$defs/followup"}
+        },
         "hygiene": {"$ref": "#/$defs/hygiene"},
         "other_users": {"type": "array", "items": {"$ref": "#/$defs/otherUser"}},
         "llm": {
@@ -209,6 +215,65 @@
         "existing_index_used": {"type": ["boolean", "null"]},
         "missing_samples": {"type": "array", "items": {"type": "integer"}},
         "unanalyzed_tables": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "perCall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mean_ms", "blocks_per_call"],
+      "properties": {"mean_ms": {"type": "number"}, "blocks_per_call": {"type": "number"}}
+    },
+    "followup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label", "queryid", "previous_rank", "previous_review_at", "status", "index", "decision", "result",
+                   "before", "after", "writes_slower", "read_ms_saved_per_day", "write_ms_added_per_day", "revert_sql",
+                   "notes"],
+      "properties": {
+        "label": {"type": "string"},
+        "queryid": {"type": "string"},
+        "previous_rank": {"type": "integer", "minimum": 1},
+        "previous_review_at": {"$ref": "#/$defs/timestamp", "description": "When the previous review was made."},
+        "status": {
+          "enum": ["applied", "declined", "in_progress", "stopped", "open"],
+          "description": "applied: an equivalent index exists now and did not at the previous review. declined / in_progress: from `mirqab decide`. stopped: the statement no longer runs. open: none of these."
+        },
+        "index": {"$ref": "#/$defs/nullableString", "description": "The equivalent index, with status applied."},
+        "decision": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "reason", "pr_url"],
+              "properties": {
+                "kind": {"enum": ["declined", "pr"]},
+                "reason": {"$ref": "#/$defs/nullableString"},
+                "pr_url": {"$ref": "#/$defs/nullableString"}
+              }
+            },
+            {"type": "null"}
+          ]
+        },
+        "result": {
+          "enum": ["improved", "worse", "no_clear_change", null],
+          "description": "Per-call numbers of the previous review against this period; null when the statement no longer runs."
+        },
+        "before": {"oneOf": [{"$ref": "#/$defs/perCall"}, {"type": "null"}], "description": "The previous review's numbers."},
+        "after": {"oneOf": [{"$ref": "#/$defs/perCall"}, {"type": "null"}], "description": "This period's numbers, or null."},
+        "writes_slower": {"type": "boolean", "description": "With status applied: the other writes on the table got slower."},
+        "read_ms_saved_per_day": {
+          "$ref": "#/$defs/nullableNumber",
+          "description": "With status applied and the statement running: (mean ms before - after) x this period's calls per day. Negative when it got slower."
+        },
+        "write_ms_added_per_day": {
+          "$ref": "#/$defs/nullableNumber",
+          "description": "With status applied: the change in the other writes' time per day on the table, at the earlier call rates; null when no other write ran in both periods."
+        },
+        "revert_sql": {
+          "$ref": "#/$defs/nullableString",
+          "description": "DROP INDEX CONCURRENTLY statement suggested when an applied index made the statement worse, or slowed the writes by more time per day than the reads saved. Mirqab never runs it."
+        },
+        "notes": {"type": "array", "items": {"type": "string"}, "description": "For example, that an equivalent index already existed at the previous review."}
       }
     },
     "trialSummary": {

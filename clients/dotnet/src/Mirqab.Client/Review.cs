@@ -57,6 +57,9 @@ public sealed record Review
     /// <summary>The reading the inactive check compared with, or <c>null</c>.</summary>
     public required DateTimeOffset? PreviousReading { get; init; }
 
+    /// <summary>Since the last review: what happened to the previous stored review's findings. Empty on the first review.</summary>
+    public required IReadOnlyList<Followup> Followups { get; init; }
+
     /// <summary>Index clean-up: unused, duplicate and invalid indexes, and foreign keys without an index.</summary>
     public required Hygiene Hygiene { get; init; }
 

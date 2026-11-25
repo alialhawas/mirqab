@@ -21,6 +21,7 @@
   "findings": [],
   "inactive": [],
   "previous_reading": null,
+  "followups": [],
   "hygiene": {
     "unused": [],
     "duplicates": [],

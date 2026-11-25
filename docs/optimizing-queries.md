@@ -90,6 +90,9 @@ so compare that `queryid` before and after the deploy:
 
 If the numbers got worse, revert the change: drop the index (`DROP INDEX CONCURRENTLY`) or revert the query change.
 
+The next review does this comparison for the previous review's findings: see
+[Since the last review](how-it-works.md#since-the-last-review). Record what you decided with `mirqab decide`.
+
 ## Further reading
 
 - PostgreSQL documentation: [Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html),

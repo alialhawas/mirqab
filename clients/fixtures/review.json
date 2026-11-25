@@ -267,6 +267,155 @@
     }
   ],
   "previous_reading": "2026-11-22T06:00:00Z",
+  "followups": [
+    {
+      "label": "UPDATE on UserPresenceSessions",
+      "queryid": "101",
+      "previous_rank": 1,
+      "previous_review_at": "2026-11-07T06:00:00Z",
+      "status": "applied",
+      "index": "IX_UserPresenceSessions_ConnectionId",
+      "decision": {
+        "kind": "pr",
+        "reason": null,
+        "pr_url": "https://github.com/example/shop/pull/41"
+      },
+      "result": "worse",
+      "before": {
+        "mean_ms": 12.0,
+        "blocks_per_call": 480.0
+      },
+      "after": {
+        "mean_ms": 36.0,
+        "blocks_per_call": 507.0
+      },
+      "writes_slower": false,
+      "read_ms_saved_per_day": -1991998.9,
+      "write_ms_added_per_day": 4150.0,
+      "revert_sql": "DROP INDEX CONCURRENTLY IF EXISTS \"public\".\"IX_UserPresenceSessions_ConnectionId\";",
+      "notes": []
+    },
+    {
+      "label": "route=/api/orders controller=orders action=index",
+      "queryid": "104",
+      "previous_rank": 2,
+      "previous_review_at": "2026-11-07T06:00:00Z",
+      "status": "applied",
+      "index": "orders_customer_id_idx",
+      "decision": null,
+      "result": "improved",
+      "before": {
+        "mean_ms": 600.0,
+        "blocks_per_call": 18000.0
+      },
+      "after": {
+        "mean_ms": 40.0,
+        "blocks_per_call": 400.0
+      },
+      "writes_slower": false,
+      "read_ms_saved_per_day": 6720000.0,
+      "write_ms_added_per_day": null,
+      "revert_sql": null,
+      "notes": []
+    },
+    {
+      "label": "GetCurrentUser",
+      "queryid": "106",
+      "previous_rank": 3,
+      "previous_review_at": "2026-11-07T06:00:00Z",
+      "status": "declined",
+      "index": null,
+      "decision": {
+        "kind": "declined",
+        "reason": "cached in app instead",
+        "pr_url": null
+      },
+      "result": "no_clear_change",
+      "before": {
+        "mean_ms": 0.6,
+        "blocks_per_call": 4.0
+      },
+      "after": {
+        "mean_ms": 0.6,
+        "blocks_per_call": 4.0
+      },
+      "writes_slower": false,
+      "read_ms_saved_per_day": null,
+      "write_ms_added_per_day": null,
+      "revert_sql": null,
+      "notes": []
+    },
+    {
+      "label": "SELECT on events",
+      "queryid": "105",
+      "previous_rank": 4,
+      "previous_review_at": "2026-11-07T06:00:00Z",
+      "status": "stopped",
+      "index": null,
+      "decision": null,
+      "result": null,
+      "before": {
+        "mean_ms": 45.0,
+        "blocks_per_call": 3000.0
+      },
+      "after": null,
+      "writes_slower": false,
+      "read_ms_saved_per_day": null,
+      "write_ms_added_per_day": null,
+      "revert_sql": null,
+      "notes": []
+    },
+    {
+      "label": "SELECT on orders",
+      "queryid": "103",
+      "previous_rank": 5,
+      "previous_review_at": "2026-11-07T06:00:00Z",
+      "status": "in_progress",
+      "index": null,
+      "decision": {
+        "kind": "pr",
+        "reason": null,
+        "pr_url": "https://github.com/example/shop/pull/42"
+      },
+      "result": "no_clear_change",
+      "before": {
+        "mean_ms": 140.0,
+        "blocks_per_call": 25000.0
+      },
+      "after": {
+        "mean_ms": 140.0,
+        "blocks_per_call": 25000.0
+      },
+      "writes_slower": false,
+      "read_ms_saved_per_day": null,
+      "write_ms_added_per_day": null,
+      "revert_sql": null,
+      "notes": []
+    },
+    {
+      "label": "UPDATE on Stages",
+      "queryid": "102",
+      "previous_rank": 6,
+      "previous_review_at": "2026-11-07T06:00:00Z",
+      "status": "open",
+      "index": null,
+      "decision": null,
+      "result": "no_clear_change",
+      "before": {
+        "mean_ms": 1400.0,
+        "blocks_per_call": 30.0
+      },
+      "after": {
+        "mean_ms": 1454.0,
+        "blocks_per_call": 30.0
+      },
+      "writes_slower": false,
+      "read_ms_saved_per_day": null,
+      "write_ms_added_per_day": null,
+      "revert_sql": null,
+      "notes": []
+    }
+  ],
   "hygiene": {
     "unused": [
       {
@@ -356,7 +505,7 @@
   },
   "slack": {
     "posted": true,
-    "messages": 10,
+    "messages": 11,
     "error": null
   },
   "report_path": "mirqab-2026-11-22.md"

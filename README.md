@@ -13,7 +13,7 @@ try, every two weeks, in Slack.
 Mirqab reads `pg_stat_statements`, the table and index statistics and query plans. It works out which statements
 cost your application the most database time, says *why* in plain sentences, and suggests a candidate index when
 one is likely. It also reports index hygiene: unused, duplicate and invalid indexes, foreign keys without an index,
-and vacuum state.
+and vacuum state. Each review then follows up the previous one's findings: applied or not, and whether it helped.
 
 The analysis is deterministic. An LLM is optional and only rewrites the findings in plain language from the
 measurements Mirqab already took ([what is sent](https://github.com/alialhawas/mirqab/blob/dev/docs/setup.md#what-is-sent-to-the-llm)).
@@ -33,6 +33,10 @@ The Slack summary; each finding's detail follows in the thread.
 > **3. GetCurrentUser · 8.4%**\
 > Called 900,000 times a day at 0.6 ms each.\
 > …
+>
+> **Since the last review**\
+> • UPDATE on sessions: index applied, worse: 20 → 36 ms per call; revert suggested.\
+> • +2 more in the thread.
 >
 > Indexes: 2 unused (350.0 MB) · 1 duplicate · 1 invalid · 1 foreign key without an index.
 

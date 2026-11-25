@@ -53,7 +53,7 @@ class ReviewParsingTest {
         assertEquals(new LlmInfo("fixture-model", "Two statements take most of the database time."), review.llm());
         assertEquals(new TrialSummary("staging", "staging.internal:5432", "mirqab_trial", 2, 2, null, List.of()),
                 review.trial());
-        assertEquals(new SlackDelivery(true, 10, null), review.slack());
+        assertEquals(new SlackDelivery(true, 11, null), review.slack());
     }
 
     @Test
@@ -154,6 +154,79 @@ class ReviewParsingTest {
     }
 
     @Test
+    void readsTheFollowupsOfThePreviousReview() {
+        List<Followup> followups = review().followups();
+
+        assertEquals(6, followups.size());
+        Instant previous = Instant.parse("2026-11-07T06:00:00Z");
+
+        Followup worse = followups.get(0);
+        assertEquals("UPDATE on UserPresenceSessions", worse.label());
+        assertEquals("101", worse.queryid());
+        assertEquals(1, worse.previousRank());
+        assertEquals(previous, worse.previousReviewAt());
+        assertEquals(FollowupStatus.APPLIED, worse.status());
+        assertEquals("IX_UserPresenceSessions_ConnectionId", worse.index());
+        assertEquals(new Followup.Decision(Followup.DecisionKind.PR, null, "https://github.com/example/shop/pull/41"),
+                worse.decision());
+        assertEquals(Followup.Result.WORSE, worse.result());
+        assertEquals(new Followup.PerCall(12.0, 480.0), worse.before());
+        assertEquals(new Followup.PerCall(36.0, 507.0), worse.after());
+        assertFalse(worse.writesSlower());
+        assertEquals(-1_991_998.9, worse.readMsSavedPerDay());
+        assertEquals(4150.0, worse.writeMsAddedPerDay());
+        assertEquals(List.of(), worse.notes());
+        assertTrue(worse.revertSuggested());
+        assertEquals("DROP INDEX CONCURRENTLY IF EXISTS \"public\".\"IX_UserPresenceSessions_ConnectionId\";",
+                worse.revertSql());
+
+        Followup improved = followups.get(1);
+        assertEquals(FollowupStatus.APPLIED, improved.status());
+        assertEquals("orders_customer_id_idx", improved.index());
+        assertEquals(Followup.Result.IMPROVED, improved.result());
+        assertEquals(new Followup.PerCall(40.0, 400.0), improved.after());
+        assertNull(improved.decision());
+        assertNull(improved.writeMsAddedPerDay());
+        assertTrue(improved.readMsSavedPerDay() > 0);
+        assertFalse(improved.revertSuggested());
+
+        Followup declined = followups.get(2);
+        assertEquals(FollowupStatus.DECLINED, declined.status());
+        assertEquals(new Followup.Decision(Followup.DecisionKind.DECLINED, "cached in app instead", null),
+                declined.decision());
+        assertEquals(Followup.Result.NO_CLEAR_CHANGE, declined.result());
+        assertNull(declined.readMsSavedPerDay());
+
+        Followup stopped = followups.get(3);
+        assertEquals(FollowupStatus.STOPPED, stopped.status());
+        assertNull(stopped.result());
+        assertNull(stopped.after());
+        assertEquals(new Followup.PerCall(45.0, 3000.0), stopped.before());
+
+        assertEquals(FollowupStatus.IN_PROGRESS, followups.get(4).status());
+        assertEquals(FollowupStatus.OPEN, followups.get(5).status());
+    }
+
+    @Test
+    void readsEveryKnownFollowupValue() {
+        for (FollowupStatus status : FollowupStatus.values()) {
+            if (status != FollowupStatus.UNKNOWN) {
+                assertEquals(status, FollowupStatus.fromJson(status.jsonValue()));
+            }
+        }
+        for (Followup.Result result : Followup.Result.values()) {
+            if (result != Followup.Result.UNKNOWN) {
+                assertEquals(result, Followup.Result.fromJson(result.jsonValue()));
+            }
+        }
+        for (Followup.DecisionKind kind : Followup.DecisionKind.values()) {
+            if (kind != Followup.DecisionKind.UNKNOWN) {
+                assertEquals(kind, Followup.DecisionKind.fromJson(kind.jsonValue()));
+            }
+        }
+    }
+
+    @Test
     void readsAllFourHygieneGroups() {
         Hygiene hygiene = review().hygiene();
 
@@ -180,6 +253,7 @@ class ReviewParsingTest {
         assertEquals(0.0, review.coveredSharePct());
         assertTrue(review.findings().isEmpty());
         assertTrue(review.inactive().isEmpty());
+        assertTrue(review.followups().isEmpty());
         assertTrue(review.hygiene().unused().isEmpty());
         assertTrue(review.hygiene().fkMissing().isEmpty());
         assertTrue(review.roles().reviewed().isEmpty());
@@ -201,6 +275,8 @@ class ReviewParsingTest {
         assertThrows(UnsupportedOperationException.class, () -> review.findings().clear());
         assertThrows(UnsupportedOperationException.class, () -> review.findings().get(0).tables().add("x"));
         assertThrows(UnsupportedOperationException.class, () -> review.hygiene().unused().remove(0));
+        assertThrows(UnsupportedOperationException.class, () -> review.followups().clear());
+        assertThrows(UnsupportedOperationException.class, () -> review.followups().get(0).notes().add("x"));
     }
 
     @Test
@@ -216,9 +292,18 @@ class ReviewParsingTest {
         ((ObjectNode) doc.get("hygiene")).putArray("bloat").addObject().put("table", "orders");
         ((ObjectNode) doc.get("hygiene").get("unused").get(0)).put("new_field", "x");
         ((ObjectNode) doc.get("slack")).put("thread_ts", "1.2");
+        ObjectNode followup = (ObjectNode) doc.get("followups").get(0);
+        followup.put("status", "half_applied").put("result", "mixed").put("new_metric", 1);
+        ((ObjectNode) followup.get("decision")).put("kind", "postponed");
+        followup.putArray("notes").add("an equivalent index (x) already existed at the previous review");
 
         Review review = MirqabClient.parse(doc.toString());
 
+        assertEquals(FollowupStatus.UNKNOWN, review.followups().get(0).status());
+        assertEquals(Followup.Result.UNKNOWN, review.followups().get(0).result());
+        assertEquals(Followup.DecisionKind.UNKNOWN, review.followups().get(0).decision().kind());
+        assertEquals(List.of("an equivalent index (x) already existed at the previous review"),
+                review.followups().get(0).notes());
         assertEquals(TrialStatus.UNKNOWN, review.findings().get(1).trial().status());
         assertEquals(24.0, review.findings().get(1).trial().blocksAfter());
         assertEquals(2, review.hygiene().unused().size());

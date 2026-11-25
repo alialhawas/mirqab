@@ -3,7 +3,17 @@ from pathlib import Path
 from mirqab import fmt
 from mirqab.analyze.indexes import UNUSED_CAUTION
 from mirqab.analyze.statements import SLOW_STATEMENT_MS
+from mirqab.followups import REVERT_PR_NOTE, worse_metrics
 from mirqab.models import (
+    DECISION_DECLINED,
+    FOLLOWUP_APPLIED,
+    FOLLOWUP_DECLINED,
+    FOLLOWUP_IN_PROGRESS,
+    FOLLOWUP_OPEN,
+    FOLLOWUP_STOPPED,
+    RESULT_IMPROVED,
+    RESULT_NO_CLEAR_CHANGE,
+    RESULT_WORSE,
     TRIAL_ALREADY_PRESENT,
     TRIAL_CHEAP_LIMIT,
     TRIAL_CONFIRMED,
@@ -11,6 +21,7 @@ from mirqab.models import (
     TRIAL_SMALL_GAIN,
     Consequences,
     Finding,
+    Followup,
     Measurement,
     PlanSummary,
     Review,
@@ -285,6 +296,138 @@ def trial_summary_text(summary: TrialSummary) -> str:
     return f"{where} · {summary.tested} of {summary.candidates} {word} tested"
 
 
+FOLLOWUP_TITLES = {FOLLOWUP_APPLIED: "index applied", FOLLOWUP_DECLINED: "declined",
+                   FOLLOWUP_IN_PROGRESS: "change in progress", FOLLOWUP_STOPPED: "no longer runs",
+                   FOLLOWUP_OPEN: "still open"}
+RESULT_WORDS = {RESULT_IMPROVED: "improved", RESULT_WORSE: "worse", RESULT_NO_CLEAR_CHANGE: "no clear change"}
+STOPPED_TEXT = ("The statement no longer runs. Its replacement, if any, has a new queryid and cannot be matched "
+                "automatically.")
+REVERT_TEXT = "Revert suggested. Mirqab only prints this statement; it never runs it."
+
+
+def followup_label(fu: Followup) -> str:
+    joined = ", ".join(fu.tables)
+    if len(fu.tables) > 2 and fu.label.endswith(" on " + joined):
+        return f"{fu.label[: -len(joined)]}{fu.tables[0]} +{len(fu.tables) - 1}"
+    return fu.label
+
+
+def ms_change(before: float, after: float) -> str:
+    if before < 1000 and after < 1000:
+        return f"{fmt.num(before)} → {fmt.num(after)} ms"
+    return f"{fmt.ms(before)} → {fmt.ms(after)}"
+
+
+def followup_numbers(fu: Followup) -> str:
+    b, a = fu.before, fu.after
+    return (f"{fmt.change(b.blocks_per_call, a.blocks_per_call, 'block per call', 'blocks per call')}, "
+            f"{ms_change(b.mean_ms, a.mean_ms)}")
+
+
+def _worse_numbers(fu: Followup) -> str:
+    blocks, ms = worse_metrics(fu.before, fu.after)
+    parts = []
+    if blocks:
+        parts.append(f"{fmt.num(fu.before.blocks_per_call)} → {fmt.num(fu.after.blocks_per_call)} blocks")
+    if ms:
+        parts.append(ms_change(fu.before.mean_ms, fu.after.mean_ms))
+    return " and ".join(parts) + " per call"
+
+
+def _writes_text(fu: Followup) -> str:
+    w = fu.writes
+    return f"writes on {w.table} slower, {ms_change(w.before_mean_ms, w.after_mean_ms)} per call"
+
+
+def per_day(ms: float) -> str:
+    return fmt.hours(abs(ms) / 3_600_000)
+
+
+def net_text(fu: Followup) -> str:
+    """Read time saved minus write time added, per day; empty when either is unknown."""
+    if fu.read_ms_saved_per_day is None or fu.write_ms_added_per_day is None:
+        return ""
+    net = fu.read_ms_saved_per_day - fu.write_ms_added_per_day
+    return f"net: {per_day(net)} {'saved' if net >= 0 else 'added'} per day"
+
+
+def followup_sentence(fu: Followup, short: bool = False) -> str:
+    """The sentence after the label in the summaries; `short` leaves the pull request URL to the detail."""
+    if fu.status == FOLLOWUP_DECLINED:
+        return f"declined ({fu.decision.reason})."
+    if fu.status == FOLLOWUP_IN_PROGRESS:
+        return "change in progress, pull request recorded." if short else \
+            f"change in progress ({fu.decision.pr_url})."
+    if fu.status == FOLLOWUP_STOPPED:
+        return "no longer runs; its replacement cannot be matched automatically."
+    if fu.status == FOLLOWUP_OPEN:
+        if fu.result == RESULT_IMPROVED:
+            return f"still open, but improved: {followup_numbers(fu)}."
+        if fu.result == RESULT_WORSE:
+            return f"still open, and worse: {_worse_numbers(fu)}."
+        return "still open, no clear change."
+    if fu.result is None:
+        text = "index applied; the statement no longer runs"
+    elif fu.result == RESULT_WORSE:
+        text = f"index applied, worse: {_worse_numbers(fu)}"
+    elif fu.result == RESULT_IMPROVED:
+        text = f"index applied, {followup_numbers(fu)}"
+    else:
+        text = f"index applied, no clear change: {followup_numbers(fu)}"
+    if fu.writes_slower:
+        text += f"; {_writes_text(fu)}"
+        if not fu.revert_suggested and net_text(fu):
+            text += f"; {net_text(fu)}"
+    return text + ("; revert suggested." if fu.revert_suggested else ".")
+
+
+def followup_intro(review: Review) -> str:
+    prev = review.previous_review
+    return (f"What happened to the findings of the review of {fmt.day(prev.generated_at)} "
+            f"({fmt.day(prev.period_start)} to {fmt.day(prev.period_end)}). Numbers are per call, from production: "
+            "that review's period, then this one.")
+
+
+def followup_bullets(fu: Followup) -> list[tuple[str, str]]:
+    out = [("Previous review", f"finding {fu.previous_rank} on {fmt.day(fu.previous_review_at)}, "
+                               f"queryid {fu.queryid}")]
+    if fu.index:
+        out.append(("Index", f"{fu.index} exists on the reviewed database"))
+    if fu.status == FOLLOWUP_STOPPED or (fu.after is None and fu.status != FOLLOWUP_APPLIED):
+        out.append(("", STOPPED_TEXT))
+    elif fu.after is None:
+        out.append(("Result", "the statement no longer runs, so there is nothing to compare"))
+    else:
+        out.append(("Result", f"{RESULT_WORDS[fu.result]}, {followup_numbers(fu)} per call"))
+    if fu.writes is not None:
+        w = fu.writes
+        statements = fmt.plural(w.statements, "other write statement")
+        verdict = "slower" if fu.writes_slower else "no clear change"
+        text = (f"{verdict}: {statements}, {ms_change(w.before_mean_ms, w.after_mean_ms)} per call, "
+                f"{fmt.hours(w.before_ms_per_day / 3_600_000)} → {fmt.hours(w.after_ms_per_day / 3_600_000)} per day "
+                "at the earlier call rates")
+        if net_text(fu):
+            saved = fu.read_ms_saved_per_day
+            text += (f"; {net_text(fu)} (the statement's reads {'save' if saved >= 0 else 'add'} {per_day(saved)}, "
+                     f"the writes {'add' if fu.write_ms_added_per_day >= 0 else 'save'} "
+                     f"{per_day(fu.write_ms_added_per_day)})")
+        out.append((f"Writes on {w.table}", text))
+    elif fu.status == FOLLOWUP_APPLIED:
+        out.append(("Writes", "no other reviewed write on this table ran in both periods"))
+    out += [("Note", note) for note in fu.notes]
+    if fu.decision is not None:
+        d = fu.decision
+        out.append(("Decision", f"declined: {d.reason}" if d.kind == DECISION_DECLINED
+                    else f"pull request {d.pr_url}"))
+    return out
+
+
+def revert_note(fu: Followup) -> str:
+    if fu.decision is not None and fu.decision.pr_url:
+        return f"{REVERT_PR_NOTE} Recorded pull request: {fu.decision.pr_url}"
+    return REVERT_PR_NOTE
+
+
 def low_volume_text(n: int) -> str:
     if n == 1:
         return "1 more statement below the minimum call count also uses this table"
@@ -319,6 +462,7 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
     for f in review.findings:
         clause = f" {trial_clause(f.trial)}" if f.trial is not None else ""
         out.append(f"{f.rank}. **{f.label}** — {fmt.pct(f.share_pct)} of database time — {f.reason}{clause}")
+    out += _followups(review)
     if review.inactive:
         out += ["", "## No longer running", "", inactive_intro(review), ""]
         out += [f"- {' · '.join(inactive_parts(s))} · about {fmt.num(s.expected_calls)} calls expected since "
@@ -359,6 +503,18 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
         for msg in slack_preview:
             out += ["```", msg, "```", ""]
     return "\n".join(out).rstrip() + "\n"
+
+
+def _followups(review: Review) -> list[str]:
+    if not review.followups:
+        return []
+    out = ["", "## Since the last review", "", followup_intro(review)]
+    for fu in review.followups:
+        out += ["", f"### {fu.label}: {FOLLOWUP_TITLES[fu.status]}", ""]
+        out += [f"- {label}: {text}" if label else f"- {text}" for label, text in followup_bullets(fu)]
+        if fu.revert_sql:
+            out += ["", REVERT_TEXT, "", "```sql", fu.revert_sql, "```", "", revert_note(fu)]
+    return out
 
 
 def other_statement_parts(s) -> tuple[str, list[str]]:

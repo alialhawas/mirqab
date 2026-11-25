@@ -29,7 +29,8 @@ that table on the trial database: same access method (btree), default operator c
 key columns in the same order, and the same partial-index condition after normalising whitespace, quoting,
 redundant parentheses, the type casts PostgreSQL adds when it stores the condition, and the order of `AND` terms
 (the condition comes from `pg_get_expr`). Uniqueness and `INCLUDE` columns are not compared. If one matches, nothing
-is built.
+is built. The same comparison, on production's index list, tells
+[Since the last review](how-it-works.md#since-the-last-review) that a candidate was applied.
 
 ## What it cannot show
 

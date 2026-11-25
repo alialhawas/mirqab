@@ -59,13 +59,17 @@ def test_full_fixture_covers_what_the_wrappers_test():
     assert present["trial"]["existing_index"] == "IX_UserPresenceSessions_ConnectionId_Open"
     assert any(f["candidate_index"] is None and f["trial"] is None for f in doc["findings"])
     assert doc["inactive"] and doc["previous_reading"] == "2026-11-22T06:00:00Z"
+    kinds = {(f["status"], f["result"], f["revert_sql"] is not None) for f in doc["followups"]}
+    assert {("applied", "improved", False), ("applied", "worse", True), ("declined", "no_clear_change", False),
+            ("stopped", None, False), ("in_progress", "no_clear_change", False)} <= kinds
+    assert {f["status"] for f in doc["followups"]} == {"applied", "declined", "in_progress", "stopped", "open"}
     assert all(doc["hygiene"][k] for k in ("unused", "duplicates", "invalid", "fk_missing"))
     assert any(f["explained"] for f in doc["findings"]) and doc["llm"]["model"] == "fixture-model"
     assert doc["stopped"] is None and doc["schema"] == 1 and doc["generated_at"].endswith("Z")
     assert isinstance(doc["findings"][0]["calls"], int) and isinstance(doc["findings"][0]["share_pct"], float)
     stopped = json.loads((FIXTURES / "review-stopped.json").read_text())
     assert stopped["stopped"].startswith("pg_stat_statements is not installed")
-    assert stopped["period"] is None and stopped["findings"] == []
+    assert stopped["period"] is None and stopped["findings"] == [] and stopped["followups"] == []
 
 
 def test_review_to_dict_matches_the_document_the_fixtures_hold():

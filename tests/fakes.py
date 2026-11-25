@@ -3,7 +3,19 @@ import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from mirqab.analyze.plans import candidate_index_sql
+from mirqab.analyze.sqltext import analyze_sql
+from mirqab.analyze.statements import statement_label
 from mirqab.config import TrialSettings
+from mirqab.models import (
+    DECISION_DECLINED,
+    DECISION_PR,
+    Decision,
+    StoredFinding,
+    StoredIndex,
+    StoredReview,
+    StoredWrite,
+)
 from mirqab.sources.base import Source, SourceError
 from mirqab.trial import TrialDatabase
 
@@ -139,6 +151,75 @@ def demo_statements(scale: float = 1.0) -> list[dict]:
          "rows": 1, "shared_blks_hit": 1, "shared_blks_read": 0, "read_time": 0.0, "stats_since": None,
          "query": "<insufficient privilege>"},
     ]
+
+
+SOURCE_KEY = "fake://demo#shop"
+PREVIOUS_AT = NOW - timedelta(days=DAYS + 1)
+PRESENCE_PR = "https://github.com/example/shop/pull/41"
+ORDERS_PR = "https://github.com/example/shop/pull/42"
+
+
+def stored_finding(rank, queryid, query, rule, mean_ms, blocks_per_call, candidate=None, calls_per_day=10_000.0,
+                   share_pct=10.0, rows_per_call=1.0, role="app") -> StoredFinding:
+    return StoredFinding(rank, role, str(queryid), statement_label(query), rule, analyze_sql(query).tables, candidate,
+                         share_pct, calls_per_day, mean_ms, blocks_per_call, rows_per_call)
+
+
+APPLIED_SINCE = ("IX_UserPresenceSessions_ConnectionId", "orders_customer_id_idx")
+
+
+def demo_indexes() -> list[StoredIndex]:
+    from mirqab import collect
+    from mirqab.followups import stored_indexes
+
+    source = demo_source()
+    return stored_indexes(collect.indexes(source, collect.server_info(source)))
+
+
+def previous_indexes() -> list[StoredIndex]:
+    """The demo database's indexes without the two created since the previous review."""
+    return [ix for ix in demo_indexes() if ix.name not in APPLIED_SINCE]
+
+
+def previous_review(at: datetime = PREVIOUS_AT, findings: list[StoredFinding] | None = None,
+                    writes: list[StoredWrite] | None = None, indexes=...) -> StoredReview:
+    """A review stored two weeks before the demo's statistics reset. Against demo_source() its findings come out as:
+    1 applied and worse (revert), 2 applied and improved, 3 declined, 4 open (stopped when 105 is inactive),
+    5 in progress, 6 open with no clear change. `indexes=None` is a review stored before index lists were kept."""
+    if findings is None:
+        findings = [
+            stored_finding(1, 101, PRESENCE_UPDATE, "index_then_filter", 12.0, 480,
+                           candidate_index_sql("UserPresenceSessions", ["ConnectionId"]), 83_000, 40.0),
+            stored_finding(2, 104, ORDERS_SUBPLANS, "seq_scan_big_table", 600.0, 18_000,
+                           candidate_index_sql("orders", ["customer_id"]), 12_000, 25.0, 40.0),
+            stored_finding(3, 106, USERS_PK, "high_frequency", 0.6, 4, None, 900_000, 9.0),
+            stored_finding(4, 105, EVENTS_SORT, "sort_before_limit", 45.0, 3_000, None, 10_000, 7.0, 20.0),
+            stored_finding(5, 103, ORDERS_SEQ, "seq_scan_big_table", 140.0, 25_000,
+                           candidate_index_sql("orders", ["customer_id", "status"]), 9_000, 6.0),
+            stored_finding(6, 102, STAGES_UPDATE, "lock_wait", 1_400.0, 30, None, 150, 3.0),
+        ]
+    if writes is None:
+        calls = 83_000 * DAYS
+        writes = [StoredWrite("app", "101", "UserPresenceSessions", calls, calls * 12.0, DAYS),
+                  StoredWrite("app", "107", "UserPresenceSessions", calls, calls * 0.45, DAYS)]
+    if indexes is ...:
+        indexes = previous_indexes()
+    return StoredReview(0, SOURCE_KEY, at, at - timedelta(days=DAYS), at, findings, writes, indexes)
+
+
+def previous_decisions() -> dict[str, Decision]:
+    at = PREVIOUS_AT + timedelta(days=2)
+    return {"101": Decision(DECISION_PR, pr_url=PRESENCE_PR, decided_at=at),
+            "106": Decision(DECISION_DECLINED, reason="cached in app instead", decided_at=at),
+            "103": Decision(DECISION_PR, pr_url=ORDERS_PR, decided_at=at)}
+
+
+def remember_previous(store, review: StoredReview | None = None, decisions: dict | None = None) -> StoredReview:
+    review = review or previous_review()
+    store.add_review(review)
+    for queryid, decision in (previous_decisions() if decisions is None else decisions).items():
+        store.set_decision(review.source_key, queryid, decision)
+    return review
 
 
 def readonly_row(**kw) -> dict:

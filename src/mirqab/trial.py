@@ -19,8 +19,10 @@ from psycopg.rows import dict_row
 from sqlglot import exp
 
 from mirqab import collect, fmt
+from mirqab.analyze.indexmatch import normalize_predicate, same_shape, split_candidate
+from mirqab.analyze.indexmatch import unwrap as _unwrap
 from mirqab.analyze.params import ParamUse, apply_values, param_uses, substitute_params
-from mirqab.analyze.plans import build_tree, candidate_index_sql, index_names, rewrite_as_select
+from mirqab.analyze.plans import build_tree, index_names, rewrite_as_select
 from mirqab.analyze.sqltext import analyze_sql, bare_name, first_keyword
 from mirqab.config import Config, TrialSettings, redact
 from mirqab.models import (
@@ -179,21 +181,12 @@ def describe_host(dsn: str) -> str:
 
 # --- the only statements that write: one candidate index, rebuilt from its parsed parts -----------------
 
-_IDENT = r'(?:"(?:[^"]|"")+"|[a-z_][a-z0-9_]*)'
-_CANDIDATE = re.compile(
-    rf"CREATE INDEX CONCURRENTLY (?P<name>{_IDENT}) ON (?P<table>{_IDENT}(?:\.{_IDENT})?) "
-    rf"\((?P<columns>{_IDENT}(?:, {_IDENT})*)\)(?: WHERE (?P<predicate>[^\n;]+))?;"
-)
 _NUMBER = re.compile(r"\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
 _TYPE = re.compile(
     r'(?:[a-z_][a-z0-9_]*|"(?:[^"]|"")+")(?:\.(?:[a-z_][a-z0-9_]*|"(?:[^"]|"")+"))?(?: [a-z]+)*'
     r"(?:\(\d+(?:, ?\d+)?\))?(?: with(?:out)? time zone)?(?:\[\])*",
     re.IGNORECASE,
 )
-
-
-def _unquote(ident: str) -> str:
-    return ident[1:-1].replace('""', '"') if ident.startswith('"') else ident
 
 
 @dataclass
@@ -227,21 +220,13 @@ class Candidate:
 
 def parse_candidate(candidate_sql: str) -> Candidate:
     """Accept only the exact text `candidate_index_sql` produces; anything else is refused."""
-    m = _CANDIDATE.fullmatch(candidate_sql or "")
-    if not m:
-        raise UnsafeQueryError("refusing a statement that is not a Mirqab candidate index")
-    parts = [_unquote(p) for p in re.findall(_IDENT, m.group("table"))]
-    columns = [_unquote(c) for c in re.findall(_IDENT, m.group("columns"))]
-    predicate = m.group("predicate")
-    if candidate_index_sql(".".join(parts), columns, predicate) != candidate_sql:
-        raise UnsafeQueryError("refusing a candidate index whose text Mirqab did not produce")
-    schema = parts[0] if len(parts) == 2 else None
-    if schema is not None and (schema in _SYSTEM_SCHEMAS or schema.startswith("pg_")):
-        raise UnsafeQueryError(f"refusing an index on system schema {schema}")
-    candidate = Candidate(schema, parts[-1], columns)
-    if predicate:
-        candidate.predicate, candidate.predicate_columns = _compose_predicate(predicate)
-        candidate.predicate_text = predicate
+    parts = split_candidate(candidate_sql)
+    if parts.schema is not None and (parts.schema in _SYSTEM_SCHEMAS or parts.schema.startswith("pg_")):
+        raise UnsafeQueryError(f"refusing an index on system schema {parts.schema}")
+    candidate = Candidate(parts.schema, parts.table, parts.columns)
+    if parts.predicate:
+        candidate.predicate, candidate.predicate_columns = _compose_predicate(parts.predicate)
+        candidate.predicate_text = parts.predicate
     return candidate
 
 
@@ -253,12 +238,6 @@ def _compose_predicate(text: str) -> tuple[sql.Composable, list[str]]:
     columns: list[str] = []
     composed = _compose_conjunction(tree, columns)
     return composed, columns
-
-
-def _unwrap(node: exp.Expression) -> exp.Expression:
-    while isinstance(node, exp.Paren):
-        node = node.this
-    return node
 
 
 def _refuse(node: exp.Expression) -> UnsafeQueryError:
@@ -336,62 +315,13 @@ def _compose_term(node: exp.Expression, columns: list[str]) -> sql.Composable:
 # --- an equivalent index that already exists on the trial database ---------------------------------------
 
 
-def _conjunct_terms(node: exp.Expression) -> list[exp.Expression]:
-    node = _unwrap(node)
-    if isinstance(node, exp.And):
-        return _conjunct_terms(node.left) + _conjunct_terms(node.right)
-    return [node]
-
-
-def _canonical(node: exp.Expression) -> exp.Expression:
-    if isinstance(node, exp.Paren) and not isinstance(node.this, exp.Connector):
-        return node.this
-    if isinstance(node, exp.Cast):
-        return node.this
-    if isinstance(node, exp.Identifier):
-        return exp.Identifier(this=node.this if node.quoted else node.this.lower(), quoted=True)
-    if isinstance(node, exp.Neg) and isinstance(node.this, exp.Literal):
-        return exp.Literal.string("-" + node.this.this)
-    if isinstance(node, exp.Literal):
-        return exp.Literal.string(node.this)
-    return node
-
-
-def _canonical_term(node: exp.Expression) -> str:
-    tree = node.copy()
-    text = tree.sql(dialect="postgres")
-    for _ in range(10):
-        tree = tree.transform(_canonical)
-        new = tree.sql(dialect="postgres")
-        if new == text:
-            break
-        text = new
-    return text
-
-
-def normalize_predicate(text: str | None) -> str | None:
-    """A partial-index condition in one canonical spelling: no redundant parentheses or casts, every identifier
-    quoted, constants as strings, AND terms sorted. None when the text cannot be parsed."""
-    if text is None or not text.strip():
-        return ""
-    try:
-        tree = sqlglot.parse_one(text, read="postgres")
-    except Exception:
-        return None
-    return " AND ".join(sorted(_canonical_term(t) for t in _conjunct_terms(tree)))
-
-
 def equivalent_index(rows: list[dict], candidate: Candidate) -> str | None:
     wanted = normalize_predicate(candidate.predicate_text)
     for row in rows:
-        if str(row["method"]) != "btree" or collect.to_bool(row["has_expressions"]):
-            continue
         if row.get("default_opclasses") is not None and not collect.to_bool(row["default_opclasses"]):
             continue
-        if collect.to_list(row["columns"]) != candidate.columns:
-            continue
-        existing = normalize_predicate(row.get("predicate"))
-        if existing is not None and existing == wanted:
+        if same_shape(str(row["method"]), collect.to_bool(row["has_expressions"]), collect.to_list(row["columns"]),
+                      row.get("predicate"), candidate.columns, wanted):
             return str(row["name"])
     return None
 

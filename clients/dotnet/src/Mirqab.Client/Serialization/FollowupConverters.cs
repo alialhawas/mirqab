@@ -1,0 +1,62 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Mirqab.Client.Serialization;
+
+internal abstract class StringEnumConverter<T> : JsonConverter<T>
+    where T : struct, Enum
+{
+    protected abstract IReadOnlyDictionary<string, T> Values { get; }
+
+    public override T Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.String)
+        {
+            throw new JsonException($"Expected a string for {typeof(T).Name}, found {reader.TokenType}.");
+        }
+
+        return Values.TryGetValue(reader.GetString()!, out var value) ? value : default;
+    }
+
+    public override void Write(Utf8JsonWriter writer, T value, JsonSerializerOptions options)
+    {
+        writer.WriteStringValue(Values.FirstOrDefault(pair => EqualityComparer<T>.Default.Equals(pair.Value, value)).Key ?? "unknown");
+    }
+}
+
+internal sealed class FollowupStatusConverter : StringEnumConverter<FollowupStatus>
+{
+    private static readonly Dictionary<string, FollowupStatus> Map = new()
+    {
+        ["applied"] = FollowupStatus.Applied,
+        ["declined"] = FollowupStatus.Declined,
+        ["in_progress"] = FollowupStatus.InProgress,
+        ["stopped"] = FollowupStatus.Stopped,
+        ["open"] = FollowupStatus.Open,
+    };
+
+    protected override IReadOnlyDictionary<string, FollowupStatus> Values => Map;
+}
+
+internal sealed class FollowupResultConverter : StringEnumConverter<FollowupResult>
+{
+    private static readonly Dictionary<string, FollowupResult> Map = new()
+    {
+        ["improved"] = FollowupResult.Improved,
+        ["worse"] = FollowupResult.Worse,
+        ["no_clear_change"] = FollowupResult.NoClearChange,
+    };
+
+    protected override IReadOnlyDictionary<string, FollowupResult> Values => Map;
+}
+
+internal sealed class DecisionKindConverter : StringEnumConverter<DecisionKind>
+{
+    private static readonly Dictionary<string, DecisionKind> Map = new()
+    {
+        ["declined"] = DecisionKind.Declined,
+        ["pr"] = DecisionKind.PullRequest,
+    };
+
+    protected override IReadOnlyDictionary<string, DecisionKind> Values => Map;
+}

@@ -116,8 +116,81 @@ public class ParseTests
         Assert.Equal("staging.internal:5432", review.Trial.Host);
         Assert.Equal(2, review.Trial.Tested);
         Assert.Null(review.Trial.Reason);
-        Assert.Equal(new SlackDelivery { Posted = true, Messages = 10, Error = null }, review.Slack);
+        Assert.Equal(new SlackDelivery { Posted = true, Messages = 11, Error = null }, review.Slack);
         Assert.Equal("mirqab-2026-11-22.md", review.ReportPath);
+    }
+
+    [Fact]
+    public void Parses_followups_of_the_previous_review()
+    {
+        var followups = MirqabClient.Parse(Fixtures.Read(Fixtures.Review)).Followups;
+
+        Assert.Equal(6, followups.Count);
+        var previous = new DateTimeOffset(2026, 11, 7, 6, 0, 0, TimeSpan.Zero);
+
+        var worse = followups[0];
+        Assert.Equal("UPDATE on UserPresenceSessions", worse.Label);
+        Assert.Equal("101", worse.QueryId);
+        Assert.Equal(1, worse.PreviousRank);
+        Assert.Equal(previous, worse.PreviousReviewAt);
+        Assert.Equal(FollowupStatus.Applied, worse.Status);
+        Assert.Equal("IX_UserPresenceSessions_ConnectionId", worse.Index);
+        Assert.Equal(new Decision { Kind = DecisionKind.PullRequest, Reason = null, PrUrl = "https://github.com/example/shop/pull/41" }, worse.Decision);
+        Assert.Equal(FollowupResult.Worse, worse.Result);
+        Assert.Equal(new PerCall { MeanMs = 12.0, BlocksPerCall = 480.0 }, worse.Before);
+        Assert.Equal(new PerCall { MeanMs = 36.0, BlocksPerCall = 507.0 }, worse.After);
+        Assert.False(worse.WritesSlower);
+        Assert.Equal(-1_991_998.9, worse.ReadMsSavedPerDay);
+        Assert.Equal(4150.0, worse.WriteMsAddedPerDay);
+        Assert.Empty(worse.Notes);
+        Assert.True(worse.RevertSuggested);
+        Assert.Equal("DROP INDEX CONCURRENTLY IF EXISTS \"public\".\"IX_UserPresenceSessions_ConnectionId\";", worse.RevertSql);
+
+        var improved = followups[1];
+        Assert.Equal(FollowupStatus.Applied, improved.Status);
+        Assert.Equal("orders_customer_id_idx", improved.Index);
+        Assert.Equal(FollowupResult.Improved, improved.Result);
+        Assert.Equal(400.0, improved.After?.BlocksPerCall);
+        Assert.Null(improved.Decision);
+        Assert.Null(improved.WriteMsAddedPerDay);
+        Assert.True(improved.ReadMsSavedPerDay > 0);
+        Assert.False(improved.RevertSuggested);
+
+        var declined = followups[2];
+        Assert.Equal(FollowupStatus.Declined, declined.Status);
+        Assert.Equal(new Decision { Kind = DecisionKind.Declined, Reason = "cached in app instead", PrUrl = null }, declined.Decision);
+        Assert.Equal(FollowupResult.NoClearChange, declined.Result);
+        Assert.Null(declined.ReadMsSavedPerDay);
+
+        var stopped = followups[3];
+        Assert.Equal(FollowupStatus.Stopped, stopped.Status);
+        Assert.Null(stopped.Result);
+        Assert.Null(stopped.After);
+        Assert.Equal(3000.0, stopped.Before?.BlocksPerCall);
+
+        Assert.Equal(FollowupStatus.InProgress, followups[4].Status);
+        Assert.Equal(FollowupStatus.Open, followups[5].Status);
+    }
+
+    [Fact]
+    public void Maps_unknown_followup_values()
+    {
+        var json = Fixtures.Modified(Fixtures.Review, root =>
+        {
+            var followup = root["followups"]![0]!.AsObject();
+            followup["status"] = "half_applied";
+            followup["result"] = "mixed";
+            followup["decision"]!["kind"] = "postponed";
+            followup["new_metric"] = 1;
+            followup["notes"] = new JsonArray("an equivalent index (x) already existed at the previous review");
+        });
+
+        var followup = MirqabClient.Parse(json).Followups[0];
+
+        Assert.Equal(FollowupStatus.Unknown, followup.Status);
+        Assert.Equal(FollowupResult.Unknown, followup.Result);
+        Assert.Equal(DecisionKind.Unknown, followup.Decision?.Kind);
+        Assert.Equal(["an equivalent index (x) already existed at the previous review"], followup.Notes);
     }
 
     [Fact]
@@ -157,6 +230,7 @@ public class ParseTests
         Assert.Null(review.Llm);
         Assert.Null(review.Trial);
         Assert.Empty(review.Findings);
+        Assert.Empty(review.Followups);
         Assert.Empty(review.Hygiene.ForeignKeysWithoutIndex);
         Assert.Empty(review.Roles.Reviewed);
         Assert.Equal(1, review.Slack.Messages);

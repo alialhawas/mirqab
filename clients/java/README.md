@@ -78,6 +78,13 @@ candidate was tried), and every list is immutable and never `null`.
 `UNTESTED`, or `UNKNOWN` for a value a newer engine may add. Unknown JSON properties are ignored, so a
 newer engine that adds fields keeps working; a document whose `schema` is not `1` is rejected.
 
+`followups()` says what happened to the previous review's findings ("Since the last review"). Each `Followup` has a
+`FollowupStatus` (`APPLIED`, `DECLINED`, `IN_PROGRESS`, `STOPPED`, `OPEN`), a `Followup.Result` (`IMPROVED`,
+`WORSE`, `NO_CLEAR_CHANGE`, or `null` when the statement no longer runs), the per-call numbers `before()` and
+`after()`, `readMsSavedPerDay()` and `writeMsAddedPerDay()` for an applied index, the recorded `decision()`, `notes()`,
+and `revertSql()` when Mirqab suggests dropping an applied index again. Unknown
+values map to `UNKNOWN`.
+
 ## Errors
 
 Every failure is an unchecked `MirqabException` or one of its subclasses:

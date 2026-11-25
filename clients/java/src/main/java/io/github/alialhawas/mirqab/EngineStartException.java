@@ -3,6 +3,8 @@ package io.github.alialhawas.mirqab;
 /**
  * The engine process could not be started, usually because {@code mirqab} is not installed or not on
  * the {@code PATH}.
+ *
+ * @serial exclude
  */
 public final class EngineStartException extends MirqabException {
 

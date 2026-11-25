@@ -3,6 +3,8 @@ package io.github.alialhawas.mirqab;
 /**
  * The engine finished without printing a usable document: it crashed, rejected its arguments (for
  * example an engine older than 0.4.0 has no {@code --json}), or printed something that is not a review.
+ *
+ * @serial exclude
  */
 public final class EngineFailedException extends MirqabException {
 

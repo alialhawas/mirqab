@@ -2,7 +2,11 @@ package io.github.alialhawas.mirqab;
 
 import java.time.Duration;
 
-/** The engine did not finish within {@link MirqabOptions#timeout()}; its process tree was destroyed. */
+/**
+ * The engine did not finish within {@link MirqabOptions#timeout()}; its process tree was destroyed.
+ *
+ * @serial exclude
+ */
 public final class EngineTimeoutException extends MirqabException {
 
     private static final long serialVersionUID = 1L;

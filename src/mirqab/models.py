@@ -406,6 +406,126 @@ class InactiveStatement:
         return calls_rate(self.calls, self.days)
 
 
+FOLLOWUP_APPLIED = "applied"
+FOLLOWUP_DECLINED = "declined"
+FOLLOWUP_IN_PROGRESS = "in_progress"
+FOLLOWUP_STOPPED = "stopped"
+FOLLOWUP_OPEN = "open"
+FOLLOWUP_STATUSES = (FOLLOWUP_APPLIED, FOLLOWUP_DECLINED, FOLLOWUP_IN_PROGRESS, FOLLOWUP_STOPPED, FOLLOWUP_OPEN)
+RESULT_IMPROVED = "improved"
+RESULT_WORSE = "worse"
+RESULT_NO_CLEAR_CHANGE = "no_clear_change"
+DECISION_DECLINED = "declined"
+DECISION_PR = "pr"
+
+
+@dataclass
+class StoredFinding:
+    rank: int
+    rolname: str
+    queryid: str
+    label: str
+    rule: str
+    tables: list[str]
+    candidate_index: str | None
+    share_pct: float
+    calls_per_day: float
+    mean_ms: float
+    blocks_per_call: float
+    rows_per_call: float
+
+
+@dataclass
+class StoredWrite:
+    rolname: str
+    queryid: str
+    target: str
+    calls: int
+    total_exec_time: float
+    days: float
+
+    @property
+    def mean_ms(self) -> float:
+        return self.total_exec_time / self.calls if self.calls else 0.0
+
+
+@dataclass
+class StoredIndex:
+    """A valid index of the reviewed database, reduced to what the equivalence check compares. `predicate` is
+    normalised (`normalize_predicate`): an empty string for a full index."""
+    schema: str
+    table: str
+    name: str
+    method: str
+    columns: list[str]
+    predicate: str
+    has_expressions: bool
+    opclasses: list[str]
+
+
+@dataclass
+class StoredReview:
+    """`indexes` is None for a review stored before index lists were kept."""
+    id: int
+    source_key: str
+    generated_at: datetime
+    period_start: datetime
+    period_end: datetime
+    findings: list[StoredFinding] = field(default_factory=list)
+    writes: list[StoredWrite] = field(default_factory=list)
+    indexes: list[StoredIndex] | None = None
+
+
+@dataclass
+class Decision:
+    kind: str
+    reason: str = ""
+    pr_url: str = ""
+    decided_at: datetime | None = None
+
+
+@dataclass
+class PerCall:
+    mean_ms: float
+    blocks_per_call: float
+
+
+@dataclass
+class WriteCost:
+    table: str
+    statements: int
+    before_ms_per_day: float
+    after_ms_per_day: float
+    before_mean_ms: float
+    after_mean_ms: float
+
+
+@dataclass
+class Followup:
+    label: str
+    queryid: str
+    rolname: str
+    previous_rank: int
+    previous_review_at: datetime
+    status: str
+    tables: list[str] = field(default_factory=list)
+    index: str | None = None
+    decision: Decision | None = None
+    result: str | None = None
+    before: PerCall | None = None
+    after: PerCall | None = None
+    writes: WriteCost | None = None
+    writes_slower: bool = False
+    read_ms_saved_per_day: float | None = None
+    write_ms_added_per_day: float | None = None
+    revert_sql: str | None = None
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def revert_suggested(self) -> bool:
+        return self.revert_sql is not None
+
+
 @dataclass
 class Delivery:
     posted: bool = False
@@ -439,6 +559,8 @@ class Review:
     inactive: list[InactiveStatement] = field(default_factory=list)
     inactive_unchecked: bool = False
     trial: TrialSummary | None = None
+    previous_review: StoredReview | None = None
+    followups: list[Followup] = field(default_factory=list)
     delivery: Delivery = field(default_factory=Delivery)
 
     @property

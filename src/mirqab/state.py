@@ -1,9 +1,23 @@
+from __future__ import annotations
+
+import json
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from mirqab.models import Period, PeriodStatement, Snapshot, StatementStat
+from mirqab.models import (
+    Decision,
+    Period,
+    PeriodStatement,
+    Review,
+    Snapshot,
+    StatementStat,
+    StoredFinding,
+    StoredIndex,
+    StoredReview,
+    StoredWrite,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -27,6 +41,53 @@ CREATE TABLE IF NOT EXISTS snapshot_statements (
     stats_since TEXT,
     query TEXT,
     PRIMARY KEY (snapshot_id, rolname, queryid)
+);
+CREATE TABLE IF NOT EXISTS reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_key TEXT NOT NULL,
+    generated_at TEXT NOT NULL,
+    period_start TEXT NOT NULL,
+    period_end TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS reviews_source_generated ON reviews (source_key, generated_at);
+CREATE TABLE IF NOT EXISTS review_findings (
+    review_id INTEGER NOT NULL REFERENCES reviews (id) ON DELETE CASCADE,
+    rank INTEGER NOT NULL,
+    rolname TEXT NOT NULL,
+    queryid TEXT NOT NULL,
+    label TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    tables TEXT NOT NULL,
+    candidate_index TEXT,
+    share_pct REAL NOT NULL,
+    calls_per_day REAL NOT NULL,
+    mean_ms REAL NOT NULL,
+    blocks_per_call REAL NOT NULL,
+    rows_per_call REAL NOT NULL,
+    PRIMARY KEY (review_id, rank)
+);
+CREATE TABLE IF NOT EXISTS review_writes (
+    review_id INTEGER NOT NULL REFERENCES reviews (id) ON DELETE CASCADE,
+    rolname TEXT NOT NULL,
+    queryid TEXT NOT NULL,
+    target TEXT NOT NULL,
+    calls INTEGER NOT NULL,
+    total_exec_time REAL NOT NULL,
+    days REAL NOT NULL,
+    PRIMARY KEY (review_id, rolname, queryid)
+);
+CREATE TABLE IF NOT EXISTS review_indexes (
+    review_id INTEGER PRIMARY KEY REFERENCES reviews (id) ON DELETE CASCADE,
+    indexes TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS decisions (
+    source_key TEXT NOT NULL,
+    queryid TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    pr_url TEXT NOT NULL,
+    decided_at TEXT NOT NULL,
+    PRIMARY KEY (source_key, queryid)
 );
 """
 
@@ -92,6 +153,117 @@ class StateStore:
         statements = [StatementStat(*r[:9], stats_since=_dt(r[9])) for r in rows]
         return Snapshot(taken_at=_dt(head[1]), stats_reset=_dt(head[2]), statements=statements,
                         source_key=head[0], server_version=head[3] or 0, id=snapshot_id)
+
+    def save_review(self, source_key: str, review: Review, writes: list[StoredWrite],
+                    indexes: list[StoredIndex]) -> int:
+        findings = [StoredFinding(f.rank, f.statement.rolname, f.statement.queryid, f.label, f.diagnosis,
+                                  list(f.tables), f.candidate_index, f.share_pct, f.statement.calls_per_day,
+                                  f.statement.mean_ms, f.statement.blocks_per_call, f.statement.rows_per_call)
+                    for f in review.findings]
+        return self.add_review(StoredReview(0, source_key, review.generated_at, review.period.start,
+                                            review.period.end, findings, writes, indexes))
+
+    def add_review(self, review: StoredReview) -> int:
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO reviews (source_key, generated_at, period_start, period_end) VALUES (?, ?, ?, ?)",
+                (review.source_key, _iso(review.generated_at), _iso(review.period_start), _iso(review.period_end)),
+            )
+            review.id = cur.lastrowid
+            self.conn.executemany(
+                "INSERT INTO review_findings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [(review.id, f.rank, f.rolname, f.queryid, f.label, f.rule, json.dumps(f.tables), f.candidate_index,
+                  f.share_pct, f.calls_per_day, f.mean_ms, f.blocks_per_call, f.rows_per_call)
+                 for f in review.findings],
+            )
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO review_writes VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [(review.id, w.rolname, w.queryid, w.target, w.calls, w.total_exec_time, w.days)
+                 for w in review.writes],
+            )
+            if review.indexes is not None:
+                self.conn.execute("INSERT INTO review_indexes VALUES (?, ?)",
+                                  (review.id, json.dumps([vars(ix) for ix in review.indexes])))
+        return review.id
+
+    def reviews(self, source_key: str | None = None) -> list[StoredReview]:
+        """Stored reviews without their findings, oldest first."""
+        where, args = ("WHERE source_key = ?", (source_key,)) if source_key is not None else ("", ())
+        rows = self.conn.execute(
+            f"SELECT id, source_key, generated_at, period_start, period_end FROM reviews {where} ORDER BY id", args,
+        ).fetchall()
+        out = [StoredReview(r[0], r[1], _dt(r[2]), _dt(r[3]), _dt(r[4])) for r in rows]
+        out.sort(key=lambda r: (r.generated_at, r.id))
+        return out
+
+    def load_review(self, review_id: int) -> StoredReview:
+        head = self.conn.execute(
+            "SELECT id, source_key, generated_at, period_start, period_end FROM reviews WHERE id = ?", (review_id,),
+        ).fetchone()
+        review = StoredReview(head[0], head[1], _dt(head[2]), _dt(head[3]), _dt(head[4]))
+        rows = self.conn.execute(
+            "SELECT rank, rolname, queryid, label, rule, tables, candidate_index, share_pct, calls_per_day, mean_ms, "
+            "blocks_per_call, rows_per_call FROM review_findings WHERE review_id = ? ORDER BY rank", (review_id,),
+        ).fetchall()
+        review.findings = [StoredFinding(*r[:5], json.loads(r[5]), *r[6:]) for r in rows]
+        rows = self.conn.execute(
+            "SELECT rolname, queryid, target, calls, total_exec_time, days FROM review_writes WHERE review_id = ?",
+            (review_id,),
+        ).fetchall()
+        review.writes = [StoredWrite(*r) for r in rows]
+        row = self.conn.execute("SELECT indexes FROM review_indexes WHERE review_id = ?", (review_id,)).fetchone()
+        review.indexes = None if row is None else [StoredIndex(**ix) for ix in json.loads(row[0])]
+        return review
+
+    def latest_review(self, source_key: str | None = None) -> StoredReview | None:
+        stored = self.reviews(source_key)
+        return self.load_review(stored[-1].id) if stored else None
+
+    def find_finding(self, source_name: str, finding: str) -> tuple[StoredReview, StoredFinding] | None:
+        """A finding of the reviews of one source (`source_key` is `<source name>#<database>`): a rank in its latest
+        review, or else the most recent finding with that queryid."""
+        stored = [r for r in self.reviews() if r.source_key.startswith(source_name + "#")]
+        if not stored:
+            return None
+        if finding.isdigit():
+            latest = self.load_review(stored[-1].id)
+            for f in latest.findings:
+                if f.rank == int(finding):
+                    return latest, f
+        for meta in reversed(stored):
+            review = self.load_review(meta.id)
+            for f in review.findings:
+                if f.queryid == finding:
+                    return review, f
+        return None
+
+    def decisions(self, source_key: str) -> dict[str, Decision]:
+        rows = self.conn.execute(
+            "SELECT queryid, kind, reason, pr_url, decided_at FROM decisions WHERE source_key = ?", (source_key,),
+        ).fetchall()
+        return {r[0]: Decision(r[1], r[2], r[3], _dt(r[4])) for r in rows}
+
+    def set_decision(self, source_key: str, queryid: str, decision: Decision) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO decisions VALUES (?, ?, ?, ?, ?, ?)",
+                (source_key, queryid, decision.kind, decision.reason, decision.pr_url,
+                 _iso(decision.decided_at or datetime.now(UTC))),
+            )
+
+    def clear_decision(self, source_key: str, queryid: str) -> bool:
+        with self.conn:
+            cur = self.conn.execute("DELETE FROM decisions WHERE source_key = ? AND queryid = ?",
+                                    (source_key, queryid))
+        return cur.rowcount > 0
+
+
+def pick_previous_review(candidates: list[StoredReview], period_start: datetime, now: datetime,
+                         tolerance: timedelta) -> StoredReview | None:
+    """The latest stored review made no later than the start of the current period (plus `tolerance`), so its
+    numbers and the current period's do not overlap."""
+    usable = [r for r in candidates if r.generated_at <= period_start + tolerance and r.generated_at < now]
+    return max(usable, key=lambda r: (r.generated_at, r.id), default=None)
 
 
 def pick_baseline(candidates: list[SnapshotMeta], now: datetime, period_days: float,

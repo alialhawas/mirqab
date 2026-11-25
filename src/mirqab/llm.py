@@ -5,7 +5,7 @@ import httpx
 
 from mirqab import fmt
 from mirqab.config import Config
-from mirqab.models import Explanation, Finding, LlmExplanations, Review, StatementRef, TrialResult
+from mirqab.models import Explanation, Finding, Followup, LlmExplanations, Review, StatementRef, TrialResult
 
 DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
@@ -34,7 +34,9 @@ no Markdown.
 - Each field is one short paragraph of 1 to 3 sentences.
 
 Answer with JSON only:
-- overview: 2 or 3 sentences for the top of the report about where database time goes.
+- overview: 2 or 3 sentences for the top of the report about where database time goes. When the evidence has \
+since_last_review, one of them may say what happened to the previous review's findings (applied, declined, \
+improved, worse, a revert suggested), using only those numbers.
 - findings: one entry per finding, using the finding's id from the evidence:
   - what_it_does: what the statement does for the application.
   - why_slow: why it costs time, based on the diagnosis and the numbers.
@@ -141,10 +143,33 @@ def trial_evidence(t: TrialResult) -> dict:
     return item
 
 
+def followup_evidence(fu: Followup) -> dict:
+    def per_call(p) -> dict | None:
+        return None if p is None else {"mean_ms": _round(p.mean_ms, 2), "blocks_per_call": _round(p.blocks_per_call)}
+
+    d = fu.decision
+    return {
+        "statement": fu.label,
+        "previous_finding": fu.previous_rank,
+        "status": fu.status,
+        "existing_index": fu.index,
+        "decision": None if d is None else ("declined: " + d.reason if d.reason else "pull request in progress"),
+        "result": fu.result,
+        "per_call_before": per_call(fu.before),
+        "per_call_after": per_call(fu.after),
+        "writes_on_table_slower": fu.writes_slower,
+        "read_ms_saved_per_day": _round(fu.read_ms_saved_per_day) if fu.read_ms_saved_per_day is not None else None,
+        "write_ms_added_per_day": (_round(fu.write_ms_added_per_day) if fu.write_ms_added_per_day is not None
+                                   else None),
+        "revert_suggested": fu.revert_suggested,
+        "notes": list(fu.notes),
+    }
+
+
 def evidence(review: Review) -> dict:
     p = review.period
     h = review.hygiene
-    return {
+    out = {
         "database": review.database,
         "postgres_version": review.server_version,
         "period": None if p is None else {"days": _round(p.days), "start": fmt.day(p.start), "end": fmt.day(p.end),
@@ -158,6 +183,9 @@ def evidence(review: Review) -> dict:
                           "foreign_keys_without_index": len(h.fk_missing)},
         "findings": [finding_evidence(f) for f in review.findings[:MAX_FINDINGS]],
     }
+    if review.followups:
+        out["since_last_review"] = [followup_evidence(fu) for fu in review.followups]
+    return out
 
 
 def user_message(review: Review) -> str:

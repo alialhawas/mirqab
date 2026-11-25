@@ -30,13 +30,13 @@ from mirqab.config import (
     save_config,
     to_toml,
 )
-from mirqab.models import Review
+from mirqab.models import DECISION_DECLINED, DECISION_PR, Decision, Review
 from mirqab.pipeline import source_key, take_snapshot
 from mirqab.readonly import ReadOnlyReport
 from mirqab.report_markdown import write_markdown
 from mirqab.report_slack import SlackReport
 from mirqab.slack import BotTransport, SlackError, WebhookTransport, check_token, create_app_url
-from mirqab.sources import make_source
+from mirqab.sources import make_source, source_name
 from mirqab.sources.base import Source, SourceError
 from mirqab.sources.postgres import build_dsn
 from mirqab.state import StateStore
@@ -285,7 +285,8 @@ def _run(dry_run: bool, period_days: int | None, output: Path | None, no_slack: 
     with _source(cfg) as source:
         try:
             review = api.run_review(cfg, state_path=state or default_state_path(), period_days=period_days,
-                                    trial=requested, llm=not no_llm, progress=progress, source=source)
+                                    trial=requested, llm=not no_llm, progress=progress, source=source,
+                                    remember=not dry_run)
         except api.ReadOnlyError as exc:
             _print_guidance(exc.report, cfg)
             _fail(str(exc), cfg)
@@ -331,6 +332,52 @@ def _print_dry_run(report: SlackReport, cfg: Config, path: Path, say) -> None:
         say(f"----- Slack message {i + 1} of {len(messages)} ({label}, {len(text)} chars) -----")
         say(text)
     say(f"----- end of dry run; nothing was sent. Report: {path} -----")
+
+
+@app.command()
+def decide(
+    finding: Annotated[str, typer.Argument(
+        help="The finding's rank in the latest stored review of the configured database, or its queryid.")],
+    declined: Annotated[str | None, typer.Option("--declined", help="It will not be changed; give the reason.")]
+    = None,
+    pr: Annotated[str | None, typer.Option("--pr", help="URL of the pull request that makes the change.")] = None,
+    clear: Annotated[bool, typer.Option("--clear", help="Remove the recorded decision.")] = False,
+    config: ConfigOpt = None,
+    state: StateOpt = None,
+) -> None:
+    """Record what was decided about a finding; later reviews report it under "Since the last review"."""
+    if sum((declined is not None, pr is not None, clear)) != 1:
+        _fail("give exactly one of --declined \"reason\", --pr <url> or --clear", code=2)
+    if (declined is not None and not declined.strip()) or (pr is not None and not pr.strip()):
+        _fail("--declined needs a reason and --pr a pull request URL", code=2)
+    cfg = _load(config)
+    try:
+        name = source_name(cfg)
+    except ConfigError as exc:
+        _fail(str(exc), cfg)
+    store = _store(state)
+    try:
+        found = store.find_finding(name, finding)
+        if found is None:
+            _fail(f"no stored review of {name} has finding {finding}. Reviews are stored by `mirqab run` (not by a "
+                  "dry run); use a rank from the latest review or a queryid.", cfg)
+        stored, f = found
+        where = (f"finding {f.rank} of the review of {fmt.day(stored.generated_at)} ({f.label}, queryid {f.queryid}, "
+                 f"database {stored.source_key.rsplit('#', 1)[-1]})")
+        if clear:
+            if store.clear_decision(stored.source_key, f.queryid):
+                typer.echo(f"Cleared the decision for {where}.")
+            else:
+                typer.echo(f"No decision was recorded for {where}.")
+            return
+        decision = (Decision(DECISION_DECLINED, reason=declined.strip()) if declined is not None
+                    else Decision(DECISION_PR, pr_url=pr.strip()))
+        store.set_decision(stored.source_key, f.queryid, decision)
+    finally:
+        store.close()
+    what = (f"declined ({decision.reason})" if decision.kind == DECISION_DECLINED
+            else f"change in progress ({decision.pr_url})")
+    typer.echo(f"Recorded for {where}: {what}. It applies to later reviews until `mirqab decide {f.queryid} --clear`.")
 
 
 @app.command()

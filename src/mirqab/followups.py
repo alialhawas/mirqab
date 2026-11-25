@@ -1,0 +1,219 @@
+"""Since the last review: what happened in production to the previous review's findings."""
+
+from datetime import timedelta
+
+from mirqab.analyze.indexmatch import CandidateParts, normalize_predicate, same_normalized_shape, split_candidate
+from mirqab.analyze.sqltext import WRITE_KINDS, analyze_sql, bare_name
+from mirqab.collect import ident
+from mirqab.models import (
+    DECISION_DECLINED,
+    DECISION_PR,
+    FOLLOWUP_APPLIED,
+    FOLLOWUP_DECLINED,
+    FOLLOWUP_IN_PROGRESS,
+    FOLLOWUP_OPEN,
+    FOLLOWUP_STOPPED,
+    RESULT_IMPROVED,
+    RESULT_NO_CLEAR_CHANGE,
+    RESULT_WORSE,
+    Decision,
+    Followup,
+    IndexInfo,
+    PerCall,
+    PeriodStatement,
+    StoredFinding,
+    StoredIndex,
+    StoredReview,
+    StoredWrite,
+    WriteCost,
+)
+from mirqab.sources.base import UnsafeQueryError
+
+PREVIOUS_REVIEW_TOLERANCE = timedelta(days=1)
+IMPROVED_FALL = 0.5
+WORSE_RISE = 0.25
+WORSE_MIN_MS = 1.0
+WORSE_MIN_BLOCKS = 100.0
+WRITES_SLOWER_RISE = 0.25
+WRITES_SLOWER_MIN_MS_PER_DAY = 60_000.0
+REVERT_PR_NOTE = "If this index came from a pull request, revert that pull request instead."
+NON_DEFAULT_OPCLASS_SUFFIX = "_pattern_ops"
+EXISTED_NOTE = "an equivalent index ({name}) already existed at the previous review"
+UNKNOWN_IF_NEW_NOTE = ("the previous review was stored before Mirqab kept index lists, so it cannot tell whether "
+                       "this index is new")
+
+
+def write_statements(statements: list[PeriodStatement],
+                     inactive: frozenset[tuple[str, str]] = frozenset()) -> list[StoredWrite]:
+    """The reviewed statements that write to a table, with their numbers for the period."""
+    out = []
+    for s in statements:
+        if s.calls <= 0 or (s.rolname, s.queryid) in inactive:
+            continue
+        info = analyze_sql(s.query)
+        if info.kind in WRITE_KINDS and info.target:
+            out.append(StoredWrite(s.rolname, s.queryid, info.target, s.calls, s.total_exec_time, s.days))
+    return out
+
+
+def _fell(before: float, after: float) -> bool:
+    return before > 0 and after <= before * (1 - IMPROVED_FALL)
+
+
+def _rose(before: float, after: float) -> bool:
+    return after > before and after >= before * (1 + WORSE_RISE)
+
+
+def worse_metrics(before: PerCall, after: PerCall) -> tuple[bool, bool]:
+    """Whether blocks per call and time per call each rose enough to count as worse."""
+    blocks = _rose(before.blocks_per_call, after.blocks_per_call) \
+        and after.blocks_per_call - before.blocks_per_call >= WORSE_MIN_BLOCKS
+    ms = _rose(before.mean_ms, after.mean_ms) and after.mean_ms - before.mean_ms >= WORSE_MIN_MS
+    return blocks, ms
+
+
+def verdict(before: PerCall, after: PerCall) -> str:
+    """improved: blocks or time per call fall by half and neither rises by a quarter. worse: blocks or time per call
+    rise by a quarter and by at least WORSE_MIN_BLOCKS blocks or WORSE_MIN_MS ms."""
+    ms_rose = _rose(before.mean_ms, after.mean_ms)
+    blocks_rose = _rose(before.blocks_per_call, after.blocks_per_call)
+    if (_fell(before.mean_ms, after.mean_ms) or _fell(before.blocks_per_call, after.blocks_per_call)) \
+            and not ms_rose and not blocks_rose:
+        return RESULT_IMPROVED
+    if any(worse_metrics(before, after)):
+        return RESULT_WORSE
+    return RESULT_NO_CLEAR_CHANGE
+
+
+def stored_indexes(indexes: list[IndexInfo]) -> list[StoredIndex]:
+    """The valid indexes, reduced to what `equivalent_index` compares; a condition that cannot be parsed never
+    matches, so its index is left out."""
+    out = []
+    for ix in indexes:
+        predicate = normalize_predicate(ix.predicate)
+        if ix.is_valid and predicate is not None:
+            out.append(StoredIndex(ix.schema, ix.table_name, ix.name, ix.method, list(ix.columns), predicate,
+                                   ix.has_expressions, list(ix.opclasses)))
+    return out
+
+
+def equivalent_index(indexes: list[StoredIndex], candidate: CandidateParts) -> StoredIndex | None:
+    """An index with the candidate's table, method, key columns and condition. The collected index list names
+    operator classes without saying which are the default, so only the common non-default btree classes
+    (text_pattern_ops and the like) are told apart."""
+    schema = candidate.schema or "public"
+    wanted = normalize_predicate(candidate.predicate)
+    for ix in indexes:
+        if ix.table != candidate.table or ix.schema != schema:
+            continue
+        if any(op.endswith(NON_DEFAULT_OPCLASS_SUFFIX) for op in ix.opclasses):
+            continue
+        if same_normalized_shape(ix.method, ix.has_expressions, ix.columns, ix.predicate, candidate.columns, wanted):
+            return ix
+    return None
+
+
+def revert_sql(ix: StoredIndex) -> str:
+    return f"DROP INDEX CONCURRENTLY IF EXISTS {ident(ix.schema)}.{ident(ix.name)};"
+
+
+def _writes_to(target: str, candidate: CandidateParts) -> bool:
+    if bare_name(target) != candidate.table:
+        return False
+    return "." not in target or target.rsplit(".", 1)[0] == (candidate.schema or "public")
+
+
+def write_cost(previous: list[StoredWrite], current: list[StoredWrite], candidate: CandidateParts,
+               exclude: tuple[str, str]) -> WriteCost | None:
+    """The other write statements on the candidate's table that ran in both periods. Their time per day is weighted
+    by the previous period's calls per day, so more traffic alone does not count as slower writes."""
+    def on_table(writes: list[StoredWrite]) -> dict[tuple[str, str], StoredWrite]:
+        return {(w.rolname, w.queryid): w for w in writes
+                if (w.rolname, w.queryid) != exclude and w.calls > 0 and _writes_to(w.target, candidate)}
+
+    before, after = on_table(previous), on_table(current)
+    common = [key for key in before if key in after]
+    if not common:
+        return None
+    rates = {key: before[key].calls / before[key].days if before[key].days > 0 else float(before[key].calls)
+             for key in common}
+    calls_per_day = sum(rates.values())
+    before_ms = sum(before[key].mean_ms * rates[key] for key in common)
+    after_ms = sum(after[key].mean_ms * rates[key] for key in common)
+    table = f"{candidate.schema}.{candidate.table}" if candidate.schema else candidate.table
+    return WriteCost(table, len(common), before_ms, after_ms,
+                     before_ms / calls_per_day if calls_per_day else 0.0,
+                     after_ms / calls_per_day if calls_per_day else 0.0)
+
+
+def writes_slower(cost: WriteCost | None) -> bool:
+    if cost is None:
+        return False
+    rise = cost.after_ms_per_day - cost.before_ms_per_day
+    return (cost.after_ms_per_day >= cost.before_ms_per_day * (1 + WRITES_SLOWER_RISE)
+            and rise >= WRITES_SLOWER_MIN_MS_PER_DAY)
+
+
+def _candidate(f: StoredFinding) -> CandidateParts | None:
+    if not f.candidate_index:
+        return None
+    try:
+        return split_candidate(f.candidate_index)
+    except UnsafeQueryError:
+        return None
+
+
+def revert_suggested(fu: Followup) -> bool:
+    """For an applied index: the statement got worse, or the writes on its table got slower by more time per day
+    than the statement's reads saved."""
+    if fu.result == RESULT_WORSE:
+        return True
+    return (fu.writes_slower and fu.read_ms_saved_per_day is not None and fu.write_ms_added_per_day is not None
+            and fu.write_ms_added_per_day > fu.read_ms_saved_per_day)
+
+
+def follow_up(previous: StoredReview, decisions: dict[str, Decision], statements: list[PeriodStatement],
+              inactive: frozenset[tuple[str, str]], indexes: list[StoredIndex],
+              writes: list[StoredWrite]) -> list[Followup]:
+    by_key = {(s.rolname, s.queryid): s for s in statements}
+    out = []
+    for f in previous.findings:
+        key = (f.rolname, f.queryid)
+        current = by_key.get(key)
+        running = current is not None and current.calls > 0 and key not in inactive
+        decision = decisions.get(f.queryid)
+        item = Followup(label=f.label, queryid=f.queryid, rolname=f.rolname, previous_rank=f.rank,
+                        previous_review_at=previous.generated_at, status=FOLLOWUP_OPEN, tables=list(f.tables),
+                        decision=decision, before=PerCall(f.mean_ms, f.blocks_per_call))
+        if running:
+            item.after = PerCall(current.mean_ms, current.blocks_per_call)
+            item.result = verdict(item.before, item.after)
+        candidate = _candidate(f)
+        ix = equivalent_index(indexes, candidate) if candidate is not None else None
+        earlier = None
+        if ix is not None and previous.indexes is not None:
+            earlier = equivalent_index(previous.indexes, candidate)
+        if earlier is not None:
+            item.notes.append(EXISTED_NOTE.format(name=earlier.name))
+        elif ix is not None:
+            item.status, item.index = FOLLOWUP_APPLIED, ix.name
+            if previous.indexes is None:
+                item.notes.append(UNKNOWN_IF_NEW_NOTE)
+            item.writes = write_cost(previous.writes, writes, candidate, key)
+            item.writes_slower = writes_slower(item.writes)
+            if item.writes is not None:
+                item.write_ms_added_per_day = item.writes.after_ms_per_day - item.writes.before_ms_per_day
+            if running:
+                item.read_ms_saved_per_day = (item.before.mean_ms - item.after.mean_ms) * current.calls_per_day
+                if revert_suggested(item):
+                    item.revert_sql = revert_sql(ix)
+            out.append(item)
+            continue
+        if decision is not None and decision.kind == DECISION_DECLINED:
+            item.status = FOLLOWUP_DECLINED
+        elif decision is not None and decision.kind == DECISION_PR:
+            item.status = FOLLOWUP_IN_PROGRESS
+        elif not running:
+            item.status = FOLLOWUP_STOPPED
+        out.append(item)
+    return out

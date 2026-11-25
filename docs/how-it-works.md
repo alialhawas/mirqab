@@ -83,6 +83,94 @@ read it (their plans may change). The benefit is bounded by the statement's shar
 **Candidates are not verified. Test them on a copy of the database before applying.** The
 [staging trial](staging-trial.md) does the first part of that test for you.
 
+## Since the last review
+
+Each review also reports what happened in production to the findings of the previous review.
+
+**What is stored.** Every `mirqab run` that is not a `--dry-run` stores the review in `state.db`. It stores:
+
+- the database it reviewed, when the review was made, and the period it covered;
+- each finding: rank, `queryid`, role, label, diagnosis, tables, the exact candidate index text, share of time,
+  calls per day, and mean time, blocks and rows per call;
+- the reviewed statements that write to a table: role, `queryid`, target table, calls, total time and days;
+- the reviewed database's valid indexes: schema, table, name, access method, key columns, operator classes, whether
+  it has expressions, and its partial-index condition in normalised form.
+
+The write statements are kept because the index applied later is not known yet. They let the next review measure
+what that index costs the writes. The index list tells the next review which indexes are new. Statement text and table
+rows are not stored. A dry run stores nothing, so it never
+becomes the "previous review". A review that stops early (for example, `pg_stat_statements` is missing) is not
+stored either.
+
+**The previous review** is the latest stored review of the same database made no later than one day after the
+current period starts. A review made inside the current period is skipped, so its numbers do not overlap this one's.
+With no previous review, the section is left out.
+
+**Decisions.** `mirqab decide` records what was decided about a finding of the configured database, and the record
+applies to every later review until it is cleared. A rank refers to the latest stored review of the database in the
+current config (found from the config, without connecting):
+
+```bash
+mirqab decide 3 --declined "cached in the application instead"   # rank in the latest stored review
+mirqab decide 4011225593 --pr https://github.com/acme/shop/pull/812  # or the queryid
+mirqab decide 4011225593 --clear
+```
+
+**Status** of each previous finding, checked in this order:
+
+| Status | When |
+|---|---|
+| `applied` | an index equivalent to the candidate exists now and did not at the previous review (the index is named) |
+| `declined` | a decision says it will not be changed (the reason is shown) |
+| `in_progress` | a decision names a pull request and the index is not there yet |
+| `stopped` | the statement no longer runs, or is listed under "No longer running". If it was rewritten, the new statement has a new `queryid` and cannot be matched automatically |
+| `open` | none of the above |
+
+When an equivalent index already existed at the previous review, the finding is not `applied`: it gets one of the
+other statuses and the note "an equivalent index (<name>) already existed at the previous review". A previous review
+stored before Mirqab kept index lists cannot show this, so the finding is `applied` with a note that Mirqab cannot tell
+whether the index is new.
+
+"Equivalent" uses the same test as the [staging trial](staging-trial.md#an-equivalent-index-already-exists): btree,
+same key columns in the same order, no expressions, and the same partial-index condition. It is checked against the
+index list every review already collects, so no extra query runs. That list does not say which operator classes are
+the default, so Mirqab only rules out the `*_pattern_ops` classes.
+
+**Result** compares the statement's per-call numbers in the previous review's period with this one. These are
+production numbers from `pg_stat_statements`:
+
+- `improved`: blocks per call or mean time falls by at least 50%, and neither rises by 25% or more;
+- `worse`: blocks per call rises by at least 25% and by at least 100 blocks, or mean time rises by at least 25% and
+  by at least 1 ms;
+- `no_clear_change`: anything else.
+
+A stopped statement has no result.
+
+**Write cost** (only for `applied`): Mirqab takes the other reviewed `INSERT`, `UPDATE` and `DELETE` statements on
+the indexed table that ran in both periods. It adds up their time per day at the earlier period's call rates, so more
+traffic alone does not count. The writes are flagged slower when that total rises by at least 25% and by at least one
+minute a day.
+
+**Net effect** (only for `applied`, while the statement still runs): the read time saved per day is the fall in
+mean time per call multiplied by the statement's calls per day in this period. The write time added per day is the
+rise in the writes' time per day above. The report shows both and the difference ("net: X saved per day").
+
+**Revert.** Mirqab suggests a revert for an `applied` index when the result is `worse`, or when the writes are slower
+and the write time added per day is greater than the read time saved per day. Writes that are slower but cost less
+than the reads saved are reported with the net figure and no revert. When a revert is suggested, the report prints:
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS "public"."orders_customer_id_idx";
+```
+
+It also adds "If this index came from a pull request, revert that pull request instead.", followed by the recorded
+pull request when there is one. **Mirqab never runs this statement**: it still never writes to the reviewed
+database.
+
+The Slack summary has a short "Since the last review" block. Reverts come first, then applied indexes, then
+statements that got worse, with up to three lines and "+N more in the thread". The thread reply, the Markdown report
+and `followups` in the [JSON output](json-and-library.md) have the full detail.
+
 ## Getting endpoint names in the report
 
 If a statement's text carries a leading or trailing SQL comment, the report shows it as the caller

@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
 from mirqab import collect, fmt
+from mirqab import followups as F
 from mirqab.analyze import indexes as hygiene_rules
 from mirqab.analyze import statements as S
 from mirqab.analyze.plans import build_tree, plan_shape
@@ -8,7 +9,7 @@ from mirqab.analyze.sqltext import analyze_sql
 from mirqab.config import Config, ReviewSettings
 from mirqab.models import InactiveStatement, IndexInfo, Review, ServerInfo, Snapshot, StatementStat, TableFact
 from mirqab.sources.base import Source, SourceError
-from mirqab.state import StateStore, compute_period, pick_baseline, pick_previous
+from mirqab.state import StateStore, compute_period, pick_baseline, pick_previous, pick_previous_review
 
 PSS_HELP = ("pg_stat_statements is not installed in this database. Enable it: add pg_stat_statements to "
             "shared_preload_libraries (managed services: the parameter group / server flags), restart, "
@@ -29,7 +30,8 @@ def source_key(source: Source, info: ServerInfo) -> str:
 
 
 def build_review(source: Source, cfg: Config, store: StateStore, *, period_days: int | None = None,
-                 now: datetime | None = None) -> Review:
+                 now: datetime | None = None, remember: bool = True) -> Review:
+    """remember: store the review's findings so the next review can follow them up (off for a dry run)."""
     settings: ReviewSettings = cfg.review
     period_days = period_days or settings.period_days
     info = collect.server_info(source)
@@ -153,6 +155,16 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
                             "see each finding for the reason.")
     review.hygiene = hygiene_rules.build_hygiene(index_list, table_list, fk_list, settings,
                                                  review.generated_at, info.has_last_idx_scan, referenced)
+    writes = F.write_statements(scope.statements, scope.inactive)
+    indexes = F.stored_indexes(index_list)
+    previous = pick_previous_review(store.reviews(snap.source_key), period.start, review.generated_at,
+                                    F.PREVIOUS_REVIEW_TOLERANCE)
+    if previous is not None:
+        review.previous_review = store.load_review(previous.id)
+        review.followups = F.follow_up(review.previous_review, store.decisions(snap.source_key), period.statements,
+                                       frozenset(expected), indexes, writes)
+    if remember:
+        store.save_review(snap.source_key, review, writes, indexes)
     return review
 
 

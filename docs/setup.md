@@ -22,7 +22,8 @@ mirqab schedule             # prints a crontab and a GitHub Actions workflow
 ```
 
 Other commands: `mirqab check` (connection, read-only access, privileges, Slack, LLM and staging trial settings),
-`mirqab snapshot` (store counters; run daily). Every command runs without prompts when the config
+`mirqab snapshot` (store counters; run daily), `mirqab decide <finding> --declined "reason" | --pr <url> | --clear`
+(record what was decided about a finding of the configured database; see [Since the last review](how-it-works.md#since-the-last-review)). Every command runs without prompts when the config
 file or the environment provides what it needs; `mirqab init --yes` accepts defaults.
 
 ## mirqab init
@@ -159,7 +160,10 @@ blocks per call, the diagnosis and Mirqab's own explanation, the plan shape, the
 the tables involved with row counts, sizes and existing index names and columns, plus the other
 reviewed statements that read or write the candidate's table, and, when a staging trial ran, its status and
 the before and after numbers (blocks and time per call, estimated cost), and the name of an equivalent index the
-trial database already has. For the database: its name, version,
+trial database already has. For each finding of the previous review: its label and rank, status, equivalent
+index name, recorded decision (the reason, not the pull request URL), result, per-call numbers before and after,
+whether writes got slower, the read time saved and write time added per day, notes, and whether a revert is
+suggested (not the statement itself). For the database: its name, version,
 the period, the number of findings and the index hygiene counts. Table rows are never sent.
 
 The answer is used only when it is valid JSON. Text for a finding is dropped, and Mirqab's built-in

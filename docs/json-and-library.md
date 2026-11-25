@@ -37,6 +37,7 @@ The document never holds secrets or the sample values used on the trial database
 | `findings[].trial` | `null`, or `status`, `sentence`, `reason`, `trial_rows`, `production_rows`, `build_ms`, `index_bytes`, `blocks_before`, `blocks_after`, `ms_before`, `ms_after`, `cost_before`, `cost_after`, `timed_out_before`, `timed_out_after`, `existing_index`, `existing_index_used`, `missing_samples`, `unanalyzed_tables`. With `already_present` only the `*_after` numbers are set: they describe the trial database as it is, with its existing index |
 | `inactive[]` | statements that stopped running: `label`, `share_pct`, `calls_per_day`, `expected_calls` |
 | `previous_reading` | the reading the inactive check compared with, or `null` |
+| `followups[]` | [since the last review](how-it-works.md#since-the-last-review); `[]` without a previous review: `label`, `queryid`, `previous_rank`, `previous_review_at`, `status` (`applied`, `declined`, `in_progress`, `stopped`, `open`), `index`, `decision` (`kind` `declined` or `pr`, `reason`, `pr_url`; or `null`), `result` (`improved`, `worse`, `no_clear_change`, or `null` when the statement stopped), `before` and `after` (`mean_ms`, `blocks_per_call`; `after` is `null` when stopped), `writes_slower`, `read_ms_saved_per_day` and `write_ms_added_per_day` (with `applied`; otherwise `null`), `revert_sql` (printed only; Mirqab never runs it), `notes` (strings, for example that an equivalent index already existed at the previous review) |
 | `hygiene` | `unused[]` (`index`, `table`, `schema`, `bytes`, `scans`, `last_scan`, `table_writes`), `duplicates[]` (`index`, `table`, `schema`, `bytes`, `scans`, `covered_by`), `invalid[]` (`index`, `table`, `schema`, `bytes`), `fk_missing[]` (`constraint`, `table`, `schema`, `columns`, `referenced_table`, `table_rows`) |
 | `other_users[]` | `role`, `share_pct`, `hours`, `slow_statements`, `heaviest[]` (`statement`, `calls`, `mean_ms`, `blocks_per_call`) |
 | `llm` | `model`, `overview`, or `null` |
@@ -66,4 +67,6 @@ mirqab.post_to_slack(review, config)                # returns the number of mess
 problems in `.report`) for a source that can change data. It raises `mirqab.ConfigError` for an incomplete
 configuration and `mirqab.SourceError` when the database cannot be read. `trial=None` runs the staging trial when
 it is configured, `True` asks for it, `False` turns it off. `render_slack(review)` returns the Slack messages
-without sending them. The package ships type hints (`py.typed`). `mirqab run` calls the same functions.
+without sending them. `run_review` stores the review for the next one's "Since the last review", as `mirqab run`
+does; pass `remember=False` to leave the state untouched, as `--dry-run` does. The package ships type hints
+(`py.typed`). `mirqab run` calls the same functions.

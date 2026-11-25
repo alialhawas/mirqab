@@ -20,6 +20,7 @@ from fakes import (
     demo_responses,
     demo_statements,
     existing_index_row,
+    remember_previous,
 )
 
 from mirqab import export, llm, trial
@@ -74,6 +75,7 @@ def _delivered(review: Review) -> Review:
 
 def full_review() -> Review:
     store = StateStore(":memory:")
+    remember_previous(store)
     build_review(_source(NOW), CONFIG, store)
     source = _source(NOW + timedelta(hours=2), frozenset({EVENTS_SORT}))
     review = build_review(source, CONFIG, store)

@@ -13,6 +13,10 @@ ADMIN_KEY_PROBLEM = ("The Metabase API key belongs to the Administrators group. 
                      "only run native queries on this database.")
 
 
+def metabase_name(base_url: str, database_id: int) -> str:
+    return f"metabase:{base_url.rstrip('/')}/db/{int(database_id)}"
+
+
 class MetabaseSource(Source):
     max_rows = METABASE_MAX_ROWS
     # Metabase's JDBC driver uses the extended protocol, so the server would treat $n as a bind parameter.
@@ -22,7 +26,7 @@ class MetabaseSource(Source):
                  transport: httpx.BaseTransport | None = None):
         self.base_url = base_url.rstrip("/")
         self.database_id = int(database_id)
-        self.name = f"metabase:{self.base_url}/db/{self.database_id}"
+        self.name = metabase_name(self.base_url, self.database_id)
         self._client = httpx.Client(
             base_url=self.base_url,
             headers={"x-api-key": api_key, "Content-Type": "application/json"},

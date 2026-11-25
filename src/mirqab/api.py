@@ -58,7 +58,7 @@ def check_read_only(source: Source) -> ReadOnlyReport:
 
 def run_review(config: Config, *, state_path: str | Path | None = None, period_days: int | None = None,
                trial: bool | None = None, llm: bool = True, progress: Progress | None = None,
-               source: Source | None = None) -> Review:
+               source: Source | None = None, remember: bool = True) -> Review:
     """Collect, analyse and explain one review. Nothing is posted.
 
     state_path: the snapshot database (default ~/.local/state/mirqab/state.db, or MIRQAB_STATE).
@@ -66,6 +66,8 @@ def run_review(config: Config, *, state_path: str | Path | None = None, period_d
     llm: False keeps the built-in explanations even when an LLM is configured.
     progress: receives one-line progress and warning messages.
     source: an open source to read instead of the configured one; the caller closes it.
+    remember: False keeps this review out of the history that the next review's "Since the last review" follows up
+    (`mirqab run --dry-run` passes False).
 
     Raises ConfigError for an incomplete config, SourceError when the database cannot be read and ReadOnlyError
     when the database role can change data.
@@ -73,14 +75,14 @@ def run_review(config: Config, *, state_path: str | Path | None = None, period_d
     if source is None:
         with make_source(config) as opened:
             return run_review(config, state_path=state_path, period_days=period_days, trial=trial, llm=llm,
-                              progress=progress, source=opened)
+                              progress=progress, source=opened, remember=remember)
     say = progress or (lambda message: None)
     report = check_read_only(source)
     if not report.ok:
         raise ReadOnlyError(report)
     store = StateStore(state_path if state_path is not None else default_state_path())
     try:
-        review = build_review(source, config, store, period_days=period_days)
+        review = build_review(source, config, store, period_days=period_days, remember=remember)
         _run_trials(review, config, source, trial, say)
     finally:
         store.close()

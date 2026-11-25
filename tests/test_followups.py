@@ -1,0 +1,677 @@
+import json
+import sqlite3
+from datetime import timedelta
+from pathlib import Path
+
+import jsonschema
+import pytest
+from client_fixtures import full_review
+from fakes import (
+    DAYS,
+    NOW,
+    ORDERS_PR,
+    PRESENCE_PR,
+    PREVIOUS_AT,
+    SOURCE_KEY,
+    demo_indexes,
+    demo_source,
+    index_row,
+    previous_indexes,
+    previous_review,
+    remember_previous,
+    stored_finding,
+)
+from typer.testing import CliRunner
+
+from mirqab import cli, export, fmt, llm
+from mirqab import followups as F
+from mirqab.analyze.indexmatch import split_candidate
+from mirqab.analyze.plans import candidate_index_sql
+from mirqab.collect import indexes as collect_indexes
+from mirqab.collect import server_info
+from mirqab.config import Config, ConfigError, save_config
+from mirqab.models import (
+    DECISION_DECLINED,
+    DECISION_PR,
+    FOLLOWUP_APPLIED,
+    FOLLOWUP_DECLINED,
+    FOLLOWUP_IN_PROGRESS,
+    FOLLOWUP_OPEN,
+    FOLLOWUP_STOPPED,
+    RESULT_IMPROVED,
+    RESULT_NO_CLEAR_CHANGE,
+    RESULT_WORSE,
+    Decision,
+    Followup,
+    PerCall,
+    StoredReview,
+    StoredWrite,
+)
+from mirqab.pipeline import build_review
+from mirqab.report_markdown import followup_bullets, render_markdown
+from mirqab.report_slack import MORE_IN_THREAD, SLACK_LIMIT, SUMMARY_TARGET, render_slack
+from mirqab.sources import source_name
+from mirqab.state import SCHEMA, StateStore, pick_previous_review
+
+CFG = Config(source_type="postgres", postgres_dsn="x")
+SCHEMA_DOC = json.loads((Path(__file__).resolve().parent.parent / "docs" / "review.schema.json").read_text())
+DSN = "postgresql://reader:hunter2hunter2@db.internal:5432/shop"
+
+
+def review_with_history(source=None, previous: StoredReview | None = None, decisions: dict | None = None):
+    store = StateStore(":memory:")
+    remember_previous(store, previous, decisions)
+    review = build_review(source or demo_source(), CFG, store)
+    return review, store
+
+
+def by_rank(review):
+    return {fu.previous_rank: fu for fu in review.followups}
+
+
+# --- storage --------------------------------------------------------------------------------------------------
+
+
+def test_review_round_trip(tmp_path):
+    store = StateStore(tmp_path / "state.db")
+    stored = previous_review()
+    review_id = store.add_review(stored)
+    loaded = store.load_review(review_id)
+    assert loaded.source_key == SOURCE_KEY and loaded.generated_at == PREVIOUS_AT
+    assert loaded.period_start == PREVIOUS_AT - timedelta(days=DAYS) and loaded.period_end == PREVIOUS_AT
+    assert loaded.findings == stored.findings
+    assert sorted(loaded.writes, key=lambda w: w.queryid) == stored.writes
+    assert loaded.indexes == stored.indexes and {ix.name for ix in loaded.indexes} == \
+        {ix.name for ix in previous_indexes()}
+    assert store.latest_review(SOURCE_KEY).id == review_id and store.latest_review("other") is None
+    assert store.find_finding("fake://demo", "106")[1].label == "GetCurrentUser"
+    assert store.find_finding("fake://demo", "999") is None and store.find_finding("fake://other", "106") is None
+    legacy = store.add_review(previous_review(indexes=None))
+    assert store.load_review(legacy).indexes is None
+    empty = store.add_review(previous_review(indexes=[]))
+    assert store.load_review(empty).indexes == []
+
+
+def test_every_review_stores_its_findings_and_reviewed_writes():
+    store = StateStore(":memory:")
+    review = build_review(demo_source(), CFG, store)
+    stored = store.latest_review(SOURCE_KEY)
+    assert stored.generated_at == review.generated_at and stored.period_start == review.period.start
+    assert [(f.rank, f.queryid, f.label, f.rule) for f in stored.findings] == \
+        [(f.rank, f.statement.queryid, f.label, f.diagnosis) for f in review.findings]
+    first = stored.findings[0]
+    assert first.candidate_index == review.findings[0].candidate_index
+    assert first.tables == ["CheckoutSessions"] and first.blocks_per_call == pytest.approx(507)
+    assert {(w.queryid, w.target) for w in stored.writes} == {("101", "CheckoutSessions"),
+                                                              ("107", "CheckoutSessions"), ("102", "Stages")}
+    assert stored.indexes == demo_indexes()
+    assert "IX_CheckoutSessions_ConnectionId" in {ix.name for ix in stored.indexes}
+    assert "orders_created_at_idx" not in {ix.name for ix in stored.indexes}
+    assert review.followups == [] and review.previous_review is None
+
+
+def test_remember_false_stores_nothing():
+    store = StateStore(":memory:")
+    build_review(demo_source(), CFG, store, remember=False)
+    assert store.reviews() == []
+
+
+def test_a_stopped_review_is_not_stored():
+    store = StateStore(":memory:")
+    source = demo_source()
+    source.responses["extension"] = []
+    assert build_review(source, CFG, store).stopped
+    assert store.reviews() == []
+
+
+def test_an_existing_state_db_gains_the_new_tables(tmp_path):
+    path = tmp_path / "state.db"
+    old = SCHEMA.split("CREATE TABLE IF NOT EXISTS reviews")[0]
+    conn = sqlite3.connect(path)
+    conn.executescript(old)
+    conn.execute("INSERT INTO snapshots (source_key, taken_at) VALUES ('k', '2026-11-01T00:00:00+00:00')")
+    conn.commit()
+    conn.close()
+    store = StateStore(path)
+    tables = {r[0] for r in store.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert {"reviews", "review_findings", "review_writes", "review_indexes", "decisions"} <= tables
+    assert [m.id for m in store.list("k")] == [1]
+    store.add_review(previous_review())
+    store.close()
+    assert len(StateStore(path).reviews()) == 1
+
+
+def test_decisions_are_kept_per_source_until_cleared():
+    store = StateStore(":memory:")
+    store.set_decision("a", "1", Decision(DECISION_DECLINED, reason="no"))
+    store.set_decision("a", "1", Decision(DECISION_PR, pr_url="https://example.test/pr/1"))
+    assert store.decisions("a")["1"].kind == DECISION_PR and store.decisions("b") == {}
+    assert store.clear_decision("a", "1") and not store.clear_decision("a", "1")
+    assert store.decisions("a") == {}
+
+
+def test_the_previous_review_is_the_latest_one_made_before_this_period():
+    start = NOW - timedelta(days=14)
+    reviews = [StoredReview(i, SOURCE_KEY, at, at - timedelta(days=14), at) for i, at in enumerate([
+        start - timedelta(days=14), start, start + timedelta(hours=20), start + timedelta(days=3)])]
+    tolerance = F.PREVIOUS_REVIEW_TOLERANCE
+    assert pick_previous_review(reviews, start, NOW, tolerance).id == 2
+    assert pick_previous_review(reviews[:2], start, NOW, tolerance).id == 1
+    assert pick_previous_review(reviews[3:], start, NOW, tolerance) is None
+
+
+def test_a_review_made_inside_the_current_period_is_not_followed_up():
+    store = StateStore(":memory:")
+    build_review(demo_source(), CFG, store)
+    review = build_review(demo_source(NOW + timedelta(hours=2)), CFG, store)
+    assert review.followups == []
+
+
+# --- statuses -------------------------------------------------------------------------------------------------
+
+
+def test_each_status_against_the_demo_database():
+    review, _ = review_with_history()
+    fu = by_rank(review)
+    assert [fu[r].status for r in range(1, 7)] == [FOLLOWUP_APPLIED, FOLLOWUP_APPLIED, FOLLOWUP_DECLINED,
+                                                   FOLLOWUP_OPEN, FOLLOWUP_IN_PROGRESS, FOLLOWUP_OPEN]
+    assert fu[1].index == "IX_CheckoutSessions_ConnectionId" and fu[1].decision.pr_url == PRESENCE_PR
+    assert fu[2].index == "orders_customer_id_idx" and fu[2].decision is None
+    assert fu[3].decision.reason == "cached in app instead" and fu[3].index is None
+    assert fu[5].decision.pr_url == ORDERS_PR and fu[5].index is None
+    assert all(f.previous_review_at == PREVIOUS_AT for f in review.followups)
+    assert review.previous_review.generated_at == PREVIOUS_AT
+
+
+def test_a_statement_that_no_longer_runs_is_stopped():
+    gone = stored_finding(1, 999, "SELECT * FROM invoices WHERE customer_id = $1", "seq_scan_big_table", 50.0, 9000)
+    review, _ = review_with_history(previous=previous_review(findings=[gone]), decisions={})
+    (item,) = review.followups
+    assert item.status == FOLLOWUP_STOPPED and item.result is None and item.after is None
+    assert item.before == PerCall(50.0, 9000)
+
+
+def test_a_statement_listed_as_inactive_is_stopped():
+    stopped = by_rank(full_review())[4]
+    assert stopped.label == "SELECT on events" and stopped.status == FOLLOWUP_STOPPED and stopped.result is None
+
+
+def test_an_applied_index_whose_statement_stopped_has_no_result_and_no_revert():
+    gone = stored_finding(1, 999, "SELECT * FROM orders WHERE customer_id = $1", "seq_scan_big_table", 50.0, 9000,
+                          candidate_index_sql("orders", ["customer_id"]))
+    review, _ = review_with_history(previous=previous_review(findings=[gone]), decisions={})
+    (item,) = review.followups
+    assert item.status == FOLLOWUP_APPLIED and item.result is None and item.revert_sql is None
+
+
+def test_an_index_that_already_existed_at_the_previous_review_is_not_applied():
+    previous = previous_review(indexes=demo_indexes())
+    fu = by_rank(review_with_history(previous=previous)[0])
+    note = "an equivalent index (IX_CheckoutSessions_ConnectionId) already existed at the previous review"
+    assert fu[1].status == FOLLOWUP_IN_PROGRESS and fu[1].index is None and fu[1].notes == [note]
+    assert fu[1].revert_sql is None and fu[1].read_ms_saved_per_day is None
+    assert fu[2].status == FOLLOWUP_OPEN and fu[2].result == RESULT_IMPROVED
+    assert fu[2].notes == ["an equivalent index (orders_customer_id_idx) already existed at the previous review"]
+    reply = next(d for d in render_slack(review_with_history(previous=previous)[0]).details
+                 if d.startswith("*Since the last review*"))
+    assert f"• Note: {note}" in reply
+
+
+def test_an_index_new_since_the_previous_review_is_applied_without_a_note():
+    fu = by_rank(review_with_history()[0])
+    assert fu[1].status == FOLLOWUP_APPLIED and fu[1].notes == [] and fu[2].notes == []
+
+
+def test_a_previous_review_without_an_index_list_cannot_tell_whether_the_index_is_new():
+    fu = by_rank(review_with_history(previous=previous_review(indexes=None))[0])
+    assert fu[1].status == FOLLOWUP_APPLIED and fu[2].status == FOLLOWUP_APPLIED
+    assert fu[1].notes == [F.UNKNOWN_IF_NEW_NOTE] and fu[3].notes == []
+    assert "cannot tell whether this index is new" in F.UNKNOWN_IF_NEW_NOTE
+
+
+def test_applied_wins_over_a_decision_and_a_pr_without_the_index_is_in_progress():
+    review, _ = review_with_history(decisions={"104": Decision(DECISION_DECLINED, reason="later"),
+                                               "102": Decision(DECISION_PR, pr_url="https://example.test/pr/9")})
+    fu = by_rank(review)
+    assert fu[2].status == FOLLOWUP_APPLIED and fu[2].decision.reason == "later"
+    assert fu[6].status == FOLLOWUP_IN_PROGRESS
+
+
+# --- the equivalent index on the reviewed database ------------------------------------------------------------
+
+
+def reviewed_indexes(*rows):
+    source = demo_source()
+    source.responses["indexes"] = list(rows)
+    return F.stored_indexes(collect_indexes(source, server_info(source)))
+
+
+def test_equivalent_index_needs_same_table_schema_columns_and_condition():
+    partial = split_candidate(candidate_index_sql("CheckoutSessions", ["ConnectionId"], '"DisconnectedAt" IS NULL'))
+    rows = [index_row(1, 1, "CheckoutSessions", "full", ["ConnectionId"]),
+            index_row(2, 1, "CheckoutSessions", "open", ["ConnectionId"], predicate='("DisconnectedAt" IS NULL)')]
+    assert F.equivalent_index(reviewed_indexes(*rows), partial).name == "open"
+    assert [ix.predicate for ix in reviewed_indexes(*rows)] == ["", '"DisconnectedAt" IS NULL']
+    assert F.equivalent_index(reviewed_indexes(rows[0]), partial) is None
+    invalid = index_row(3, 1, "CheckoutSessions", "broken", ["ConnectionId"], valid=False,
+                        predicate='("DisconnectedAt" IS NULL)')
+    assert F.equivalent_index(reviewed_indexes(invalid), partial) is None and reviewed_indexes(invalid) == []
+    plain = split_candidate(candidate_index_sql("orders", ["customer_id", "status"]))
+    for other in (index_row(4, 3, "orders", "order", ["status", "customer_id"]),
+                  index_row(5, 3, "orders", "expr", ["customer_id", "status"], expressions=True),
+                  index_row(6, 3, "other", "table", ["customer_id", "status"])):
+        assert F.equivalent_index(reviewed_indexes(other), plain) is None
+    elsewhere = {**index_row(7, 3, "orders", "sales", ["customer_id", "status"]), "schema": "sales"}
+    assert F.equivalent_index(reviewed_indexes(elsewhere), plain) is None
+    qualified = split_candidate(candidate_index_sql("sales.orders", ["customer_id", "status"]))
+    assert F.equivalent_index(reviewed_indexes(elsewhere), qualified).name == "sales"
+    hashed = {**index_row(8, 3, "orders", "hashed", ["customer_id", "status"]), "method": "hash"}
+    assert F.equivalent_index(reviewed_indexes(hashed), plain) is None
+    pattern = index_row(9, 3, "orders", "pattern", ["customer_id", "status"],
+                        opclasses=["int8_ops", "text_pattern_ops"])
+    assert F.equivalent_index(reviewed_indexes(pattern), plain) is None
+
+
+# --- result verdicts ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("before, after, expected", [
+    ((100.0, 1000.0), (40.0, 1000.0), RESULT_IMPROVED),
+    ((100.0, 1000.0), (100.0, 400.0), RESULT_IMPROVED),
+    ((10.0, 100.0), (5.0, 100.0), RESULT_IMPROVED),
+    ((10.0, 100.0), (5.1, 100.0), RESULT_NO_CLEAR_CHANGE),
+    ((100.0, 1000.0), (40.0, 1300.0), RESULT_WORSE),
+    ((100.0, 200.0), (40.0, 260.0), RESULT_NO_CLEAR_CHANGE),
+    ((0.6, 4.0), (1.4, 4.0), RESULT_NO_CLEAR_CHANGE),
+    ((2.0, 4.0), (3.0, 4.0), RESULT_WORSE),
+    ((10.0, 100.0), (12.0, 100.0), RESULT_NO_CLEAR_CHANGE),
+    ((10.0, 400.0), (10.0, 500.0), RESULT_WORSE),
+    ((10.0, 400.0), (10.0, 499.0), RESULT_NO_CLEAR_CHANGE),
+    ((0.0, 0.0), (0.0, 0.0), RESULT_NO_CLEAR_CHANGE),
+])
+def test_verdict_thresholds_and_absolute_minimums(before, after, expected):
+    assert F.verdict(PerCall(*before), PerCall(*after)) == expected
+
+
+def test_verdict_constants_are_the_documented_ones():
+    assert (F.IMPROVED_FALL, F.WORSE_RISE, F.WORSE_MIN_MS, F.WORSE_MIN_BLOCKS) == (0.5, 0.25, 1.0, 100.0)
+    assert F.WRITES_SLOWER_RISE == 0.25
+
+
+def test_results_against_the_demo_database():
+    fu = by_rank(review_with_history()[0])
+    assert (fu[1].result, fu[1].before, fu[1].after) == (RESULT_WORSE, PerCall(12.0, 480), PerCall(36.0, 507))
+    assert fu[2].result == RESULT_IMPROVED and fu[2].after == PerCall(40.0, 400)
+    assert {fu[r].result for r in (3, 4, 5, 6)} == {RESULT_NO_CLEAR_CHANGE}
+
+
+# --- write cost and revert ------------------------------------------------------------------------------------
+
+
+ORDERS = split_candidate(candidate_index_sql("orders", ["customer_id"]))
+
+
+def write(queryid, calls, mean_ms, target="orders", days=14.0):
+    return StoredWrite("app", queryid, target, calls, calls * mean_ms, days)
+
+
+def test_write_cost_compares_writes_on_the_same_table_that_ran_in_both_periods():
+    before = [write("1", 14_000, 2.0), write("2", 14_000, 1.0), write("3", 14_000, 5.0, target="events"),
+              write("9", 14_000, 1.0)]
+    after = [write("1", 14_000, 3.0), write("2", 14_000, 1.0), write("3", 14_000, 50.0, target="events"),
+             write("4", 14_000, 100.0)]
+    cost = F.write_cost(before, after, ORDERS, ("app", "9"))
+    assert cost.statements == 2 and cost.table == "orders"
+    assert cost.before_ms_per_day == pytest.approx(3_000) and cost.after_ms_per_day == pytest.approx(4_000)
+    assert cost.before_mean_ms == pytest.approx(1.5) and cost.after_mean_ms == pytest.approx(2.0)
+    assert F.write_cost(before, [write("4", 1, 1.0)], ORDERS, ("app", "9")) is None
+
+
+def test_more_traffic_alone_does_not_make_writes_slower():
+    cost = F.write_cost([write("1", 140_000, 1.0)], [write("1", 1_400_000, 1.0)], ORDERS, ("app", "x"))
+    assert cost.after_ms_per_day == cost.before_ms_per_day and not F.writes_slower(cost)
+
+
+def test_writes_slower_needs_a_quarter_more_time_and_a_minute_a_day():
+    slower = F.write_cost([write("1", 14_000_000, 1.0)], [write("1", 14_000_000, 1.25)], ORDERS, ("app", "x"))
+    assert F.writes_slower(slower)
+    small = F.write_cost([write("1", 14_000_000, 1.0)], [write("1", 14_000_000, 1.24)], ORDERS, ("app", "x"))
+    assert not F.writes_slower(small)
+    cheap = F.write_cost([write("1", 14_000, 0.05)], [write("1", 14_000, 0.5)], ORDERS, ("app", "x"))
+    assert cheap.after_ms_per_day < F.WRITES_SLOWER_MIN_MS_PER_DAY and not F.writes_slower(cheap)
+    assert not F.writes_slower(None)
+
+
+def test_writes_target_matching_respects_the_schema():
+    assert F._writes_to("orders", ORDERS) and F._writes_to("public.orders", ORDERS)
+    assert not F._writes_to("sales.orders", ORDERS) and not F._writes_to("order_items", ORDERS)
+
+
+def improved_with_slower_writes(writes_per_day: float):
+    """Finding 1 improved from 80 to 36 ms per call; the other write on its table went from 0.1 to 0.5 ms per call
+    at `writes_per_day` calls a day in the previous period."""
+    calls = writes_per_day * DAYS
+    previous = previous_review(findings=[previous_review().findings[0]],
+                               writes=[StoredWrite("app", "107", "CheckoutSessions", calls, calls * 0.1, DAYS)])
+    previous.findings[0].mean_ms, previous.findings[0].blocks_per_call = 80.0, 5_000
+    review, _ = review_with_history(previous=previous, decisions={})
+    (item,) = review.followups
+    statement = next(s for s in review.findings if s.statement.queryid == "101").statement
+    assert item.result == RESULT_IMPROVED and item.writes_slower and item.writes.statements == 1
+    assert item.read_ms_saved_per_day == pytest.approx((80.0 - statement.mean_ms) * statement.calls_per_day)
+    assert item.write_ms_added_per_day == pytest.approx(0.4 * writes_per_day)
+    return review, item
+
+
+def test_slower_writes_without_a_revert_when_the_reads_saved_more():
+    review, item = improved_with_slower_writes(2_000_000)
+    assert item.read_ms_saved_per_day > item.write_ms_added_per_day and item.revert_sql is None
+    net = item.read_ms_saved_per_day - item.write_ms_added_per_day
+    assert f"; net: {fmt.hours(net / 3_600_000)} saved per day." in render_slack(review).summary
+    assert "revert" not in render_slack(review).summary
+    bullets = dict(followup_bullets(item))
+    assert bullets["Writes on CheckoutSessions"].startswith("slower: 1 other write statement, 0.1 → 0.5 ms")
+    assert (f"; net: {fmt.hours(net / 3_600_000)} saved per day (the statement's reads save "
+            f"{fmt.hours(item.read_ms_saved_per_day / 3_600_000)}, the writes add 13 min)"
+            ) in bullets["Writes on CheckoutSessions"]
+    doc = export.review_to_dict(review)["followups"][0]
+    assert doc["write_ms_added_per_day"] == 800_000.0 and doc["revert_sql"] is None
+
+
+def test_slower_writes_suggest_a_revert_when_they_cost_more_than_the_reads_saved():
+    review, item = improved_with_slower_writes(20_000_000)
+    assert item.write_ms_added_per_day > item.read_ms_saved_per_day
+    assert item.revert_sql == 'DROP INDEX CONCURRENTLY IF EXISTS "public"."IX_CheckoutSessions_ConnectionId";'
+    assert "writes on CheckoutSessions slower, 0.1 → 0.5 ms per call; revert suggested." in \
+        render_slack(review).summary
+    assert "added per day" in dict(followup_bullets(item))["Writes on CheckoutSessions"]
+
+
+@pytest.mark.parametrize("result, slower, saved, added, expected", [
+    (RESULT_WORSE, False, None, None, True),
+    (RESULT_IMPROVED, True, 1000.0, 999.0, False),
+    (RESULT_IMPROVED, True, 1000.0, 1000.0, False),
+    (RESULT_IMPROVED, True, 1000.0, 1001.0, True),
+    (RESULT_NO_CLEAR_CHANGE, True, -5.0, 0.0, True),
+    (RESULT_IMPROVED, False, 1000.0, 5000.0, False),
+    (RESULT_IMPROVED, True, None, 5000.0, False),
+])
+def test_revert_rule(result, slower, saved, added, expected):
+    fu = Followup("x", "1", "app", 1, NOW, FOLLOWUP_APPLIED, result=result, writes_slower=slower,
+                  read_ms_saved_per_day=saved, write_ms_added_per_day=added)
+    assert F.revert_suggested(fu) is expected
+
+
+def test_revert_sql_quotes_identifiers():
+    ix = reviewed_indexes({**index_row(1, 1, 'we"ird', 'my "idx"', ["a"]), "schema": "Sales"})[0]
+    assert F.revert_sql(ix) == 'DROP INDEX CONCURRENTLY IF EXISTS "Sales"."my ""idx""";'
+
+
+def test_worse_suggests_a_revert_and_improved_or_unapplied_do_not():
+    fu = by_rank(review_with_history()[0])
+    assert fu[1].revert_suggested and not fu[1].writes_slower
+    assert fu[1].revert_sql == 'DROP INDEX CONCURRENTLY IF EXISTS "public"."IX_CheckoutSessions_ConnectionId";'
+    assert not any(fu[r].revert_suggested for r in range(2, 7))
+
+
+# --- reports --------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def history():
+    return review_with_history()[0]
+
+
+def test_slack_summary_block_is_short_and_ordered(history):
+    report = render_slack(history)
+    summary = report.summary_message()
+    block = summary.split("*Since the last review*\n", 1)[1].split("\n\n", 1)[0].splitlines()
+    assert block[0] == ("• UPDATE on CheckoutSessions: index applied, worse: 12 → 36 ms per call; "
+                        "revert suggested.")
+    assert block[-1] == f"• +{len(history.followups) - len(block) + 1}{MORE_IN_THREAD}"
+    assert len(summary) <= SUMMARY_TARGET + 100
+    assert summary.index("*Since the last review*") > summary.index("*7. ")
+    assert summary.index("*Since the last review*") < summary.index("Indexes:")
+    for banned in ("fix", "Fix", "!", "DROP INDEX", "https://"):
+        assert banned not in summary
+
+
+def test_slack_summary_shows_up_to_three_when_there_is_room():
+    previous = previous_review()
+    previous.findings = previous.findings[:4]
+    store = StateStore(":memory:")
+    remember_previous(store, previous)
+    cfg = Config(source_type="postgres", postgres_dsn="x")
+    cfg.review.max_findings = 2
+    summary = render_slack(build_review(demo_source(), cfg, store)).summary
+    block = summary.split("*Since the last review*\n", 1)[1].split("\n\n", 1)[0].splitlines()
+    assert block == [
+        "• UPDATE on CheckoutSessions: index applied, worse: 12 → 36 ms per call; revert suggested.",
+        "• route=/api/orders controller=orders action=index: index applied, 18,000 → 400 blocks per call, "
+        "600 → 40 ms.",
+        "• GetCurrentUser: declined (cached in app instead).",
+        f"• +1{MORE_IN_THREAD}",
+    ]
+
+
+def test_slack_thread_reply_has_the_detail_and_the_revert_sql(history):
+    report = render_slack(history)
+    (reply,) = [d for d in report.details if d.startswith("*Since the last review*")]
+    assert report.details.index(reply) == 1 + len(history.findings)
+    assert "*UPDATE on CheckoutSessions · index applied*" in reply
+    assert "• Result: worse, 480 → 507 blocks per call, 12 → 36 ms per call" in reply
+    assert ('```DROP INDEX CONCURRENTLY IF EXISTS "public"."IX_CheckoutSessions_ConnectionId";```\n'
+            "If this index came from a pull request, revert that pull request instead. Recorded pull request: "
+            f"{PRESENCE_PR}") in reply
+    assert "*GetCurrentUser · declined*" in reply and "• Decision: declined: cached in app instead" in reply
+    assert f"• Decision: pull request {ORDERS_PR}" in reply
+    assert "• Result: improved, 18,000 → 400 blocks per call, 600 → 40 ms per call" in reply
+    assert "fix" not in reply.lower().replace("prefix", "")
+    for message in report.thread_messages():
+        assert len(message) <= SLACK_LIMIT
+
+
+def test_webhook_says_below_instead_of_the_thread(history):
+    text = render_slack(history).webhook_message("r.md")
+    assert MORE_IN_THREAD not in text and " more below." in text
+
+
+def test_stopped_followup_sentence_and_detail():
+    review = full_review()
+    report = render_slack(review)
+    reply = next(d for d in report.details if d.startswith("*Since the last review*"))
+    assert ("*SELECT on events · no longer runs*\n• Previous review: finding 4 on 2026-11-07, queryid 105\n"
+            "• The statement no longer runs. Its replacement, if any, has a new queryid and cannot be matched "
+            "automatically.") in reply
+
+
+def test_markdown_section(history):
+    markdown = render_markdown(history)
+    section = markdown.split("## Since the last review\n", 1)[1].split("\n## ", 1)[0]
+    assert section.startswith("\nWhat happened to the findings of the review of 2026-11-07 (2026-10-24 to "
+                              "2026-11-07).")
+    assert "### UPDATE on CheckoutSessions: index applied" in section
+    assert ('```sql\nDROP INDEX CONCURRENTLY IF EXISTS "public"."IX_CheckoutSessions_ConnectionId";\n```'
+            in section)
+    assert "### GetCurrentUser: declined" in section and "- Decision: declined: cached in app instead" in section
+    assert "### SELECT on orders: change in progress" in section
+    assert markdown.index("## Since the last review") < markdown.index("## Findings")
+
+
+def test_no_previous_review_shows_nothing():
+    review = build_review(demo_source(), CFG, StateStore(":memory:"))
+    report = render_slack(review)
+    assert "Since the last review" not in report.summary
+    assert not any("Since the last review" in d for d in report.details)
+    assert "Since the last review" not in render_markdown(review)
+    assert export.review_to_dict(review)["followups"] == []
+
+
+# --- JSON and LLM ---------------------------------------------------------------------------------------------
+
+
+def test_json_followups(history):
+    doc = export.review_to_dict(history)
+    jsonschema.Draft202012Validator(SCHEMA_DOC).validate(json.loads(json.dumps(doc)))
+    first = doc["followups"][0]
+    assert first == {
+        "label": "UPDATE on CheckoutSessions", "queryid": "101", "previous_rank": 1,
+        "previous_review_at": "2026-11-07T06:00:00Z", "status": "applied",
+        "index": "IX_CheckoutSessions_ConnectionId",
+        "decision": {"kind": "pr", "reason": None, "pr_url": PRESENCE_PR}, "result": "worse",
+        "before": {"mean_ms": 12.0, "blocks_per_call": 480.0}, "after": {"mean_ms": 36.0, "blocks_per_call": 507.0},
+        "writes_slower": False,
+        "read_ms_saved_per_day": first["read_ms_saved_per_day"], "write_ms_added_per_day": 4150.0,
+        "revert_sql": 'DROP INDEX CONCURRENTLY IF EXISTS "public"."IX_CheckoutSessions_ConnectionId";',
+        "notes": [],
+    }
+    assert first["read_ms_saved_per_day"] < 0
+    assert doc["followups"][1]["write_ms_added_per_day"] is None and doc["followups"][1]["read_ms_saved_per_day"] > 0
+    assert doc["followups"][2]["read_ms_saved_per_day"] is None
+    declined = doc["followups"][2]
+    assert declined["decision"] == {"kind": "declined", "reason": "cached in app instead", "pr_url": None}
+
+
+def test_llm_evidence_has_the_followups_without_the_revert_sql(history):
+    data = llm.evidence(history)
+    first = data["since_last_review"][0]
+    assert first["status"] == "applied" and first["result"] == "worse" and first["revert_suggested"]
+    assert first["per_call_before"] == {"mean_ms": 12.0, "blocks_per_call": 480.0}
+    assert "DROP INDEX" not in json.dumps(data)
+    assert data["since_last_review"][2]["decision"] == "declined: cached in app instead"
+    assert "since_last_review" not in llm.evidence(build_review(demo_source(), CFG, StateStore(":memory:")))
+
+
+def test_llm_overview_with_a_drop_index_is_dropped(history):
+    text = json.dumps({"overview": "Run DROP INDEX CONCURRENTLY on the new index.", "findings": [
+        {"id": 1, "what_it_does": "a", "why_slow": "b", "what_to_try": "c", "watch_out": "d"}]})
+    result = llm.parse_answer(text, history, "m")
+    assert result.overview == "" and 1 in result.findings
+
+
+# --- mirqab decide and dry runs -------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def configured(tmp_path, monkeypatch):
+    save_config(Config(source_type="postgres"), tmp_path / "config.toml")
+    monkeypatch.setenv("MIRQAB_POSTGRES_DSN", DSN)
+    monkeypatch.setattr(cli, "source_name", lambda cfg: "fake://demo")
+    return tmp_path
+
+
+@pytest.fixture
+def state(configured):
+    path = configured / "state.db"
+    store = StateStore(path)
+    store.add_review(previous_review())
+    store.close()
+    return path
+
+
+def decide(state, *args):
+    return CliRunner().invoke(cli.app, ["decide", *args, "--config", str(state.parent / "config.toml"),
+                                        "--state", str(state)])
+
+
+def test_decide_by_rank_and_by_queryid(state):
+    result = decide(state, "3", "--declined", "cached in app instead")
+    assert result.exit_code == 0, result.output
+    assert result.output == ("Recorded for finding 3 of the review of 2026-11-07 (GetCurrentUser, queryid 106, "
+                             "database shop): declined (cached in app instead). It applies to later reviews until "
+                             "`mirqab decide 106 --clear`.\n")
+    result = decide(state, "103", "--pr", ORDERS_PR)
+    assert result.exit_code == 0, result.output
+    assert f"(SELECT on orders, queryid 103, database shop): change in progress ({ORDERS_PR})" in result.output
+    decisions = StateStore(state).decisions(SOURCE_KEY)
+    assert decisions["106"].kind == DECISION_DECLINED and decisions["106"].reason == "cached in app instead"
+    assert decisions["103"].kind == DECISION_PR and decisions["103"].pr_url == ORDERS_PR
+
+
+def test_decide_clear(state):
+    decide(state, "106", "--declined", "no")
+    result = decide(state, "3", "--clear")
+    assert result.exit_code == 0 and result.output.startswith("Cleared the decision for finding 3")
+    result = decide(state, "3", "--clear")
+    assert result.exit_code == 0 and result.output.startswith("No decision was recorded for finding 3")
+    assert StateStore(state).decisions(SOURCE_KEY) == {}
+
+
+@pytest.mark.parametrize("args", [["3"], ["3", "--clear", "--pr", "x"], ["3", "--declined", "  "]])
+def test_decide_needs_exactly_one_choice(state, args):
+    result = decide(state, *args)
+    assert result.exit_code == 2
+
+
+def test_decide_uses_the_configured_source(state, monkeypatch):
+    other = previous_review(at=PREVIOUS_AT + timedelta(days=1), findings=[
+        stored_finding(1, 900, "SELECT * FROM invoices WHERE customer_id = $1", "seq_scan_big_table", 50.0, 9000)])
+    other.source_key = "postgres://billing.internal:5432/billing#billing"
+    store = StateStore(state)
+    store.add_review(other)
+    store.close()
+    result = decide(state, "1", "--declined", "kept")
+    assert result.exit_code == 0, result.output
+    assert "(UPDATE on CheckoutSessions, queryid 101, database shop)" in result.output
+    assert decide(state, "900", "--declined", "x").exit_code == 1
+    monkeypatch.setattr(cli, "source_name", lambda cfg: "postgres://billing.internal:5432/billing")
+    result = decide(state, "1", "--pr", ORDERS_PR)
+    assert result.exit_code == 0, result.output
+    assert "(SELECT on invoices, queryid 900, database billing)" in result.output
+    assert decide(state, "101", "--clear").exit_code == 1
+    store = StateStore(state)
+    assert store.decisions(SOURCE_KEY)["101"].reason == "kept" and "900" not in store.decisions(SOURCE_KEY)
+    assert store.decisions(other.source_key)["900"].pr_url == ORDERS_PR
+
+
+def test_source_name_comes_from_the_config_without_connecting():
+    assert source_name(Config(source_type="postgres", postgres_dsn=DSN)) == "postgres://db.internal:5432/shop"
+    metabase = Config(source_type="metabase", metabase_url="https://mb.example.test/", metabase_api_key="k",
+                      metabase_database_id=3)
+    assert source_name(metabase) == "metabase:https://mb.example.test/db/3"
+    with pytest.raises(ConfigError):
+        source_name(Config(source_type="postgres"))
+
+
+def test_decide_unknown_finding_or_empty_state(state, tmp_path):
+    result = decide(state, "77", "--declined", "x")
+    assert result.exit_code == 1 and "no stored review of fake://demo has finding 77" in result.output
+    result = decide(tmp_path / "empty.db", "1", "--declined", "x")
+    assert result.exit_code == 1 and "not by a dry run" in result.output
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    config = tmp_path / "config.toml"
+    save_config(Config(source_type="postgres"), config)
+    monkeypatch.setenv("MIRQAB_POSTGRES_DSN", DSN)
+    monkeypatch.setattr(cli, "make_source", lambda cfg: demo_source())
+    return tmp_path, config
+
+
+def run(tmp, config, *extra):
+    return CliRunner().invoke(cli.app, ["run", "--config", str(config), "--state", str(tmp / "s.db"),
+                                        "--output", str(tmp / "r.md"), "--no-llm", *extra])
+
+
+def test_dry_run_does_not_store_the_review_and_a_real_run_does(env):
+    tmp, config = env
+    assert run(tmp, config, "--dry-run").exit_code == 0
+    assert StateStore(tmp / "s.db").reviews() == []
+    assert run(tmp, config, "--no-slack").exit_code == 0
+    assert len(StateStore(tmp / "s.db").reviews()) == 1
+
+
+def test_a_recorded_decision_shows_in_the_next_review(env, monkeypatch):
+    tmp, config = env
+    monkeypatch.setattr(cli, "source_name", lambda cfg: "fake://demo")
+    store = StateStore(tmp / "s.db")
+    store.add_review(previous_review())
+    store.close()
+    result = CliRunner().invoke(cli.app, ["decide", "1", "--pr", PRESENCE_PR, "--config", str(config),
+                                          "--state", str(tmp / "s.db")])
+    assert result.exit_code == 0, result.output
+    result = run(tmp, config, "--dry-run")
+    assert result.exit_code == 0, result.output
+    assert "*Since the last review*" in result.output
+    assert f"- Decision: pull request {PRESENCE_PR}" in (tmp / "r.md").read_text()

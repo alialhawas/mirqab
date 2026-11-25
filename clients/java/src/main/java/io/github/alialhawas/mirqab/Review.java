@@ -25,6 +25,8 @@ import java.util.List;
  * @param findings the slow statements, ranked
  * @param inactive statements that were significant in the previous reading and have stopped running
  * @param previousReading the reading {@link #inactive()} was compared with, or {@code null}
+ * @param followups since the last review: what happened to the previous stored review's findings; empty on the
+ *     first review
  * @param hygiene index clean-up suggestions
  * @param otherUsers database time used by roles that were not reviewed
  * @param llm the language model that wrote the explanations, or {@code null} when none was used
@@ -49,6 +51,7 @@ public record Review(
         List<Finding> findings,
         List<InactiveStatement> inactive,
         Instant previousReading,
+        List<Followup> followups,
         Hygiene hygiene,
         List<OtherUser> otherUsers,
         LlmInfo llm,
@@ -61,6 +64,7 @@ public record Review(
         notes = Lists.copy(notes);
         findings = Lists.copy(findings);
         inactive = Lists.copy(inactive);
+        followups = Lists.copy(followups);
         otherUsers = Lists.copy(otherUsers);
     }
 }

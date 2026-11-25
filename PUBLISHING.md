@@ -17,14 +17,31 @@ Type tokens only in your own terminal. Never commit them.
 
 ## 1. PyPI: `mirqab`
 
+Releases are published by `.github/workflows/publish.yml` through PyPI trusted publishing. No token is
+stored anywhere.
+
 One-time set-up:
 
 1. Create an account at https://pypi.org and turn on two-factor authentication.
-2. Account settings → API tokens → Add API token. For the first upload the scope must be "Entire account",
-   because the project does not exist yet. After the first upload, delete that token and create one scoped
-   to the `mirqab` project.
+2. Account settings → Publishing → Add a new pending publisher → GitHub: project `mirqab`, owner
+   `alialhawas`, repository `mirqab`, workflow `publish.yml`, environment `pypi`.
+3. On GitHub: Settings → Environments → New environment `pypi`. Add yourself as a required reviewer so
+   every upload waits for approval.
 
-Each release:
+Each release, with the version already bumped and merged:
+
+```
+git tag v<version>
+git push origin v<version>
+```
+
+The workflow stops if the tag does not match the version in `pyproject.toml`, then runs the tests, builds,
+checks and uploads.
+
+### Uploading from a terminal instead
+
+Create an API token under Account settings → API tokens. Before the first upload the scope must be
+"Entire account", because the project does not exist yet; afterwards use a token scoped to `mirqab`.
 
 ```
 cd /path/to/mirqab

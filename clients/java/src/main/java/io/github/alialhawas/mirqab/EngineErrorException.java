@@ -5,6 +5,8 @@ import java.util.OptionalInt;
 /**
  * The engine returned an error document ({@code {"schema": 1, "error": "…"}}): the run failed before a
  * review existed, for example because of the configuration, the connection or the read-only check.
+ *
+ * @serial exclude
  */
 public final class EngineErrorException extends MirqabException {
 

@@ -118,10 +118,7 @@ cd clients/java
 The tests read the shared example documents in [`../fixtures/`](../fixtures), which the engine's own
 test suite keeps in sync with the schema.
 
-## Availability
-
-The library is **not published to Maven Central yet**. Build it from source and install it into your local
-repository, then depend on:
+## Dependency
 
 ```xml
 <dependency>
@@ -130,6 +127,49 @@ repository, then depend on:
     <version>0.4.0</version>
 </dependency>
 ```
+
+Until a version is on Maven Central, run `./mvnw -q install` first so the dependency resolves from your
+local repository.
+
+## Releasing
+
+Releases go to Maven Central through the [Central Publisher Portal](https://central.sonatype.com). The
+`release` profile adds the sources and Javadoc jars, signs every artifact with GPG and uploads the bundle
+with `central-publishing-maven-plugin`. Automatic publishing is off: an upload waits in the Portal until
+someone presses **Publish**. The default build never needs GPG.
+
+One-time set-up for a maintainer:
+
+1. Sign in to the Portal with an account whose verified namespace covers `io.github.alialhawas`, then
+   generate a user token (Account → Generate User Token).
+2. Put the token in `~/.m2/settings.xml` under the server id `central`:
+
+   ```xml
+   <settings>
+     <servers>
+       <server>
+         <id>central</id>
+         <username><!-- token username --></username>
+         <password><!-- token password --></password>
+       </server>
+     </servers>
+   </settings>
+   ```
+
+3. Have a GPG key for signing and publish its public key to a key server, as described in
+   [Central's GPG guide](https://central.sonatype.org/publish/requirements/gpg/).
+
+Each release (set `<version>` in `pom.xml` first; it must not end in `-SNAPSHOT`):
+
+```bash
+cd clients/java
+./mvnw -Prelease -Dgpg.skip=true verify    # optional dry run: builds all three jars, signs and uploads nothing
+export MAVEN_GPG_PASSPHRASE='…'            # gpg runs with loopback pinentry; omit for a key without a passphrase
+./mvnw -Prelease deploy                    # builds, tests, signs, uploads and waits for validation
+```
+
+Then open <https://central.sonatype.com/publishing/deployments>, check the validated deployment and press
+**Publish** (or **Drop** to discard it). Published versions cannot be changed or removed.
 
 ## License
 

@@ -3,6 +3,8 @@ package io.github.alialhawas.mirqab;
 /**
  * The document's {@code schema} is missing or is not {@link MirqabClient#SCHEMA_VERSION}, so this client
  * cannot read it safely. Upgrade the client to match the engine.
+ *
+ * @serial exclude
  */
 public final class UnsupportedSchemaException extends MirqabException {
 

@@ -96,6 +96,7 @@ Thresholds and what each candidate touches: [What a finding says](https://github
 - [Read-only guarantee](https://github.com/alialhawas/mirqab/blob/dev/docs/read-only.md): the query guard, the read-only check, the reader role and Metabase access.
 - [How it works](https://github.com/alialhawas/mirqab/blob/dev/docs/how-it-works.md): the two-week window, application roles, plans, diagnoses, endpoint names and limitations.
 - [Staging trial](https://github.com/alialhawas/mirqab/blob/dev/docs/staging-trial.md): testing candidate indexes on a non-production database.
+- [Reading and optimizing a slow query](https://github.com/alialhawas/mirqab/blob/dev/docs/optimizing-queries.md): how to read the numbers and the plan, what to change first, and how to verify on production.
 - [JSON output and Python library](https://github.com/alialhawas/mirqab/blob/dev/docs/json-and-library.md): `mirqab run --json`, its fields, and `import mirqab`.
 - [Development](https://github.com/alialhawas/mirqab/blob/dev/CONTRIBUTING.md): running the tests and regenerating fixtures.
 

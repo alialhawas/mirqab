@@ -1,0 +1,148 @@
+"""Mirqab as a Python library.
+
+    import mirqab
+
+    config = mirqab.load_config()
+    review = mirqab.run_review(config, llm=False)
+    print(mirqab.render_markdown(review))
+
+`run_review` applies the same read-only check as the command line and refuses a source that can change data.
+"""
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from mirqab import config as config_mod
+from mirqab import fmt, readonly
+from mirqab import llm as llm_mod
+from mirqab import trial as trial_mod
+from mirqab.config import Config, ConfigError, default_state_path, redact
+from mirqab.export import review_to_dict as _review_to_dict
+from mirqab.models import Review, TrialSummary
+from mirqab.pipeline import build_review
+from mirqab.readonly import ReadOnlyReport
+from mirqab.report_markdown import render_markdown as _render_markdown
+from mirqab.report_slack import SlackReport
+from mirqab.report_slack import render_slack as _render_slack
+from mirqab.slack import BotTransport, WebhookTransport
+from mirqab.sources import make_source
+from mirqab.sources.base import Source, SourceError
+from mirqab.state import StateStore
+
+Progress = Callable[[str], None]
+
+TRIAL_TESTING = "Testing candidate indexes on the trial database, one at a time…"
+
+
+class ReadOnlyError(Exception):
+    """The database role can change data, so Mirqab refuses to read with it. `report.problems` says why."""
+
+    def __init__(self, report: ReadOnlyReport):
+        super().__init__("refusing to continue: Mirqab needs access that cannot change data.")
+        self.report = report
+
+
+def load_config(path: str | Path | None = None) -> Config:
+    """Read the config file (default ~/.config/mirqab/config.toml, or MIRQAB_CONFIG); secrets from the environment
+    take precedence."""
+    return config_mod.load_config(Path(path) if path is not None else None)
+
+
+def check_read_only(source: Source) -> ReadOnlyReport:
+    try:
+        return readonly.assess(source)
+    except SourceError as exc:
+        raise SourceError(f"could not check the privileges of the database role: {exc}") from None
+
+
+def run_review(config: Config, *, state_path: str | Path | None = None, period_days: int | None = None,
+               trial: bool | None = None, llm: bool = True, progress: Progress | None = None,
+               source: Source | None = None) -> Review:
+    """Collect, analyse and explain one review. Nothing is posted.
+
+    state_path: the snapshot database (default ~/.local/state/mirqab/state.db, or MIRQAB_STATE).
+    trial: None runs the staging trial when it is configured, True asks for it, False turns it off.
+    llm: False keeps the built-in explanations even when an LLM is configured.
+    progress: receives one-line progress and warning messages.
+    source: an open source to read instead of the configured one; the caller closes it.
+
+    Raises ConfigError for an incomplete config, SourceError when the database cannot be read and ReadOnlyError
+    when the database role can change data.
+    """
+    if source is None:
+        with make_source(config) as opened:
+            return run_review(config, state_path=state_path, period_days=period_days, trial=trial, llm=llm,
+                              progress=progress, source=opened)
+    say = progress or (lambda message: None)
+    report = check_read_only(source)
+    if not report.ok:
+        raise ReadOnlyError(report)
+    store = StateStore(state_path if state_path is not None else default_state_path())
+    try:
+        review = build_review(source, config, store, period_days=period_days)
+        _run_trials(review, config, source, trial, say)
+    finally:
+        store.close()
+    if llm and config.llm_enabled() and review.findings and not review.stopped:
+        review.llm, reason = llm_mod.explain(review, config)
+        if review.llm is None:
+            say(redact(f"LLM explanations skipped: {reason}", config.secrets()))
+    return review
+
+
+def _run_trials(review: Review, cfg: Config, source: Source, requested: bool | None, say: Progress) -> None:
+    if review.stopped:
+        return
+    if requested is False:
+        if cfg.trial_configured():
+            review.trial = TrialSummary(host=trial_mod.describe_host(cfg.trial_dsn), reason="turned off")
+        return
+    if not cfg.trial_configured():
+        if requested:
+            review.trial = TrialSummary(reason="not configured")
+        return
+    say(TRIAL_TESTING)
+    summary = trial_mod.run_trials(review, cfg, source)
+    if summary.reason:
+        say(redact(f"Staging trial did not run: {summary.reason}", cfg.secrets()))
+    else:
+        tested = fmt.plural(summary.candidates, "candidate index", "candidate indexes")
+        say(f"Tested {summary.tested} of {tested} on {summary.database}.")
+
+
+def post_to_slack(review: Review, config: Config) -> int:
+    """Post the review to the configured Slack bot or webhook and return the number of messages sent. A webhook
+    message names `review.delivery.report_path` when it is set."""
+    if not config.slack_configured():
+        raise ConfigError("Slack is not configured: run `mirqab init`, or set MIRQAB_SLACK_TOKEN and a channel")
+    report = _render_slack(review)
+    if config.slack_method == "bot":
+        bot = BotTransport(config.slack_token, config.slack_channel)
+        try:
+            sent = bot.send_report(report)
+        finally:
+            bot.close()
+    else:
+        hook = WebhookTransport(config.slack_webhook_url)
+        try:
+            sent = hook.send_report(report, review.delivery.report_path)
+        finally:
+            hook.close()
+    review.delivery.posted, review.delivery.messages = True, sent
+    return sent
+
+
+def render_markdown(review: Review) -> str:
+    """The full Markdown report."""
+    return _render_markdown(review)
+
+
+def render_slack(review: Review) -> SlackReport:
+    """The Slack summary and thread messages, without sending them."""
+    return _render_slack(review)
+
+
+def review_to_dict(review: Review) -> dict[str, Any]:
+    """The review as the JSON document `mirqab run --json` prints (docs/review.schema.json)."""
+    return _review_to_dict(review)

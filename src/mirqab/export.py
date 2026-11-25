@@ -1,0 +1,181 @@
+"""The machine-readable review: one JSON document, described by docs/review.schema.json."""
+
+import json
+from datetime import UTC, datetime
+from typing import Any
+
+from mirqab import __version__
+from mirqab.models import (
+    Finding,
+    Hygiene,
+    InactiveStatement,
+    LlmExplanations,
+    OtherUser,
+    Period,
+    Review,
+    TrialResult,
+    TrialSummary,
+)
+from mirqab.report_markdown import trial_result_sentence
+
+SCHEMA_VERSION = 1
+
+
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _num(value: float | int | None, digits: int = 3) -> float | None:
+    return None if value is None else round(float(value), digits)
+
+
+def _int(value: float | None) -> int | None:
+    return None if value is None else int(round(value))
+
+
+def _period(p: Period | None) -> dict | None:
+    if p is None:
+        return None
+    return {"start": _iso(p.start), "end": _iso(p.end), "days": _num(p.days), "first_run": p.first_run}
+
+
+def _trial(t: TrialResult | None) -> dict | None:
+    if t is None:
+        return None
+    before, after = t.measured_before, t.measured_after
+    return {
+        "status": t.status,
+        "sentence": trial_result_sentence(t),
+        "reason": t.reason or None,
+        "trial_rows": _int(t.trial_rows),
+        "production_rows": _int(t.production_rows),
+        "build_ms": _num(t.build_seconds * 1000 if t.build_seconds is not None else None),
+        "index_bytes": t.index_bytes,
+        "blocks_before": _num(before.blocks) if before else None,
+        "blocks_after": _num(after.blocks) if after else None,
+        "ms_before": _num(before.ms) if before and before.blocks is not None else None,
+        "ms_after": _num(after.ms) if after and after.blocks is not None else None,
+        "cost_before": _num(t.plan_before.cost) if t.plan_before else None,
+        "cost_after": _num(t.plan_after.cost) if t.plan_after else None,
+        "timed_out_before": bool(before and before.timed_out),
+        "timed_out_after": bool(after and after.timed_out),
+        "existing_index": t.existing_index,
+        "existing_index_used": t.existing_used,
+        "missing_samples": list(t.missing_samples),
+        "unanalyzed_tables": list(t.unanalyzed_tables),
+    }
+
+
+def _explained(llm: LlmExplanations | None, rank: int) -> dict | None:
+    if llm is None or rank not in llm.findings:
+        return None
+    e = llm.findings[rank]
+    return {"what_it_does": e.what_it_does, "why_slow": e.why_slow, "what_to_try": e.what_to_try,
+            "watch_out": e.watch_out}
+
+
+def _finding(f: Finding, review: Review) -> dict:
+    s = f.statement
+    disk = s.disk_share
+    return {
+        "rank": f.rank,
+        "label": f.label,
+        "kind": f.kind,
+        "tables": list(f.tables),
+        "role": s.rolname,
+        "queryid": s.queryid,
+        "rule": f.diagnosis,
+        "headline": f.headline,
+        "reason": f.reason,
+        "explanation": f.explanation,
+        "share_pct": _num(f.share_pct),
+        "calls": s.calls,
+        "calls_per_day": _num(s.calls_per_day),
+        "mean_ms": _num(s.mean_ms),
+        "blocks_per_call": _num(s.blocks_per_call),
+        "rows_per_call": _num(s.rows_per_call),
+        "disk_share": _num(disk, 4),
+        "flags": list(f.flags),
+        "candidate_index": f.candidate_index,
+        "plan_note": f.plan_note,
+        "statement": s.query,
+        "explained": _explained(review.llm, f.rank),
+        "trial": _trial(f.trial),
+    }
+
+
+def _inactive(s: InactiveStatement) -> dict:
+    return {"label": s.label, "share_pct": _num(s.share_pct),
+            "calls_per_day": _num(s.calls / s.days if s.days > 0 else s.calls),
+            "expected_calls": _num(s.expected_calls, 1)}
+
+
+def _hygiene(h: Hygiene) -> dict:
+    return {
+        "unused": [{"index": u.index.name, "table": u.index.table_name, "schema": u.index.schema,
+                    "bytes": u.index.bytes, "scans": u.index.idx_scan, "last_scan": _iso(u.index.last_idx_scan),
+                    "table_writes": u.table_writes} for u in h.unused],
+        "duplicates": [{"index": d.redundant.name, "table": d.redundant.table_name, "schema": d.redundant.schema,
+                        "bytes": d.redundant.bytes, "scans": d.redundant.idx_scan, "covered_by": d.covered_by.name}
+                       for d in h.duplicates],
+        "invalid": [{"index": ix.name, "table": ix.table_name, "schema": ix.schema, "bytes": ix.bytes}
+                    for ix in h.invalid],
+        "fk_missing": [{"constraint": m.fk.name, "table": m.fk.table_name, "schema": m.fk.schema,
+                        "columns": list(m.fk.columns), "referenced_table": m.fk.referenced_table,
+                        "table_rows": _int(m.reltuples)} for m in h.fk_missing],
+    }
+
+
+def _other_user(u: OtherUser) -> dict:
+    return {"role": u.rolname, "share_pct": _num(u.share_pct), "hours": _num(u.hours),
+            "slow_statements": u.slow_statements,
+            "heaviest": [{"statement": s.query, "calls": s.calls, "mean_ms": _num(s.mean_ms),
+                          "blocks_per_call": _num(s.blocks_per_call)} for s in u.heaviest]}
+
+
+def _trial_summary(t: TrialSummary | None) -> dict | None:
+    if t is None:
+        return None
+    return {"database": t.database or None, "host": t.host or None, "role": t.role or None, "tested": t.tested,
+            "candidates": t.candidates, "reason": t.reason or None, "warnings": list(t.warnings)}
+
+
+def review_to_dict(review: Review) -> dict[str, Any]:
+    """The review as plain JSON types. It holds no secrets and no sample values from the trial database."""
+    return {
+        "schema": SCHEMA_VERSION,
+        "mirqab_version": __version__,
+        "database": review.database,
+        "source": review.source_name,
+        "server_version": review.server_version,
+        "generated_at": _iso(review.generated_at),
+        "stopped": review.stopped or None,
+        "period": _period(review.period),
+        "covered_share_pct": _num(review.covered_share_pct),
+        "notes": list(review.notes),
+        "roles": {"reviewed": list(review.app_roles), "auto_selected": review.roles_auto_selected,
+                  "ignored": [{"role": r, "reason": why} for r, why in review.ignored_roles.items()]},
+        "thresholds": {"min_calls": review.min_calls, "min_share_pct": _num(review.min_share_pct)},
+        "findings": [_finding(f, review) for f in review.findings],
+        "inactive": [_inactive(s) for s in review.inactive],
+        "previous_reading": _iso(review.previous_reading),
+        "hygiene": _hygiene(review.hygiene),
+        "other_users": [_other_user(u) for u in review.other_users],
+        "llm": {"model": review.llm.model, "overview": review.llm.overview or None} if review.llm else None,
+        "trial": _trial_summary(review.trial),
+        "slack": {"posted": review.delivery.posted, "messages": review.delivery.messages,
+                  "error": review.delivery.error or None},
+        "report_path": review.delivery.report_path,
+    }
+
+
+def error_to_dict(message: str) -> dict[str, Any]:
+    return {"schema": SCHEMA_VERSION, "error": message}
+
+
+def dumps(document: dict[str, Any]) -> str:
+    return json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False)

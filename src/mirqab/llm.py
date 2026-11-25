@@ -126,7 +126,7 @@ def trial_evidence(t: TrialResult) -> dict:
         return None if value is None else _round(value, 1)
 
     before, after = t.measured_before, t.measured_after
-    return {
+    item = {
         "status": t.status,
         "blocks_per_call_before": num(before.blocks) if before else None,
         "blocks_per_call_after": num(after.blocks) if after else None,
@@ -135,6 +135,10 @@ def trial_evidence(t: TrialResult) -> dict:
         "estimated_cost_before": num(t.plan_before.cost) if t.plan_before else None,
         "estimated_cost_after": num(t.plan_after.cost) if t.plan_after else None,
     }
+    if t.existing_index:
+        item["existing_equivalent_index"] = t.existing_index
+        item["existing_index_used_by_planner"] = t.existing_used
+    return item
 
 
 def evidence(review: Review) -> dict:

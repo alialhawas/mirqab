@@ -4,11 +4,14 @@ from mirqab import fmt
 from mirqab.analyze.indexes import UNUSED_CAUTION
 from mirqab.analyze.statements import SLOW_STATEMENT_MS
 from mirqab.models import (
+    TRIAL_ALREADY_PRESENT,
+    TRIAL_CHEAP_LIMIT,
     TRIAL_CONFIRMED,
     TRIAL_NOT_USED,
     TRIAL_SMALL_GAIN,
     Consequences,
     Finding,
+    Measurement,
     PlanSummary,
     Review,
     TrialResult,
@@ -104,43 +107,86 @@ def trial_title(t: TrialResult) -> str:
     return f"Tested on {t.database}" if t.database else "Tested on the trial database"
 
 
+def movement(before: float, after: float) -> str:
+    """How a trial number moved: cheap (both tiny), halved, fell, same or rose."""
+    if before < TRIAL_CHEAP_LIMIT and after < TRIAL_CHEAP_LIMIT:
+        return "cheap"
+    if fmt.num(before) == fmt.num(after):
+        return "same"
+    if after > before:
+        return "rose"
+    return "halved" if after <= before / 2 else "fell"
+
+
+def _compared(t: TrialResult) -> tuple[str, float, float] | None:
+    """The pair a used index is judged by: measured blocks, or else the estimated cost."""
+    if t.measured:
+        return "blocks", t.measured_before.blocks, t.measured_after.blocks
+    if t.plan_before and t.plan_after and not (t.measured_before and t.measured_before.timed_out):
+        return "cost", t.plan_before.cost, t.plan_after.cost
+    return None
+
+
 def trial_clause(t: TrialResult) -> str:
-    if t.status == TRIAL_CONFIRMED:
-        if t.measured:
-            return (f"Trial: confirmed, {fmt.num(t.measured_before.blocks)} → {fmt.num(t.measured_after.blocks)} "
-                    "blocks.")
-        if t.plan_before and t.plan_after and not (t.measured_before and t.measured_before.timed_out):
-            return f"Trial: confirmed, cost {fmt.num(t.plan_before.cost)} → {fmt.num(t.plan_after.cost)}."
-        return "Trial: confirmed."
-    if t.status == TRIAL_SMALL_GAIN:
-        return "Trial: index used, small gain."
+    if t.status == TRIAL_ALREADY_PRESENT:
+        return "Trial: staging already has this index."
     if t.status == TRIAL_NOT_USED:
         return "Trial: index not used."
-    return "Trial: could not test."
+    if t.status not in (TRIAL_CONFIRMED, TRIAL_SMALL_GAIN):
+        return "Trial: could not test."
+    compared = _compared(t)
+    if compared is None:
+        return "Trial: confirmed." if t.status == TRIAL_CONFIRMED else "Trial: index used, small gain."
+    what, before, after = compared
+    numbers = fmt.change(before, after, "block") if what == "blocks" else f"cost {fmt.num(before)} → {fmt.num(after)}"
+    if t.status == TRIAL_CONFIRMED:
+        return f"Trial: confirmed, {numbers}."
+    lead = {"cheap": "already cheap on staging", "same": "no gain", "rose": "no gain",
+            "fell": "small gain", "halved": "small gain"}[movement(before, after)]
+    return f"Trial: index used, {lead}, {numbers}."
 
 
 def _ends(text: str) -> str:
     return text if text.endswith(".") else text + "."
 
 
+def _used_sentence(t: TrialResult) -> str:
+    before, after = t.measured_before, t.measured_after
+    compared = _compared(t)
+    if compared is None:
+        if before is not None and before.timed_out and after is not None and after.blocks is not None:
+            return "The planner uses the index. Without it, the statement ran past the time limit."
+        return "The planner uses the index."
+    what, b, a = compared
+    if what == "blocks":
+        subject, verb, plural_verb = "blocks per call", "fall", "are"
+        pair = fmt.change(b, a, "block per call", "blocks per call")
+    else:
+        subject, verb, plural_verb = "the estimated cost", "falls", "is"
+        pair = f"estimated cost {fmt.num(b)} → {fmt.num(a)}"
+    rise = "rise" if what == "blocks" else "rises"
+    return {
+        "cheap": f"The planner uses the index, but the statement is already cheap on the trial database ({pair}), "
+                 "so the test cannot show a difference.",
+        "halved": f"The planner uses the index, and {subject} {verb} from {fmt.num(b)} to {fmt.num(a)}.",
+        "fell": f"The planner uses the index, but {subject} {verb} by less than half ({fmt.num(b)} to {fmt.num(a)}).",
+        "same": f"The planner uses the index, but {subject} {plural_verb} unchanged ({fmt.num(b)}).",
+        "rose": f"The planner uses the index, but {subject} {rise} from {fmt.num(b)} to {fmt.num(a)}.",
+    }[movement(b, a)]
+
+
 def trial_result_sentence(t: TrialResult) -> str:
+    if t.status == TRIAL_ALREADY_PRESENT:
+        text = (f"The trial database already has this index under the name {t.existing_index}, so Mirqab did not "
+                "build another.")
+        if t.existing_used is None:
+            return text + (_ends(f" The plan could not be shown: {t.reason}") if t.reason else "")
+        return text + (" The planner uses that index for this statement." if t.existing_used
+                       else " The planner does not use that index for this statement.")
     if t.status == TRIAL_NOT_USED:
         return "The planner does not use the index on the trial database."
     if t.status in (TRIAL_CONFIRMED, TRIAL_SMALL_GAIN):
-        before, after = t.measured_before, t.measured_after
-        if t.measured:
-            change = f"blocks per call fall from {fmt.num(before.blocks)} to {fmt.num(after.blocks)}"
-            if t.status == TRIAL_CONFIRMED:
-                return f"The planner uses the index, and {change}."
-            return (f"The planner uses the index, but blocks per call fall by less than half "
-                    f"({fmt.num(before.blocks)} to {fmt.num(after.blocks)}).")
-        if before is not None and before.timed_out and after is not None and after.blocks is not None:
-            return "The planner uses the index. Without it, the statement ran past the time limit."
-        cost = f"{fmt.num(t.plan_before.cost)} to {fmt.num(t.plan_after.cost)}" if t.plan_before and t.plan_after \
-            else "unknown"
-        if t.status == TRIAL_CONFIRMED:
-            return f"The planner uses the index, and the estimated cost falls from {cost}."
-        return f"The planner uses the index, but the estimated cost falls by less than half ({cost})."
+        return _used_sentence(t)
     return _ends(f"Could not test: {t.reason or 'unknown reason'}")
 
 
@@ -149,34 +195,60 @@ def _plan_text(p: PlanSummary) -> str:
     return f"{text}, cost {fmt.num(p.cost)}"
 
 
+def _runs_text(t: TrialResult, m: Measurement, other: Measurement | None = None) -> str:
+    runs = f"median of {fmt.plural(m.runs or (other.runs if other else 0), 'run')}"
+    return runs + (f" with {t.sample_values}" if t.sample_values else "")
+
+
 def _measure_text(t: TrialResult) -> str:
+    if t.unanalyzed_tables:
+        return "not measured, so only the plans are compared"
     if t.missing_samples:
         names = ", ".join(f"${n}" for n in t.missing_samples)
         return (f"not measured: no sample value for {names} in the trial database's statistics, so only the plans "
                 "are compared")
     before, after = t.measured_before, t.measured_after
+    if t.status == TRIAL_ALREADY_PRESENT:
+        if after is None:
+            return ""
+        if after.timed_out:
+            return f"the statement ran past the time limit · {_runs_text(t, after)}"
+        return (f"{fmt.count(after.blocks, 'block per call', 'blocks per call')} · {fmt.ms(after.ms)} · "
+                f"{_runs_text(t, after)}")
     if before is None or after is None:
         return ""
-    runs = f"median of {fmt.plural(after.runs or before.runs, 'run')}"
-    if t.sample_values:
-        runs += f" with {t.sample_values}"
+    runs = _runs_text(t, after, before)
     if after.timed_out:
         return f"with the index, the statement ran past the time limit · {runs}"
     if before.timed_out:
         return (f"without the index, the statement ran past the time limit · with it "
-                f"{fmt.num(after.blocks)} blocks per call, {fmt.ms(after.ms)} · {runs}")
-    return (f"{fmt.num(before.blocks)} → {fmt.num(after.blocks)} blocks per call · {fmt.ms(before.ms)} → "
+                f"{fmt.count(after.blocks, 'block per call', 'blocks per call')}, {fmt.ms(after.ms)} · {runs}")
+    return (f"{fmt.change(before.blocks, after.blocks, 'block per call', 'blocks per call')} · {fmt.ms(before.ms)} → "
             f"{fmt.ms(after.ms)} · {runs}")
+
+
+def analyze_advice(tables: list[str]) -> str:
+    if not tables:
+        return ""
+    quoted = ", ".join('"' + t.replace('"', '""') + '"' for t in tables)
+    if len(tables) == 1:
+        return (f"Table {tables[0]} has no statistics on the trial database. Run ANALYZE {quoted} there and try "
+                "again.")
+    names = ", ".join(tables[:-1]) + f" and {tables[-1]}"
+    return f"Tables {names} have no statistics on the trial database. Run ANALYZE {quoted} there and try again."
 
 
 SMALL_TRIAL_RATIO = 0.1
 
 
 def trial_size_note(t: TrialResult) -> str:
-    if t.trial_rows is None or not t.production_rows or t.trial_rows >= SMALL_TRIAL_RATIO * t.production_rows:
+    used = t.status in (TRIAL_CONFIRMED, TRIAL_SMALL_GAIN) or (t.status == TRIAL_ALREADY_PRESENT and t.existing_used)
+    if not used or t.trial_rows is None or not t.production_rows \
+            or t.trial_rows >= SMALL_TRIAL_RATIO * t.production_rows:
         return ""
-    return (f"The trial table has {fmt.rows(t.trial_rows)} rows; production has ~{fmt.rows(t.production_rows)}. "
-            "This shows the index is used, not how much time production saves.")
+    trial_rows = fmt.rows(t.trial_rows)
+    return (f"The trial table has {trial_rows} {'row' if trial_rows == '1' else 'rows'}; production has "
+            f"~{fmt.rows(t.production_rows)}. This shows the index is used, not how much time production saves.")
 
 
 def trial_bullets(t: TrialResult) -> list[tuple[str, str]]:
@@ -185,8 +257,12 @@ def trial_bullets(t: TrialResult) -> list[tuple[str, str]]:
         return out
     if t.plan_before and t.plan_after:
         out.append(("Planner", f"{_plan_text(t.plan_before)} → {_plan_text(t.plan_after)}"))
+    elif t.plan_after:
+        out.append(("Planner", _plan_text(t.plan_after)))
     if measured := _measure_text(t):
         out.append(("Measured", measured))
+    if advice := analyze_advice(t.unanalyzed_tables):
+        out.append(("", advice))
     parts = []
     if t.build_seconds is not None:
         parts.append(f"built in {fmt.ms(t.build_seconds * 1000)}")

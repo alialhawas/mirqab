@@ -24,6 +24,8 @@ from mirqab.analyze.plans import build_tree, candidate_index_sql, index_names, r
 from mirqab.analyze.sqltext import analyze_sql, bare_name, first_keyword
 from mirqab.config import Config, TrialSettings, redact
 from mirqab.models import (
+    TRIAL_ALREADY_PRESENT,
+    TRIAL_CHEAP_LIMIT,
     TRIAL_CONFIRMED,
     TRIAL_NOT_USED,
     TRIAL_SMALL_GAIN,
@@ -94,6 +96,35 @@ SELECT s.schemaname AS schema,
  WHERE s.tablename IN ({tables})
    AND s.schemaname NOT IN ('pg_catalog', 'information_schema')
  ORDER BY s.inherited"""
+
+EXISTING_SQL = """/* mirqab:trial_existing */
+SELECT ic.relname AS name,
+       am.amname AS method,
+       pg_get_expr(i.indpred, i.indrelid) AS predicate,
+       (i.indexprs IS NOT NULL) AS has_expressions,
+       (SELECT json_agg(a.attname::text ORDER BY k.ord)::text
+          FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+          LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+         WHERE k.ord <= i.indnkeyatts) AS columns,
+       (SELECT bool_and(oc.opcdefault)
+          FROM unnest(i.indclass::oid[]) WITH ORDINALITY AS k(opc, ord)
+          JOIN pg_opclass oc ON oc.oid = k.opc
+         WHERE k.ord <= i.indnkeyatts) AS default_opclasses
+  FROM pg_index i
+  JOIN pg_class ic ON ic.oid = i.indexrelid
+  JOIN pg_am am ON am.oid = ic.relam
+ WHERE i.indrelid = to_regclass({name})
+   AND i.indisvalid AND i.indisready AND i.indislive
+   AND ic.relname !~ '^mirqab_trial_'
+ ORDER BY ic.relname"""
+
+RELTUPLES_SQL = """/* mirqab:trial_reltuples */
+SELECT c.relname AS name, c.reltuples::float8 AS reltuples
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE c.relkind IN ('r', 'p')
+   AND c.relname IN ({tables})
+   AND n.nspname NOT IN ('pg_catalog', 'information_schema')"""
 
 LOCATE_SQL = """/* mirqab:trial_locate */
 SELECT n.nspname AS schema, c.relname AS name
@@ -172,6 +203,7 @@ class Candidate:
     columns: list[str]
     predicate: sql.Composable | None = None
     predicate_columns: list[str] = field(default_factory=list)
+    predicate_text: str | None = None
 
     @property
     def table_text(self) -> str:
@@ -209,6 +241,7 @@ def parse_candidate(candidate_sql: str) -> Candidate:
     candidate = Candidate(schema, parts[-1], columns)
     if predicate:
         candidate.predicate, candidate.predicate_columns = _compose_predicate(predicate)
+        candidate.predicate_text = predicate
     return candidate
 
 
@@ -298,6 +331,69 @@ def _compose_term(node: exp.Expression, columns: list[str]) -> sql.Composable:
         if right is not None:
             return sql.Composed([_compose_constant(node.left), op, right])
     raise _refuse(node)
+
+
+# --- an equivalent index that already exists on the trial database ---------------------------------------
+
+
+def _conjunct_terms(node: exp.Expression) -> list[exp.Expression]:
+    node = _unwrap(node)
+    if isinstance(node, exp.And):
+        return _conjunct_terms(node.left) + _conjunct_terms(node.right)
+    return [node]
+
+
+def _canonical(node: exp.Expression) -> exp.Expression:
+    if isinstance(node, exp.Paren) and not isinstance(node.this, exp.Connector):
+        return node.this
+    if isinstance(node, exp.Cast):
+        return node.this
+    if isinstance(node, exp.Identifier):
+        return exp.Identifier(this=node.this if node.quoted else node.this.lower(), quoted=True)
+    if isinstance(node, exp.Neg) and isinstance(node.this, exp.Literal):
+        return exp.Literal.string("-" + node.this.this)
+    if isinstance(node, exp.Literal):
+        return exp.Literal.string(node.this)
+    return node
+
+
+def _canonical_term(node: exp.Expression) -> str:
+    tree = node.copy()
+    text = tree.sql(dialect="postgres")
+    for _ in range(10):
+        tree = tree.transform(_canonical)
+        new = tree.sql(dialect="postgres")
+        if new == text:
+            break
+        text = new
+    return text
+
+
+def normalize_predicate(text: str | None) -> str | None:
+    """A partial-index condition in one canonical spelling: no redundant parentheses or casts, every identifier
+    quoted, constants as strings, AND terms sorted. None when the text cannot be parsed."""
+    if text is None or not text.strip():
+        return ""
+    try:
+        tree = sqlglot.parse_one(text, read="postgres")
+    except Exception:
+        return None
+    return " AND ".join(sorted(_canonical_term(t) for t in _conjunct_terms(tree)))
+
+
+def equivalent_index(rows: list[dict], candidate: Candidate) -> str | None:
+    wanted = normalize_predicate(candidate.predicate_text)
+    for row in rows:
+        if str(row["method"]) != "btree" or collect.to_bool(row["has_expressions"]):
+            continue
+        if row.get("default_opclasses") is not None and not collect.to_bool(row["default_opclasses"]):
+            continue
+        if collect.to_list(row["columns"]) != candidate.columns:
+            continue
+        existing = normalize_predicate(row.get("predicate"))
+        if existing is not None and existing == wanted:
+            return str(row["name"])
+    return None
 
 
 # --- the trial connection ---------------------------------------------------------------------------------
@@ -411,6 +507,10 @@ class TrialDatabase:
 
     def leftover_indexes(self) -> list[str]:
         return [str(r["name"]) for r in self.query(LEFTOVERS_SQL) if _TRIAL_NAME.fullmatch(str(r["name"]))]
+
+    def existing_index(self, candidate: Candidate) -> str | None:
+        rows = self.query(sql.SQL(EXISTING_SQL).format(name=sql.Literal(candidate.regclass_text)))
+        return equivalent_index(rows, candidate)
 
     def index_size(self, name: str) -> int | None:
         rows = self.query(sql.SQL(INDEX_SIZE_SQL).format(name=sql.Literal(name)))
@@ -568,12 +668,13 @@ def inspect(db: TrialDatabase, source: Source) -> TrialCheck:
                        else "yes, a different PostgreSQL server"))
     counts = db.query(TABLES_SQL)[0]
     check.tables, check.indexable = int(counts["total"] or 0), int(counts["indexable"] or 0)
+    tables = f"{check.tables:,} user {'table' if check.tables == 1 else 'tables'}"
     if not check.indexable:
-        check.problem = (f"role {check.role} can index none of the {check.tables} user tables; creating an index "
+        check.problem = (f"role {check.role} can index none of the {tables}; creating an index "
                          "needs the table's owner (or a member of the owner role) with CREATE on its schema")
         check.rows.append(("Tables it can index", f"none: {check.problem}"))
         return check
-    check.rows.append(("Tables it can index", f"{check.indexable:,} of {check.tables:,} user tables"))
+    check.rows.append(("Tables it can index", f"{check.indexable:,} of {tables}"))
     return check
 
 
@@ -605,6 +706,7 @@ class Samples:
     missing: list[int] = field(default_factory=list)
     from_histogram: bool = False
     sampled: int = 0
+    unanalyzed: list[str] = field(default_factory=list)
 
     def describe(self) -> str:
         if not self.sampled:
@@ -638,7 +740,19 @@ def sample_values(db: TrialDatabase, select_sql: str, types: dict, rows_per_call
             samples.missing.append(n)
         else:
             samples.values[n] = value
+    without_stats = sorted({uses[n].table for n in samples.missing if uses[n] is not None and uses[n].table}
+                           - {table for table, _ in stats})
+    samples.unanalyzed = _never_analyzed(db, without_stats)
     return samples
+
+
+def _never_analyzed(db: TrialDatabase, tables: list[str]) -> list[str]:
+    """Tables without any pg_stats row that are not known to be empty: ANALYZE has never run on them."""
+    if not tables:
+        return []
+    rows = db.query(sql.SQL(RELTUPLES_SQL).format(tables=sql.SQL(", ").join(sql.Literal(t) for t in tables)))
+    empty = {str(r["name"]) for r in rows if float(r["reltuples"] or 0) == 0}
+    return [t for t in tables if t not in empty]
 
 
 def _sample(db: TrialDatabase, use: ParamUse | None, stats: dict, samples: Samples) -> str | None:
@@ -669,7 +783,7 @@ def _sample(db: TrialDatabase, use: ParamUse | None, stats: dict, samples: Sampl
     return db.render(literal)
 
 
-def summarize_plan(output: dict, table: str, trial_index: str | None) -> PlanSummary:
+def summarize_plan(output: dict, table: str, watched: str | None, *, rename: bool = True) -> PlanSummary:
     plan = output["Plan"]
     root = build_tree(plan)
     node_text, index = f"no scan of {table}", None
@@ -678,8 +792,8 @@ def summarize_plan(output: dict, table: str, trial_index: str | None) -> PlanSum
             names = index_names(node)
             node_text, index = node.type, (names[0] if names else None)
             break
-    uses = trial_index is not None and trial_index in index_names(root)
-    if index is not None and index == trial_index:
+    uses = watched is not None and watched in index_names(root)
+    if rename and index is not None and index == watched:
         index = "the trial index"
     return PlanSummary(node_text, index, float(plan.get("Total Cost") or 0.0), uses)
 
@@ -688,7 +802,7 @@ def _top_blocks(plan: dict) -> float:
     return float(plan.get("Shared Hit Blocks") or 0) + float(plan.get("Shared Read Blocks") or 0)
 
 
-def measure(db: TrialDatabase, select_sql: str, runs: int, trial_index: str | None = None) -> tuple[Measurement, bool]:
+def measure(db: TrialDatabase, select_sql: str, runs: int, watched: str | None = None) -> tuple[Measurement, bool]:
     runs = max(1, runs)
     try:
         db.explain(select_sql, analyze=True)
@@ -700,8 +814,13 @@ def measure(db: TrialDatabase, select_sql: str, runs: int, trial_index: str | No
                          f"({exc.condition or 'error'})") from None
     blocks = [_top_blocks(o["Plan"]) for o in outputs]
     times = [float(o.get("Execution Time") or 0.0) for o in outputs]
-    used = trial_index is not None and trial_index in index_names(build_tree(outputs[-1]["Plan"]))
+    used = watched is not None and watched in index_names(build_tree(outputs[-1]["Plan"]))
     return Measurement(statistics.median(blocks), statistics.median(times), runs), used
+
+
+def halved(before: float, after: float) -> bool:
+    cheap = before < TRIAL_CHEAP_LIMIT and after < TRIAL_CHEAP_LIMIT
+    return not cheap and before > 0 and after <= before / 2
 
 
 def classify(used: bool, before: Measurement | None, after: Measurement | None, cost_before: float,
@@ -712,8 +831,8 @@ def classify(used: bool, before: Measurement | None, after: Measurement | None, 
         if before.timed_out:
             return TRIAL_CONFIRMED
         if before.blocks is not None:
-            return TRIAL_CONFIRMED if before.blocks > 0 and after.blocks <= before.blocks / 2 else TRIAL_SMALL_GAIN
-    return TRIAL_CONFIRMED if cost_before > 0 and cost_after <= cost_before / 2 else TRIAL_SMALL_GAIN
+            return TRIAL_CONFIRMED if halved(before.blocks, after.blocks) else TRIAL_SMALL_GAIN
+    return TRIAL_CONFIRMED if halved(cost_before, cost_after) else TRIAL_SMALL_GAIN
 
 
 def production_rows(f: Finding, table: str) -> float | None:
@@ -738,20 +857,26 @@ def trial_finding(db: TrialDatabase, f: Finding, check: TrialCheck) -> TrialResu
         result.reason = f"table {candidate.table_text} does not exist on the trial database"
         return result
     table = rows[0]
-    existing = collect.to_list(table["columns"])
-    missing = [c for c in candidate.columns + candidate.predicate_columns if c not in existing]
+    columns = collect.to_list(table["columns"])
+    missing = list(dict.fromkeys(c for c in candidate.columns + candidate.predicate_columns if c not in columns))
     if missing:
-        result.reason = (f"column {', '.join(dict.fromkeys(missing))} of {candidate.table_text} does not exist on "
-                         "the trial database")
-        return result
-    if not collect.to_bool(table["owns"]):
-        result.reason = f"role {check.role} does not own {candidate.table_text} on the trial database"
-        return result
-    if not collect.to_bool(table["schema_create"]):
-        result.reason = f"role {check.role} has no CREATE privilege on schema {table['schema']} of the trial database"
+        verb = "does" if len(missing) == 1 else "do"
+        result.reason = (f"{'column' if len(missing) == 1 else 'columns'} {', '.join(missing)} of "
+                         f"{candidate.table_text} {verb} not exist on the trial database")
         return result
     reltuples = float(table["reltuples"] or 0)
     result.trial_rows = reltuples if reltuples >= 0 else None
+    existing = db.existing_index(candidate)
+    if existing is None:
+        if not collect.to_bool(table["owns"]):
+            result.reason = f"role {check.role} does not own {candidate.table_text} on the trial database"
+            return result
+        if not collect.to_bool(table["schema_create"]):
+            result.reason = (f"role {check.role} has no CREATE privilege on schema {table['schema']} of the trial "
+                             "database")
+            return result
+    else:
+        result.status, result.existing_index = TRIAL_ALREADY_PRESENT, existing
     select, why = select_form(f.statement.query)
     if select is None:
         result.reason = why
@@ -760,9 +885,19 @@ def trial_finding(db: TrialDatabase, f: Finding, check: TrialCheck) -> TrialResu
     samples = sample_values(db, select, types, f.statement.rows_per_call, str(table["schema"]))
     result.sample_values = samples.describe()
     result.missing_samples = samples.missing
+    result.unanalyzed_tables = samples.unanalyzed
     measured_sql = apply_values(select, samples.values) if not samples.missing else None
     generic = check.version_num >= 160000
     plan_sql = select if generic else substitute_params(select, types, f.statement.rows_per_call).sql
+    if existing is not None:
+        result.plan_after = summarize_plan(db.explain(plan_sql, generic=generic), candidate.table, existing,
+                                           rename=False)
+        result.existing_used = result.plan_after.uses_trial_index
+        if measured_sql is not None:
+            result.measured_after, used = measure(db, measured_sql, db.settings.runs, existing)
+            if not result.measured_after.timed_out:
+                result.existing_used = used
+        return result
     result.plan_before = summarize_plan(db.explain(plan_sql, generic=generic), candidate.table, None)
     if measured_sql is not None:
         result.measured_before, _ = measure(db, measured_sql, db.settings.runs)

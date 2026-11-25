@@ -1,0 +1,181 @@
+import json
+from pathlib import Path
+
+import httpx
+import jsonschema
+import pytest
+from client_fixtures import FIXTURES, SECRETS, documents, full_review, stopped_review
+from fakes import TRIAL_STATS, demo_source, readonly_row
+from typer.testing import CliRunner
+
+from mirqab import api, cli, export
+from mirqab.config import Config, save_config
+from mirqab.slack import BotTransport
+from mirqab.sources import make_source
+
+SCHEMA = json.loads((Path(__file__).resolve().parent.parent / "docs" / "review.schema.json").read_text())
+VALIDATOR = jsonschema.Draft202012Validator(SCHEMA)
+DSN = "postgresql://reader:hunter2hunter2@db.internal:5432/shop"
+TOKEN = "xoxb-9999-8888-TOPSECRETTOKEN"
+
+
+def test_schema_is_valid_draft_2020_12():
+    jsonschema.Draft202012Validator.check_schema(SCHEMA)
+    assert SCHEMA["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+
+
+def test_fixtures_are_up_to_date():
+    for name, text in documents().items():
+        path = FIXTURES / name
+        assert path.exists() and path.read_text() == text, (
+            f"{path} is out of date; run `uv run python tests/client_fixtures.py` and review the diff")
+
+
+@pytest.mark.parametrize("name", ["review.json", "review-stopped.json"])
+def test_fixtures_validate_and_carry_no_secrets_or_sample_values(name):
+    text = (FIXTURES / name).read_text()
+    VALIDATOR.validate(json.loads(text))
+    for secret in SECRETS:
+        assert secret not in text
+    distinctive = {"4711", "3999", "conn-500", "conn-750", "conn-999"}
+    assert distinctive <= {str(r[k]) for r in TRIAL_STATS for k in r}
+    assert not any(value in text for value in distinctive)
+
+
+def test_error_document_validates():
+    VALIDATOR.validate(export.error_to_dict("Slack is not configured"))
+    with pytest.raises(jsonschema.ValidationError):
+        VALIDATOR.validate({"schema": 1, "error": "x", "database": "shop"})
+
+
+def test_full_fixture_covers_what_the_wrappers_test():
+    doc = json.loads((FIXTURES / "review.json").read_text())
+    statuses = {f["trial"]["status"] for f in doc["findings"] if f["trial"]}
+    assert {"confirmed", "already_present"} <= statuses
+    confirmed = next(f for f in doc["findings"] if f["trial"] and f["trial"]["status"] == "confirmed")
+    assert confirmed["candidate_index"].startswith("CREATE INDEX CONCURRENTLY")
+    assert isinstance(confirmed["trial"]["blocks_before"], float) and confirmed["trial"]["build_ms"] == 250.0
+    present = next(f for f in doc["findings"] if f["trial"] and f["trial"]["status"] == "already_present")
+    assert present["trial"]["existing_index"] == "IX_CheckoutSessions_ConnectionId_Open"
+    assert any(f["candidate_index"] is None and f["trial"] is None for f in doc["findings"])
+    assert doc["inactive"] and doc["previous_reading"] == "2026-11-22T06:00:00Z"
+    assert all(doc["hygiene"][k] for k in ("unused", "duplicates", "invalid", "fk_missing"))
+    assert any(f["explained"] for f in doc["findings"]) and doc["llm"]["model"] == "fixture-model"
+    assert doc["stopped"] is None and doc["schema"] == 1 and doc["generated_at"].endswith("Z")
+    assert isinstance(doc["findings"][0]["calls"], int) and isinstance(doc["findings"][0]["share_pct"], float)
+    stopped = json.loads((FIXTURES / "review-stopped.json").read_text())
+    assert stopped["stopped"].startswith("pg_stat_statements is not installed")
+    assert stopped["period"] is None and stopped["findings"] == []
+
+
+def test_review_to_dict_matches_the_document_the_fixtures_hold():
+    assert export.review_to_dict(full_review())["findings"][1]["trial"]["status"] == "confirmed"
+    assert export.review_to_dict(stopped_review())["slack"] == {"posted": True, "messages": 1, "error": None}
+
+
+# --- mirqab run --json ----------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    config = tmp_path / "config.toml"
+    save_config(Config(source_type="postgres", slack_method="bot", slack_channel="C0123"), config)
+    monkeypatch.setenv("MIRQAB_POSTGRES_DSN", DSN)
+    monkeypatch.setenv("MIRQAB_SLACK_TOKEN", TOKEN)
+    monkeypatch.setattr(cli, "make_source", lambda cfg: demo_source())
+    return tmp_path, config
+
+
+def run(tmp, config, *extra):
+    return CliRunner().invoke(cli.app, ["run", "--json", "--config", str(config), "--state", str(tmp / "s.db"),
+                                        "--output", str(tmp / "r.md"), *extra])
+
+
+def test_json_dry_run_prints_one_document_and_nothing_else(env):
+    tmp, config = env
+    result = run(tmp, config, "--dry-run", "--no-llm")
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)
+    VALIDATOR.validate(doc)
+    assert doc["database"] == "shop" and len(doc["findings"]) == 7
+    assert doc["slack"] == {"posted": False, "messages": 0, "error": None}
+    assert doc["report_path"] == str(tmp / "r.md") and (tmp / "r.md").exists()
+    assert "----- Slack message 1 of" in result.stderr and "nothing was sent" in result.stderr
+    assert "hunter2" not in result.stdout and TOKEN not in result.stdout
+
+
+def test_json_run_posts_and_reports_the_count(env, monkeypatch):
+    tmp, config = env
+    posted = []
+
+    def handler(request):
+        posted.append(json.loads(request.content))
+        return httpx.Response(200, json={"ok": True, "ts": "1.1"})
+
+    monkeypatch.setattr(api, "BotTransport", lambda token, channel: BotTransport(
+        token, channel, transport=httpx.MockTransport(handler)))
+    result = run(tmp, config)
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)
+    assert doc["slack"] == {"posted": True, "messages": len(posted), "error": None} and len(posted) > 1
+    assert f"Posted {len(posted)} Slack message(s)." in result.stderr
+
+
+def test_json_slack_failure_still_prints_the_review_and_fails(env, monkeypatch):
+    tmp, config = env
+    monkeypatch.setattr(api, "BotTransport", lambda token, channel: BotTransport(
+        token, channel, transport=httpx.MockTransport(
+            lambda r: httpx.Response(200, json={"ok": False, "error": "channel_not_found"}))))
+    result = run(tmp, config)
+    assert result.exit_code == 1
+    doc = json.loads(result.stdout)
+    VALIDATOR.validate(doc)
+    assert doc["slack"]["posted"] is False and doc["slack"]["error"].startswith("Slack refused the message")
+
+
+def test_json_failures_before_a_review_print_an_error_document(env, monkeypatch):
+    tmp, config = env
+    monkeypatch.delenv("MIRQAB_SLACK_TOKEN")
+    result = run(tmp, config)
+    assert result.exit_code == 2
+    assert json.loads(result.stdout) == {"schema": 1, "error": "Slack is not configured: run `mirqab init`, set "
+                                                             "MIRQAB_SLACK_TOKEN and a channel, or use --dry-run / "
+                                                             "--no-slack."}
+    source = demo_source()
+    source.responses["readonly"] = [readonly_row(role="postgres", rolsuper=True)]
+    monkeypatch.setattr(cli, "make_source", lambda cfg: source)
+    result = run(tmp, config, "--dry-run")
+    assert result.exit_code == 1
+    doc = json.loads(result.stdout)
+    VALIDATOR.validate(doc)
+    assert doc == {"schema": 1, "error": "refusing to continue: Mirqab needs access that cannot change data."}
+    assert "Role postgres is a superuser." in result.stderr
+    monkeypatch.delenv("MIRQAB_POSTGRES_DSN")
+    monkeypatch.setattr(cli, "make_source", make_source)
+    result = run(tmp, config, "--dry-run")
+    assert result.exit_code == 1
+    assert json.loads(result.stdout) == {"schema": 1, "error": "PostgreSQL source needs a DSN (MIRQAB_POSTGRES_DSN)"}
+
+
+def test_json_output_redacts_secrets_in_errors(env, monkeypatch):
+    tmp, config = env
+
+    def broken(cfg):
+        raise cli.SourceError(f"connection refused for {cfg.postgres_dsn}")
+
+    monkeypatch.setattr(cli, "make_source", broken)
+    result = run(tmp, config, "--dry-run")
+    assert result.exit_code == 1
+    assert "hunter2" not in result.stdout and json.loads(result.stdout)["error"].startswith("connection refused")
+
+
+def test_cli_and_library_produce_the_same_document(env, monkeypatch, tmp_path):
+    tmp, config = env
+    result = run(tmp, config, "--dry-run", "--no-llm")
+    from_cli = json.loads(result.stdout)
+    monkeypatch.setattr(api, "make_source", lambda cfg: demo_source())
+    review = api.run_review(api.load_config(config), state_path=tmp_path / "other.db", llm=False)
+    from_api = api.review_to_dict(review)
+    for doc in (from_cli, from_api):
+        doc.pop("report_path"), doc.pop("slack")
+    assert from_cli == from_api

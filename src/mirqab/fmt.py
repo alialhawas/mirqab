@@ -56,6 +56,15 @@ def plural(n: int, word: str, words: str | None = None) -> str:
     return f"{n} {word if n == 1 else (words or word + 's')}"
 
 
+def count(value: float, word: str, words: str | None = None) -> str:
+    text = num(value)
+    return f"{text} {word if text == '1' else (words or word + 's')}"
+
+
+def change(before: float, after: float, word: str, words: str | None = None) -> str:
+    return f"{num(before)} → {count(after, word, words)}"
+
+
 def day(value: datetime | None) -> str:
     return value.strftime("%Y-%m-%d") if value else "never"
 

@@ -1,0 +1,324 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Mirqab review",
+  "description": "The document `mirqab run --json` prints to stdout (schema version 1): either a review or an error.",
+  "oneOf": [
+    {"$ref": "#/$defs/review"},
+    {"$ref": "#/$defs/error"}
+  ],
+  "$defs": {
+    "nullableString": {"type": ["string", "null"]},
+    "nullableNumber": {"type": ["number", "null"]},
+    "nullableInteger": {"type": ["integer", "null"]},
+    "timestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$",
+      "description": "ISO 8601, UTC, whole seconds."
+    },
+    "nullableTimestamp": {
+      "oneOf": [{"$ref": "#/$defs/timestamp"}, {"type": "null"}]
+    },
+    "error": {
+      "type": "object",
+      "description": "A failure before a review existed; the exit code is not 0.",
+      "additionalProperties": false,
+      "required": ["schema", "error"],
+      "properties": {
+        "schema": {"const": 1},
+        "error": {"type": "string"}
+      }
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "mirqab_version", "database", "source", "server_version", "generated_at", "stopped",
+                   "period", "covered_share_pct", "notes", "roles", "thresholds", "findings", "inactive",
+                   "previous_reading", "hygiene", "other_users", "llm", "trial", "slack", "report_path"],
+      "properties": {
+        "schema": {"const": 1},
+        "mirqab_version": {"type": "string"},
+        "database": {"type": "string"},
+        "source": {"type": "string", "description": "The reviewed source, without credentials."},
+        "server_version": {"type": "string"},
+        "generated_at": {"$ref": "#/$defs/timestamp"},
+        "stopped": {
+          "$ref": "#/$defs/nullableString",
+          "description": "Why the review stopped early (for example pg_stat_statements is missing); null otherwise."
+        },
+        "period": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["start", "end", "days", "first_run"],
+              "properties": {
+                "start": {"$ref": "#/$defs/timestamp"},
+                "end": {"$ref": "#/$defs/timestamp"},
+                "days": {"type": "number"},
+                "first_run": {"type": "boolean"}
+              }
+            },
+            {"type": "null"}
+          ]
+        },
+        "covered_share_pct": {"type": "number", "description": "Sum of the findings' shares of database time."},
+        "notes": {"type": "array", "items": {"type": "string"}},
+        "roles": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["reviewed", "auto_selected", "ignored"],
+          "properties": {
+            "reviewed": {"type": "array", "items": {"type": "string"}},
+            "auto_selected": {"type": "boolean"},
+            "ignored": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["role", "reason"],
+                "properties": {"role": {"type": "string"}, "reason": {"type": "string"}}
+              }
+            }
+          }
+        },
+        "thresholds": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["min_calls", "min_share_pct"],
+          "properties": {"min_calls": {"type": "integer"}, "min_share_pct": {"type": "number"}}
+        },
+        "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
+        "inactive": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["label", "share_pct", "calls_per_day", "expected_calls"],
+            "properties": {
+              "label": {"type": "string"},
+              "share_pct": {"type": "number"},
+              "calls_per_day": {"type": "number"},
+              "expected_calls": {"type": "number"}
+            }
+          }
+        },
+        "previous_reading": {"$ref": "#/$defs/nullableTimestamp"},
+        "hygiene": {"$ref": "#/$defs/hygiene"},
+        "other_users": {"type": "array", "items": {"$ref": "#/$defs/otherUser"}},
+        "llm": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["model", "overview"],
+              "properties": {"model": {"type": "string"}, "overview": {"$ref": "#/$defs/nullableString"}}
+            },
+            {"type": "null"}
+          ]
+        },
+        "trial": {"oneOf": [{"$ref": "#/$defs/trialSummary"}, {"type": "null"}]},
+        "slack": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["posted", "messages", "error"],
+          "properties": {
+            "posted": {"type": "boolean"},
+            "messages": {"type": "integer", "minimum": 0},
+            "error": {"$ref": "#/$defs/nullableString"}
+          }
+        },
+        "report_path": {"$ref": "#/$defs/nullableString", "description": "The Markdown report written by this run."}
+      }
+    },
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rank", "label", "kind", "tables", "role", "queryid", "rule", "headline", "reason", "explanation",
+                   "share_pct", "calls", "calls_per_day", "mean_ms", "blocks_per_call", "rows_per_call", "disk_share",
+                   "flags", "candidate_index", "plan_note", "statement", "explained", "trial"],
+      "properties": {
+        "rank": {"type": "integer", "minimum": 1},
+        "label": {"type": "string"},
+        "kind": {"type": "string", "description": "SELECT, UPDATE, DELETE, INSERT, …"},
+        "tables": {"type": "array", "items": {"type": "string"}},
+        "role": {"type": "string"},
+        "queryid": {"type": "string"},
+        "rule": {
+          "type": "string",
+          "description": "The diagnosis code.",
+          "enum": ["lock_wait", "repeated_subquery", "seq_scan_big_table", "index_then_filter", "join_then_filter",
+                   "sort_before_limit", "high_frequency", "heavy_read", "review_manually"]
+        },
+        "headline": {"type": "string"},
+        "reason": {"type": "string"},
+        "explanation": {"type": "string"},
+        "share_pct": {"type": "number"},
+        "calls": {"type": "integer"},
+        "calls_per_day": {"type": "number"},
+        "mean_ms": {"type": "number"},
+        "blocks_per_call": {"type": "number"},
+        "rows_per_call": {"type": "number"},
+        "disk_share": {"$ref": "#/$defs/nullableNumber", "description": "Fraction (0 to 1) of the time spent reading from disk; null when not tracked."},
+        "flags": {"type": "array", "items": {"type": "string"}},
+        "candidate_index": {"$ref": "#/$defs/nullableString"},
+        "plan_note": {"type": "string"},
+        "statement": {"type": "string", "description": "The statement text as pg_stat_statements stores it."},
+        "explained": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["what_it_does", "why_slow", "what_to_try", "watch_out"],
+              "properties": {
+                "what_it_does": {"type": "string"},
+                "why_slow": {"type": "string"},
+                "what_to_try": {"type": "string"},
+                "watch_out": {"type": "string"}
+              }
+            },
+            {"type": "null"}
+          ]
+        },
+        "trial": {"oneOf": [{"$ref": "#/$defs/trial"}, {"type": "null"}]}
+      }
+    },
+    "trial": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "sentence", "reason", "trial_rows", "production_rows", "build_ms", "index_bytes",
+                   "blocks_before", "blocks_after", "ms_before", "ms_after", "cost_before", "cost_after",
+                   "timed_out_before", "timed_out_after", "existing_index", "existing_index_used", "missing_samples",
+                   "unanalyzed_tables"],
+      "properties": {
+        "status": {"enum": ["confirmed", "used_small_gain", "not_used", "already_present", "untested"]},
+        "sentence": {"type": "string", "description": "The result sentence the reports show."},
+        "reason": {"$ref": "#/$defs/nullableString"},
+        "trial_rows": {"$ref": "#/$defs/nullableInteger"},
+        "production_rows": {"$ref": "#/$defs/nullableInteger"},
+        "build_ms": {"$ref": "#/$defs/nullableNumber"},
+        "index_bytes": {"$ref": "#/$defs/nullableInteger"},
+        "blocks_before": {"$ref": "#/$defs/nullableNumber"},
+        "blocks_after": {"$ref": "#/$defs/nullableNumber"},
+        "ms_before": {"$ref": "#/$defs/nullableNumber"},
+        "ms_after": {"$ref": "#/$defs/nullableNumber"},
+        "cost_before": {"$ref": "#/$defs/nullableNumber"},
+        "cost_after": {"$ref": "#/$defs/nullableNumber"},
+        "timed_out_before": {"type": "boolean"},
+        "timed_out_after": {"type": "boolean"},
+        "existing_index": {"$ref": "#/$defs/nullableString", "description": "Set with status already_present."},
+        "existing_index_used": {"type": ["boolean", "null"]},
+        "missing_samples": {"type": "array", "items": {"type": "integer"}},
+        "unanalyzed_tables": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "trialSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["database", "host", "role", "tested", "candidates", "reason", "warnings"],
+      "properties": {
+        "database": {"$ref": "#/$defs/nullableString"},
+        "host": {"$ref": "#/$defs/nullableString"},
+        "role": {"$ref": "#/$defs/nullableString"},
+        "tested": {"type": "integer", "minimum": 0},
+        "candidates": {"type": "integer", "minimum": 0},
+        "reason": {"$ref": "#/$defs/nullableString", "description": "Why the trial did not run; null when it ran."},
+        "warnings": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "hygiene": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["unused", "duplicates", "invalid", "fk_missing"],
+      "properties": {
+        "unused": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["index", "table", "schema", "bytes", "scans", "last_scan", "table_writes"],
+            "properties": {
+              "index": {"type": "string"},
+              "table": {"type": "string"},
+              "schema": {"type": "string"},
+              "bytes": {"type": "integer"},
+              "scans": {"type": "integer"},
+              "last_scan": {"$ref": "#/$defs/nullableTimestamp"},
+              "table_writes": {"type": "integer"}
+            }
+          }
+        },
+        "duplicates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["index", "table", "schema", "bytes", "scans", "covered_by"],
+            "properties": {
+              "index": {"type": "string"},
+              "table": {"type": "string"},
+              "schema": {"type": "string"},
+              "bytes": {"type": "integer"},
+              "scans": {"type": "integer"},
+              "covered_by": {"type": "string"}
+            }
+          }
+        },
+        "invalid": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["index", "table", "schema", "bytes"],
+            "properties": {
+              "index": {"type": "string"},
+              "table": {"type": "string"},
+              "schema": {"type": "string"},
+              "bytes": {"type": "integer"}
+            }
+          }
+        },
+        "fk_missing": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["constraint", "table", "schema", "columns", "referenced_table", "table_rows"],
+            "properties": {
+              "constraint": {"type": "string"},
+              "table": {"type": "string"},
+              "schema": {"type": "string"},
+              "columns": {"type": "array", "items": {"type": "string"}},
+              "referenced_table": {"type": "string"},
+              "table_rows": {"type": "integer"}
+            }
+          }
+        }
+      }
+    },
+    "otherUser": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "share_pct", "hours", "slow_statements", "heaviest"],
+      "properties": {
+        "role": {"type": "string"},
+        "share_pct": {"type": "number", "description": "Share of all database time in the period."},
+        "hours": {"type": "number"},
+        "slow_statements": {"type": "integer"},
+        "heaviest": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["statement", "calls", "mean_ms", "blocks_per_call"],
+            "properties": {
+              "statement": {"type": "string"},
+              "calls": {"type": "integer"},
+              "mean_ms": {"type": "number"},
+              "blocks_per_call": {"type": "number"}
+            }
+          }
+        }
+      }
+    }
+  }
+}

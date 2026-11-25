@@ -11,7 +11,7 @@ from typer.testing import CliRunner
 from mirqab import cli
 from mirqab.analyze.plans import candidate_index_sql
 from mirqab.config import Config, ReviewSettings, TrialSettings, save_config
-from mirqab.models import TRIAL_CONFIRMED, TRIAL_UNTESTED, Finding, PeriodStatement, Review
+from mirqab.models import TRIAL_ALREADY_PRESENT, TRIAL_CONFIRMED, TRIAL_UNTESTED, Finding, PeriodStatement, Review
 from mirqab.report_slack import render_finding, render_summary
 from mirqab.sources.postgres import PostgresSource
 from mirqab.trial import SAME_DATABASE, TrialDatabase, run_trials
@@ -251,4 +251,83 @@ def test_run_dry_run_with_trial_end_to_end(server, tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert "*Tested on staging*" in result.output and "Trial: confirmed," in result.output
     assert "owner" not in result.output.replace("staging_owner", "")
+    assert trial_indexes(server, "staging") == []
+
+
+def test_an_equivalent_index_on_staging_is_reported_not_built(server):
+    with server.admin("staging") as conn:
+        conn.execute("SET ROLE staging_owner")
+        conn.execute('CREATE INDEX "IX_CheckoutSessions_ConnectionId_Open" ON "CheckoutSessions" '
+                     '("ConnectionId") WHERE ("DisconnectedAt" IS NULL)')
+        conn.execute("CREATE INDEX orders_status_customer_id_idx ON orders (status, customer_id)")
+    cfg = Config(source_type="postgres", postgres_dsn=server.reader, trial_dsn=server.staging,
+                 trial=TrialSettings(confirmed_not_production=True))
+    review = demo_review()
+    try:
+        with PostgresSource(server.reader) as source:
+            summary = run_trials(review, cfg, source)
+        for f in review.findings:
+            print(f"\n{render_finding(f)}")
+        assert summary.reason == "" and summary.tested == 2
+        update, select = (f.trial for f in review.findings)
+        assert update.status == TRIAL_ALREADY_PRESENT, update
+        assert update.existing_index == "IX_CheckoutSessions_ConnectionId_Open" and update.existing_used
+        assert update.plan_after.index == "IX_CheckoutSessions_ConnectionId_Open"
+        assert update.measured_after.blocks is not None and update.build_seconds is None
+        assert select.existing_index is None and select.build_seconds is not None
+        assert "Trial: staging already has this index." in render_summary(review)
+        assert trial_indexes(server, "staging") == []
+    finally:
+        with server.admin("staging") as conn:
+            conn.execute('DROP INDEX "IX_CheckoutSessions_ConnectionId_Open"')
+            conn.execute("DROP INDEX orders_status_customer_id_idx")
+
+
+def test_a_never_analysed_table_gets_the_analyze_advice(server):
+    with server.admin("staging") as conn:
+        conn.execute("CREATE TABLE fresh (id bigint PRIMARY KEY, k text NOT NULL) WITH (autovacuum_enabled = off)")
+        conn.execute("INSERT INTO fresh SELECT i, 'k' || (i % 500) FROM generate_series(1, 20000) AS i")
+        conn.execute("ALTER TABLE fresh OWNER TO staging_owner")
+    cfg = Config(source_type="postgres", postgres_dsn=server.reader, trial_dsn=server.staging,
+                 trial=TrialSettings(confirmed_not_production=True))
+    review = Review(database="postgres", source_name="it", server_version="17", generated_at=datetime.now(UTC),
+                    period=None, findings=[finding(1, "SELECT * FROM fresh WHERE k = $1", "fresh", ["k"])])
+    try:
+        with PostgresSource(server.reader) as source:
+            run_trials(review, cfg, source)
+        t = review.findings[0].trial
+        print(f"\n{render_finding(review.findings[0])}")
+        assert t.tested and t.missing_samples == [1] and t.unanalyzed_tables == ["fresh"], t
+        assert ('Table fresh has no statistics on the trial database. Run ANALYZE "fresh" there and try again.'
+                in render_finding(review.findings[0]))
+        with server.admin("staging") as conn:
+            row = conn.execute("SELECT last_analyze, last_autoanalyze FROM pg_stat_user_tables "
+                               "WHERE relname = 'fresh'").fetchone()
+            assert row == {"last_analyze": None, "last_autoanalyze": None}
+        assert trial_indexes(server, "staging") == []
+    finally:
+        with server.admin("staging") as conn:
+            conn.execute("DROP TABLE fresh")
+
+
+def test_run_json_with_trial_end_to_end(server, tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+
+    import jsonschema
+
+    schema = json.loads((Path(__file__).resolve().parent.parent / "docs" / "review.schema.json").read_text())
+    config = tmp_path / "config.toml"
+    save_config(Config(source_type="postgres", review=ReviewSettings(app_roles=["app"]),
+                       trial=TrialSettings(confirmed_not_production=True)), config)
+    monkeypatch.setenv("MIRQAB_POSTGRES_DSN", server.reader)
+    monkeypatch.setenv("MIRQAB_TRIAL_DSN", server.staging)
+    result = CliRunner().invoke(cli.app, ["run", "--json", "--dry-run", "--trial", "--no-llm", "--config", str(config),
+                                          "--state", str(tmp_path / "s.db"), "--output", str(tmp_path / "r.md")])
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)
+    jsonschema.Draft202012Validator(schema).validate(doc)
+    assert doc["trial"]["database"] == "staging" and doc["trial"]["tested"] >= 1
+    assert any(f["trial"] and f["trial"]["status"] == "confirmed" for f in doc["findings"])
+    assert "owner" not in result.stdout.replace("staging_owner", "")
     assert trial_indexes(server, "staging") == []

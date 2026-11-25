@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "mirqab_version": "0.4.0",
+  "database": "shop",
+  "source": "fake://demo",
+  "server_version": "17.2",
+  "generated_at": "2026-11-22T06:00:00Z",
+  "stopped": "pg_stat_statements is not installed in this database. Enable it: add pg_stat_statements to shared_preload_libraries (managed services: the parameter group / server flags), restart, then run CREATE EXTENSION pg_stat_statements; in this database.",
+  "period": null,
+  "covered_share_pct": 0.0,
+  "notes": [],
+  "roles": {
+    "reviewed": [],
+    "auto_selected": false,
+    "ignored": []
+  },
+  "thresholds": {
+    "min_calls": 1000,
+    "min_share_pct": 1.0
+  },
+  "findings": [],
+  "inactive": [],
+  "previous_reading": null,
+  "hygiene": {
+    "unused": [],
+    "duplicates": [],
+    "invalid": [],
+    "fk_missing": []
+  },
+  "other_users": [],
+  "llm": null,
+  "trial": null,
+  "slack": {
+    "posted": true,
+    "messages": 1,
+    "error": null
+  },
+  "report_path": "mirqab-2026-11-22.md"
+}

@@ -230,6 +230,9 @@ TRIAL_CONFIRMED = "confirmed"
 TRIAL_SMALL_GAIN = "used_small_gain"
 TRIAL_NOT_USED = "not_used"
 TRIAL_UNTESTED = "untested"
+TRIAL_ALREADY_PRESENT = "already_present"
+TRIAL_STATUSES = (TRIAL_CONFIRMED, TRIAL_SMALL_GAIN, TRIAL_NOT_USED, TRIAL_ALREADY_PRESENT, TRIAL_UNTESTED)
+TRIAL_CHEAP_LIMIT = 10.0
 
 
 @dataclass
@@ -263,6 +266,9 @@ class TrialResult:
     measured_after: Measurement | None = None
     sample_values: str = ""
     missing_samples: list[int] = field(default_factory=list)
+    unanalyzed_tables: list[str] = field(default_factory=list)
+    existing_index: str | None = None
+    existing_used: bool | None = None
 
     @property
     def tested(self) -> bool:
@@ -401,6 +407,14 @@ class InactiveStatement:
 
 
 @dataclass
+class Delivery:
+    posted: bool = False
+    messages: int = 0
+    error: str = ""
+    report_path: str | None = None
+
+
+@dataclass
 class Review:
     database: str
     source_name: str
@@ -425,6 +439,7 @@ class Review:
     inactive: list[InactiveStatement] = field(default_factory=list)
     inactive_unchecked: bool = False
     trial: TrialSummary | None = None
+    delivery: Delivery = field(default_factory=Delivery)
 
     @property
     def covered_share_pct(self) -> float:

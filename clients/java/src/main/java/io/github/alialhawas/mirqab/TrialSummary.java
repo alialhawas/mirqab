@@ -1,0 +1,29 @@
+package io.github.alialhawas.mirqab;
+
+import java.util.List;
+
+/**
+ * The staging trial step of a review.
+ *
+ * @param database the trial database, or {@code null}
+ * @param host the trial database host and port, or {@code null}
+ * @param role the role used on the trial database, or {@code null}
+ * @param tested the number of candidate indexes that were tested
+ * @param candidates the number of findings with a candidate index
+ * @param reason why the trial did not run, or {@code null} when it ran
+ * @param warnings problems noticed on the trial database
+ */
+public record TrialSummary(
+        String database,
+        String host,
+        String role,
+        int tested,
+        int candidates,
+        String reason,
+        List<String> warnings) {
+
+    /** Copies the list so it cannot be changed. */
+    public TrialSummary {
+        warnings = Lists.copy(warnings);
+    }
+}

@@ -3,7 +3,7 @@
 A thin .NET client for [Mirqab](https://github.com/alialhawas/mirqab), the read-only PostgreSQL review
 that reports slow statements, candidate indexes and index clean-up. It does not reimplement the
 analysis: it starts the `mirqab` engine as a process (`mirqab run --json`), reads the one JSON document
-the engine prints ([`docs/review.schema.json`](https://github.com/alialhawas/mirqab/blob/main/docs/review.schema.json), schema version 1) and
+the engine prints ([`docs/review.schema.json`](https://github.com/alialhawas/mirqab/blob/dev/docs/review.schema.json), schema version 1) and
 returns it as typed records.
 
 Targets `net8.0`; no dependencies beyond the base class library.
@@ -106,4 +106,4 @@ from a local feed.
 
 ## License
 
-MIT, see [LICENSE](https://github.com/alialhawas/mirqab/blob/main/LICENSE).
+MIT, see [LICENSE](https://github.com/alialhawas/mirqab/blob/dev/LICENSE).

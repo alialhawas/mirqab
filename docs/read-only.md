@@ -1,0 +1,95 @@
+# Read-only guarantee
+
+Mirqab never writes to the database it reviews. It only reads it.
+
+- Every query passes a guard before it is sent: the first keyword must be `SELECT`, `WITH`,
+  `EXPLAIN` or `SHOW`; more than one statement is refused; `EXPLAIN ANALYZE` is refused (it
+  executes the statement); `SELECT … INTO`, `FOR UPDATE/SHARE`, data-modifying CTEs and functions
+  that change server state (`pg_stat_statements_reset`, `pg_terminate_backend`, `set_config`,
+  `nextval`, …) are refused.
+- A direct connection also sets `default_transaction_read_only = on`, `statement_timeout = '60s'`
+  and `application_name = 'mirqab'`.
+- Plans use `EXPLAIN (GENERIC_PLAN, FORMAT JSON)` or plain `EXPLAIN (FORMAT JSON)`; neither runs the
+  statement.
+
+The guard is a second line of defence. The first is a reader role that cannot write, and Mirqab
+checks it every time ([Read-only check](#read-only-check)). Nothing on this page changes when the staging trial is
+turned on.
+
+## The one place Mirqab writes: the optional trial database
+
+If you set up a [staging trial](staging-trial.md), Mirqab opens a second, separately configured connection to a
+database that is not production. That database is the only place Mirqab ever writes, and the only thing it writes
+there is one temporary index at a time, which Mirqab creates and drops again itself:
+
+- The trial connection runs with `default_transaction_read_only = on`. It is turned off only around one
+  `CREATE INDEX CONCURRENTLY` or `DROP INDEX CONCURRENTLY IF EXISTS` statement, and turned on again right after.
+- The `CREATE INDEX` accepts only the exact text Mirqab's candidate generator produces. Mirqab parses it, checks it is
+  byte for byte what the generator would write for those parts, renames the index to `mirqab_trial_<8 hex
+  characters>`, and rebuilds the statement with psycopg's SQL composition (identifiers and literals are quoted by
+  psycopg, nothing is pasted). Other DDL, several statements, a system schema, an expression index or a partial-index
+  condition with anything but columns, constants, `=`, `<>`, `IS [NOT] NULL/TRUE/FALSE`, `NOT` and `AND` is refused.
+- `DROP` accepts only names that match `mirqab_trial_[0-9a-f]{8}`.
+- Every other statement on the trial connection passes the same guard as above. The statement under test is only
+  ever run as a `SELECT` (an `UPDATE` or `DELETE` becomes `SELECT 1 FROM … WHERE …`), inside a `READ ONLY`
+  transaction with `SET LOCAL statement_timeout`. Mirqab never executes a write statement there.
+- The index is dropped in a `finally` block, also when anything fails or times out (a failed concurrent build
+  leaves an invalid index; that is dropped too). A session starts by dropping any `mirqab_trial_…` index a crashed
+  run left behind, and holds an advisory lock so two Mirqab runs never test on the same database at once.
+- Before every session Mirqab checks that the trial database is not a standby and is not the reviewed database
+  ([same-instance guard](staging-trial.md#same-instance-guard)).
+
+Building an index makes PostgreSQL refresh the table's size estimate in `pg_class`; Mirqab does not run `ANALYZE`
+or change anything else.
+
+## Read-only check
+
+`mirqab init`, `check`, `run` and `snapshot` first run one query that inspects the current role.
+Mirqab stops, and `init` writes no config, when the role:
+
+- is a superuser, or has `CREATEDB`, `CREATEROLE`, `REPLICATION` or `BYPASSRLS`;
+- is a member of `pg_write_all_data`, `pg_write_server_files` or `pg_execute_server_program`;
+- has `CREATE` on the database, or on any non-system schema;
+- can `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` on any table, or owns any table.
+
+`TEMP`, `pg_read_all_stats`, `pg_read_all_data` and `pg_monitor` are read-only and allowed. Through
+Metabase, Mirqab also checks the API key: a key in the Administrators group is refused
+(`GET /api/user/current` returns `is_superuser`). There is no override.
+
+When the check fails, Mirqab prints each problem in one sentence and the SQL for a dedicated role,
+with your database and schemas filled in:
+
+```sql
+CREATE ROLE mirqab_reader LOGIN PASSWORD '<choose a password>';
+GRANT CONNECT ON DATABASE "app" TO mirqab_reader;
+GRANT pg_read_all_stats TO mirqab_reader;
+GRANT USAGE ON SCHEMA "public" TO mirqab_reader;            -- per non-system schema
+GRANT SELECT ON ALL TABLES IN SCHEMA "public" TO mirqab_reader;
+ALTER DEFAULT PRIVILEGES IN SCHEMA "public" GRANT SELECT ON TABLES TO mirqab_reader;
+ALTER ROLE mirqab_reader SET default_transaction_read_only = on;
+```
+
+### PostgreSQL 14 and older: schema `public`
+
+On PostgreSQL 14 and older every role has `CREATE` on schema `public` by default, so the check fails
+until an administrator runs `REVOKE CREATE ON SCHEMA public FROM PUBLIC;` (this affects every role;
+check that your application does not create objects in `public` first).
+
+## Reader role
+
+Use the role from [Read-only check](#read-only-check). `pg_read_all_data` (PostgreSQL 14+) can replace
+the per-schema `SELECT` grants, and `pg_monitor` can replace `pg_read_all_stats`. Without either of the
+last two, statements of other roles show up as `<insufficient privilege>` and the report tells you so.
+
+PostgreSQL checks write privileges even for a plain `EXPLAIN` of `UPDATE`/`DELETE`. When planning
+fails with "permission denied", Mirqab plans the equivalent `SELECT 1 FROM <table> WHERE <same
+condition>` instead and says so in the finding. The scan part of the plan is the same.
+
+## Metabase
+
+Mirqab can read through Metabase instead of connecting directly. It calls
+`POST /api/dataset` with a native query, so the API key needs a Metabase group with **native query
+(SQL) access** to the database. The database connection configured in Metabase is what runs the
+queries, so give *that* connection the read-only role above. Create the API key in its own group
+(Admin → Settings → Authentication → API keys), not in Administrators. Metabase returns at most
+2,000 rows per query; Mirqab pages with `ORDER BY … LIMIT 2000 OFFSET n`.

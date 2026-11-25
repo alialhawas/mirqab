@@ -60,3 +60,16 @@ internal sealed class DecisionKindConverter : StringEnumConverter<DecisionKind>
 
     protected override IReadOnlyDictionary<string, DecisionKind> Values => Map;
 }
+
+internal sealed class HypotheticalStatusConverter : StringEnumConverter<HypotheticalStatus>
+{
+    private static readonly Dictionary<string, HypotheticalStatus> Map = new()
+    {
+        ["would_use"] = HypotheticalStatus.WouldUse,
+        ["would_not_use"] = HypotheticalStatus.WouldNotUse,
+        ["untested"] = HypotheticalStatus.Untested,
+        ["not_run"] = HypotheticalStatus.NotRun,
+    };
+
+    protected override IReadOnlyDictionary<string, HypotheticalStatus> Values => Map;
+}

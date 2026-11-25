@@ -118,6 +118,70 @@ public class ParseTests
         Assert.Null(review.Trial.Reason);
         Assert.Equal(new SlackDelivery { Posted = true, Messages = 11, Error = null }, review.Slack);
         Assert.Equal("mirqab-2026-11-22.md", review.ReportPath);
+        Assert.Equal(new Hypopg { InstalledVersion = "1.4.5", AvailableVersion = "1.4.5", Used = true, Note = null }, review.Hypopg);
+    }
+
+    [Fact]
+    public void Parses_what_the_production_planner_would_do()
+    {
+        var findings = MirqabClient.Parse(Fixtures.Read(Fixtures.Review)).Findings;
+
+        Assert.Equal(new Hypothetical
+        {
+            Status = HypotheticalStatus.WouldUse,
+            Reason = null,
+            CostBefore = 61230.77,
+            CostAfter = 8.4,
+            IndexBytes = 125_829_120,
+            PlanNode = "Bitmap Index Scan",
+        }, findings[1].Hypothetical);
+        var notUsed = Assert.IsType<Hypothetical>(findings[0].Hypothetical);
+        Assert.Equal(HypotheticalStatus.WouldNotUse, notUsed.Status);
+        Assert.Equal(1191.44, notUsed.CostBefore);
+        Assert.Equal(1191.44, notUsed.CostAfter);
+        Assert.Null(notUsed.IndexBytes);
+        Assert.Equal("ModifyTable", notUsed.PlanNode);
+        Assert.Null(findings[2].Hypothetical);
+    }
+
+    [Fact]
+    public void Parses_untested_and_not_run_planner_results()
+    {
+        var json = Fixtures.Modified(Fixtures.Review, root =>
+        {
+            var untested = root["findings"]![0]!["hypothetical"]!.AsObject();
+            untested["status"] = "untested";
+            untested["reason"] = "Metabase used different database sessions";
+            untested["cost_before"] = null;
+            untested["cost_after"] = null;
+            untested["plan_node"] = null;
+            var notRun = root["findings"]![1]!["hypothetical"]!.AsObject();
+            notRun["status"] = "not_run";
+            notRun["reason"] = "hypopg is not installed";
+            notRun["cost_before"] = null;
+            notRun["cost_after"] = null;
+            notRun["index_bytes"] = null;
+            notRun["plan_node"] = null;
+            var hypopg = root["hypopg"]!.AsObject();
+            hypopg["installed_version"] = null;
+            hypopg["used"] = false;
+            hypopg["note"] = "hypopg 1.4.5 is available on shop but not installed.";
+        });
+
+        var review = MirqabClient.Parse(json);
+
+        Assert.Equal(new Hypothetical
+        {
+            Status = HypotheticalStatus.Untested,
+            Reason = "Metabase used different database sessions",
+            CostBefore = null,
+            CostAfter = null,
+            IndexBytes = null,
+            PlanNode = null,
+        }, review.Findings[0].Hypothetical);
+        Assert.Equal(HypotheticalStatus.NotRun, review.Findings[1].Hypothetical?.Status);
+        Assert.Equal("hypopg is not installed", review.Findings[1].Hypothetical?.Reason);
+        Assert.Equal(new Hypopg { InstalledVersion = null, AvailableVersion = "1.4.5", Used = false, Note = "hypopg 1.4.5 is available on shop but not installed." }, review.Hypopg);
     }
 
     [Fact]
@@ -194,6 +258,43 @@ public class ParseTests
     }
 
     [Fact]
+    public void Parses_a_document_from_an_older_engine_without_the_newer_fields()
+    {
+        var json = Fixtures.Modified(Fixtures.Review, root =>
+        {
+            root.Remove("hypopg");
+            root.Remove("followups");
+            foreach (var finding in root["findings"]!.AsArray())
+            {
+                finding!.AsObject().Remove("hypothetical");
+            }
+        });
+        var olderFollowupsJson = Fixtures.Modified(Fixtures.Review, root =>
+        {
+            foreach (var followup in root["followups"]!.AsArray())
+            {
+                var item = followup!.AsObject();
+                item.Remove("notes");
+                item.Remove("read_ms_saved_per_day");
+                item.Remove("write_ms_added_per_day");
+            }
+        });
+
+        var review = MirqabClient.Parse(json);
+        var olderFollowups = MirqabClient.Parse(olderFollowupsJson).Followups;
+
+        Assert.Null(review.Hypopg);
+        Assert.All(review.Findings, finding => Assert.Null(finding.Hypothetical));
+        Assert.Empty(review.Followups);
+        Assert.Equal(6, review.Findings.Count);
+        Assert.Equal(6, olderFollowups.Count);
+        Assert.Empty(olderFollowups[0].Notes);
+        Assert.Null(olderFollowups[0].ReadMsSavedPerDay);
+        Assert.Null(olderFollowups[0].WriteMsAddedPerDay);
+        Assert.Equal(FollowupStatus.Applied, olderFollowups[0].Status);
+    }
+
+    [Fact]
     public void Parses_all_four_hygiene_groups()
     {
         var hygiene = MirqabClient.Parse(Fixtures.Read(Fixtures.Review)).Hygiene;
@@ -229,6 +330,7 @@ public class ParseTests
         Assert.Null(review.PreviousReading);
         Assert.Null(review.Llm);
         Assert.Null(review.Trial);
+        Assert.Null(review.Hypopg);
         Assert.Empty(review.Findings);
         Assert.Empty(review.Followups);
         Assert.Empty(review.Hygiene.ForeignKeysWithoutIndex);
@@ -258,11 +360,16 @@ public class ParseTests
             finding["new_metric"] = 3.5;
             finding["trial"]!["status"] = "partially_used";
             finding["trial"]!["new_field"] = "x";
+            finding["hypothetical"]!["status"] = "asked_twice";
+            finding["hypothetical"]!["new_cost"] = 1.0;
+            root["hypopg"]!["new_flag"] = true;
         });
 
         var review = MirqabClient.Parse(json);
 
         Assert.Equal(TrialStatus.Unknown, review.Findings[1].Trial?.Status);
+        Assert.Equal(HypotheticalStatus.Unknown, review.Findings[1].Hypothetical?.Status);
+        Assert.Equal(8.4, review.Findings[1].Hypothetical?.CostAfter);
         Assert.Equal(6, review.Findings.Count);
     }
 

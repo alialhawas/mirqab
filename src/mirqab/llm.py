@@ -5,7 +5,16 @@ import httpx
 
 from mirqab import fmt
 from mirqab.config import Config
-from mirqab.models import Explanation, Finding, Followup, LlmExplanations, Review, StatementRef, TrialResult
+from mirqab.models import (
+    Explanation,
+    Finding,
+    Followup,
+    HypotheticalResult,
+    LlmExplanations,
+    Review,
+    StatementRef,
+    TrialResult,
+)
 
 DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
@@ -108,6 +117,8 @@ def finding_evidence(f: Finding) -> dict:
         "tables": [{"name": t.name, "rows": round(t.reltuples), "size": fmt.size(t.total_bytes),
                     "existing_indexes": t.indexes} for t in f.table_facts],
     }
+    if f.hypothetical is not None:
+        item["production_planner_with_hypothetical_index"] = hypothetical_evidence(f.hypothetical)
     if f.trial is not None:
         item["staging_trial"] = trial_evidence(f.trial)
     c = f.consequences
@@ -121,6 +132,14 @@ def finding_evidence(f: Finding) -> dict:
             "benefit_upper_bound_pct": _round(c.benefit_upper_bound_pct),
         }
     return item
+
+
+def hypothetical_evidence(h: HypotheticalResult) -> dict:
+    return {"status": h.status, "reason": h.reason or None,
+            "estimated_cost_before": None if h.cost_before is None else _round(h.cost_before),
+            "estimated_cost_after": None if h.cost_after is None else _round(h.cost_after),
+            "estimated_index_size": None if h.index_bytes is None else fmt.size(h.index_bytes),
+            "plan_node": h.plan_node}
 
 
 def trial_evidence(t: TrialResult) -> dict:

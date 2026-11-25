@@ -67,9 +67,16 @@ def test_full_fixture_covers_what_the_wrappers_test():
     assert any(f["explained"] for f in doc["findings"]) and doc["llm"]["model"] == "fixture-model"
     assert doc["stopped"] is None and doc["schema"] == 1 and doc["generated_at"].endswith("Z")
     assert isinstance(doc["findings"][0]["calls"], int) and isinstance(doc["findings"][0]["share_pct"], float)
+    hypothetical = {f["hypothetical"]["status"]: f["hypothetical"] for f in doc["findings"] if f["hypothetical"]}
+    assert set(hypothetical) == {"would_use", "would_not_use"}
+    assert hypothetical["would_use"]["cost_after"] == 8.4 and hypothetical["would_use"]["index_bytes"] == 120 * 2**20
+    assert hypothetical["would_not_use"]["index_bytes"] is None and hypothetical["would_not_use"]["reason"] is None
+    assert all(f["hypothetical"] is None for f in doc["findings"] if f["candidate_index"] is None)
+    assert doc["hypopg"] == {"installed_version": "1.4.5", "available_version": "1.4.5", "used": True, "note": None}
     stopped = json.loads((FIXTURES / "review-stopped.json").read_text())
     assert stopped["stopped"].startswith("pg_stat_statements is not installed")
     assert stopped["period"] is None and stopped["findings"] == [] and stopped["followups"] == []
+    assert stopped["hypopg"] is None
 
 
 def test_review_to_dict_matches_the_document_the_fixtures_hold():

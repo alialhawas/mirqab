@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.PropertyNamingStrategies;
 import com.fasterxml.jackson.databind.deser.std.StdScalarDeserializer;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.module.SimpleModule;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -209,10 +210,40 @@ public final class MirqabClient {
             throw new EngineErrorException(error.isTextual() ? error.textValue() : error.toString(), exitCode);
         }
         try {
-            return MAPPER.treeToValue(node, Review.class);
+            return MAPPER.treeToValue(withOlderEngineDefaults((ObjectNode) node), Review.class);
         } catch (IllegalArgumentException e) {
             throw new JsonMappingException(null, e.getMessage(), e);
         }
+    }
+
+    // FAIL_ON_MISSING_CREATOR_PROPERTIES has no per-property opt-out, so the fields that older engines do not write
+    // are filled in here.
+    private static ObjectNode withOlderEngineDefaults(ObjectNode node) {
+        ObjectNode doc = node.deepCopy();
+        if (!doc.has("followups")) {
+            doc.putArray("followups");
+        }
+        if (!doc.has("hypopg")) {
+            doc.putNull("hypopg");
+        }
+        for (JsonNode finding : doc.path("findings")) {
+            if (finding instanceof ObjectNode f && !f.has("hypothetical")) {
+                f.putNull("hypothetical");
+            }
+        }
+        for (JsonNode followup : doc.path("followups")) {
+            if (followup instanceof ObjectNode f) {
+                if (!f.has("notes")) {
+                    f.putArray("notes");
+                }
+                for (String field : List.of("read_ms_saved_per_day", "write_ms_added_per_day")) {
+                    if (!f.has(field)) {
+                        f.putNull(field);
+                    }
+                }
+            }
+        }
+        return doc;
     }
 
     private static String describe(JsonProcessingException e) {

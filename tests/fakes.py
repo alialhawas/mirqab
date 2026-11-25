@@ -27,20 +27,86 @@ def plan_fixture(name: str):
     return json.loads((PLANS / name).read_text())
 
 
+class FakeHypopg:
+    """hypopg in the fake reviewed database. Each hypopg statement runs in the session `pids` names next (the last
+    one repeats); a plain EXPLAIN sees the hypothetical index when the candidate's table is in `uses`."""
+
+    def __init__(self, *, uses=("orders",), cost: float = 8.4, size: int | None = 120 * 2**20,
+                 pids: list[int] | None = None, fail: dict | None = None, first_oid: int = 13630):
+        self.uses = set(uses)
+        self.cost, self.size = cost, size
+        self.pids = list(pids or [4242])
+        self.fail = fail or {}
+        self.next_oid = first_oid
+        self.live: dict[int, tuple[int, str, str]] = {}
+        self.statements: list[str] = []
+        self.dropped: list[int] = []
+
+    def _pid(self) -> int:
+        return self.pids.pop(0) if len(self.pids) > 1 else self.pids[0]
+
+    def handles(self, sql: str) -> bool:
+        return ".hypopg_" in sql
+
+    def execute(self, sql: str) -> list[dict]:
+        self.statements.append(sql)
+        pid = self._pid()
+        for key, function in (("create", "hypopg_create_index("), ("size", "hypopg_relation_size("),
+                              ("drop", "hypopg_drop_index(")):
+            if key in self.fail and function in sql:
+                raise self.fail[key]
+        if "hypopg_create_index(" in sql:
+            text = sql.split("$mirqab$")[1]
+            table = re.search(r' ON "?([^" (]+)"? \(', text).group(1)
+            columns = [c.strip('"') for c in re.search(r"\(([^)]*)\)", text).group(1).split(", ")]
+            oid, self.next_oid = self.next_oid, self.next_oid + 1
+            name = f"<{oid}>btree_{table}_{'_'.join(columns)}"
+            self.live[oid] = (pid, name, table)
+            return [{"pid": pid, "indexrelid": oid, "indexname": name}]
+        guard, oid = (int(n) for n in re.findall(r"(?:= |\()(\d+)", sql)[:2])
+        if pid != guard:
+            return [{"pid": pid, "bytes" if "relation_size" in sql else "dropped": None}]
+        if "hypopg_relation_size(" in sql:
+            return [{"pid": pid, "bytes": self.size}]
+        found = oid in self.live and self.live[oid][0] == pid
+        if found:
+            del self.live[oid]
+            self.dropped.append(oid)
+        return [{"pid": pid, "dropped": found}]
+
+    def explain(self, sql: str) -> dict | None:
+        for _, name, table in self.live.values():
+            if table in self.uses and re.search(rf'\b{re.escape(table)}\b|"{re.escape(table)}"', sql):
+                if "explain" in self.fail:
+                    raise self.fail["explain"]
+                return {"Plan": {"Node Type": "Bitmap Heap Scan", "Relation Name": table, "Total Cost": self.cost,
+                                 "Plans": [{"Node Type": "Bitmap Index Scan", "Index Name": name,
+                                            "Parent Relationship": "Outer", "Total Cost": 4.07}]}}
+        if self.live and "explain" in self.fail:
+            raise self.fail["explain"]
+        return None
+
+
 class FakeSource(Source):
     """Answers mirqab's tagged collection queries from canned rows and records every query."""
 
     def __init__(self, responses: dict, explains: list[tuple[str, object]] | None = None, *,
-                 name: str = "fake://demo", max_rows: int | None = None, supports_generic_plan: bool = True):
+                 name: str = "fake://demo", max_rows: int | None = None, supports_generic_plan: bool = True,
+                 hypopg: FakeHypopg | None = None):
         self.responses = responses
         self.explains = explains or []
         self.name = name
         self.max_rows = max_rows
         self.supports_generic_plan = supports_generic_plan
+        self.hypopg = hypopg
         self.queries: list[str] = []
 
     def _execute(self, sql: str) -> list[dict]:
         self.queries.append(sql)
+        if self.hypopg is not None and self.hypopg.handles(sql):
+            return self.hypopg.execute(sql)
+        if sql.startswith("EXPLAIN") and self.hypopg is not None and (plan := self.hypopg.explain(sql)):
+            return [{"QUERY PLAN": [plan]}]
         if sql.startswith("EXPLAIN"):
             for needle, result in self.explains:
                 if needle in sql:
@@ -280,7 +346,13 @@ def demo_responses(now: datetime = NOW, scale: float = 1.0, stats_reset: datetim
         "columns": demo_columns(),
         "readonly": [readonly_row()],
         "instance": [instance_row()],
+        "hypopg": [hypopg_row()],
     }
+
+
+def hypopg_row(installed: str | None = None, available: str | None = None, schema: str = "public") -> dict:
+    return {"installed_version": installed, "schema": schema if installed else None,
+            "available_version": available or installed}
 
 
 def instance_row(**kw) -> dict:

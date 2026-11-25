@@ -6,7 +6,7 @@ Mirqab never writes to the database it reviews. It only reads it.
   `EXPLAIN` or `SHOW`; more than one statement is refused; `EXPLAIN ANALYZE` is refused (it
   executes the statement); `SELECT … INTO`, `FOR UPDATE/SHARE`, data-modifying CTEs and functions
   that change server state (`pg_stat_statements_reset`, `pg_terminate_backend`, `set_config`,
-  `nextval`, …) are refused.
+  `nextval`, every `hypopg…` function, …) are refused, also when the function name is quoted.
 - A direct connection also sets `default_transaction_read_only = on`, `statement_timeout = '60s'`
   and `application_name = 'mirqab'`.
 - Plans use `EXPLAIN (GENERIC_PLAN, FORMAT JSON)` or plain `EXPLAIN (FORMAT JSON)`; neither runs the
@@ -15,6 +15,43 @@ Mirqab never writes to the database it reviews. It only reads it.
 The guard is a second line of defence. The first is a reader role that cannot write, and Mirqab
 checks it every time ([Read-only check](#read-only-check)). Nothing on this page changes when the staging trial is
 turned on.
+
+## The one exception on the reviewed database: hypothetical indexes
+
+When the reviewed database has hypopg installed, Mirqab sends three statements the guard above refuses, through a
+separate entry point (`Source.query_hypothetical`) that accepts nothing else
+([Hypothetical indexes](how-it-works.md#hypothetical-indexes)). A hypothetical index lives only in the memory of
+the session that created it. It writes nothing to disk or to the catalog, takes no lock, is invisible to other
+sessions and to query execution, and works with `default_transaction_read_only = on` and in a `READ ONLY`
+transaction (and, per hypopg's documentation, on a standby). The read-only role check is unchanged, and the reader role needs no extra privilege.
+
+The three shapes, matched in full (`<schema>` is the extension's schema, quoted; `<pid>` and `<oid>` are positive
+integers):
+
+```sql
+SELECT pg_backend_pid() AS pid, indexrelid, indexname
+  FROM <schema>.hypopg_create_index($mirqab$<candidate>$mirqab$)
+SELECT pg_backend_pid() AS pid, CASE WHEN pg_backend_pid() = <pid> THEN <schema>.hypopg_relation_size(<oid>) END AS bytes
+SELECT pg_backend_pid() AS pid, CASE WHEN pg_backend_pid() = <pid> THEN <schema>.hypopg_drop_index(<oid>) END AS dropped
+```
+
+(each on one line when sent).
+
+- `<candidate>` must pass the same parser and validator as the [staging trial's](#the-one-place-mirqab-writes-the-optional-trial-database)
+  `CREATE INDEX`: exactly what the candidate generator writes, one statement, no expressions, a whitelisted partial
+  index condition. It is dollar-quoted with the tag `$mirqab$`; a candidate containing that tag or a line break is
+  refused. The statements are built by one function each in `mirqab.hypothetical`.
+- `hypopg` hands out the same small fake oids in every session, so the size and drop statements only act in the
+  session whose `<pid>` created the index. Run anywhere else they return `NULL` and change nothing.
+- Mirqab never runs `CREATE EXTENSION` and never calls `hypopg_reset()`, `hypopg_reset_index()`, the hide and
+  unhide functions, or `hypopg_create_index` with any other text. Those stay refused.
+- The drop runs in a `finally` block, also when planning fails. A direct connection uses one session for the whole
+  review, and closing it removes anything hypopg holds.
+- Through Metabase the statements can land in different pooled sessions. A hypothetical index that cannot be dropped
+  there stays in that session until Metabase closes the connection, and affects only a plain `EXPLAIN` in that one
+  session (queries and `EXPLAIN ANALYZE` never use it). Mirqab then stops asking for the rest of the review.
+
+Turn it off with `[review] hypothetical_indexes = "off"` or `mirqab run --no-hypothetical`.
 
 ## The one place Mirqab writes: the optional trial database
 

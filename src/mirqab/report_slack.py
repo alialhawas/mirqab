@@ -18,6 +18,7 @@ from mirqab.models import (
 )
 from mirqab.report_markdown import (
     FOLLOWUP_TITLES,
+    HYPOTHETICAL_LABEL,
     LLM_LABEL,
     REVERT_TEXT,
     evidence,
@@ -25,6 +26,8 @@ from mirqab.report_markdown import (
     followup_intro,
     followup_label,
     followup_sentence,
+    hypothetical_line,
+    hypothetical_sentence,
     inactive_intro,
     inactive_parts,
     llm_footer,
@@ -35,8 +38,8 @@ from mirqab.report_markdown import (
     review_title,
     scans_text,
     slow_statements_text,
+    summary_reason,
     trial_bullets,
-    trial_clause,
     trial_summary_text,
     trial_title,
 )
@@ -135,8 +138,7 @@ def render_summary(review: Review) -> str:
     if review.findings:
         lines.append("")
     for f in review.findings:
-        reason = f"{f.reason} {trial_clause(f.trial)}" if f.trial is not None else f.reason
-        lines += [bold(f"{f.rank}. {esc(short_label(f))} · {fmt.pct(f.share_pct)}"), esc(reason)]
+        lines += [bold(f"{f.rank}. {esc(short_label(f))} · {fmt.pct(f.share_pct)}"), esc(summary_reason(f))]
     tail = [""]
     if review.inactive:
         tail.append(f"Not ranked: {fmt.plural(len(review.inactive), 'statement')} that stopped running since "
@@ -290,6 +292,8 @@ def render_finding(f: Finding, review: Review | None = None) -> str:
     lines += ["", "*What is wrong*", esc(f.explanation)]
     if f.candidate_index:
         lines += ["", f"*What to try* · {SLACK_CANDIDATE_LABEL}", f"{FENCE}{esc(f.candidate_index)}{FENCE}"]
+    if hypothetical_line(f.hypothetical):
+        lines.append(f"*{HYPOTHETICAL_LABEL}:* {esc(hypothetical_sentence(f.hypothetical))}")
     if f.trial is not None:
         lines += ["", bold(esc(trial_title(f.trial)))]
         lines += [f"• {label}: {esc(text)}" if label else f"• {esc(text)}" for label, text in trial_bullets(f.trial)]

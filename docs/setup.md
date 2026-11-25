@@ -7,6 +7,11 @@
   need 16+ (older servers get plans with placeholder values); `stats_since` and `last_idx_scan`
   are used on 16+/17 when present.
 - `track_io_timing = on` is recommended; without it the report says "disk time not tracked".
+- Optional: the [hypopg](https://github.com/HypoPG/hypopg) extension (1.4+) in the reviewed database, so the
+  production planner is asked about each candidate index ([Hypothetical indexes](how-it-works.md#hypothetical-indexes)).
+  Mirqab never installs it. The server package (for example `postgresql-17-hypopg`) is installed by whoever runs the
+  server, then an administrator runs `CREATE EXTENSION hypopg;` in the reviewed database. `shared_preload_libraries`
+  and a restart are not needed. The reader role needs nothing extra.
 - Python 3.11+.
 - A read-only role ([Reader role](read-only.md#reader-role)), or a Metabase API key with native query access
   ([Metabase](read-only.md#metabase)).
@@ -21,7 +26,8 @@ mirqab run                  # collect, analyse, post
 mirqab schedule             # prints a crontab and a GitHub Actions workflow
 ```
 
-Other commands: `mirqab check` (connection, read-only access, privileges, Slack, LLM and staging trial settings),
+Other commands: `mirqab check` (connection, read-only access, privileges, Slack, LLM, hypothetical indexes and
+staging trial settings),
 `mirqab snapshot` (store counters; run daily), `mirqab decide <finding> --declined "reason" | --pr <url> | --clear`
 (record what was decided about a finding of the configured database; see [Since the last review](how-it-works.md#since-the-last-review)). Every command runs without prompts when the config
 file or the environment provides what it needs; `mirqab init --yes` accepts defaults.
@@ -105,6 +111,16 @@ Secrets are masked in all output.
 | `unused_index_min_mb` | 10 | smallest index reported as unused |
 | `unused_index_days` | 30 | on 16+, an index not scanned for this long counts as unused |
 | `big_table_rows` | 100000 | "big table" threshold for plan rules |
+| `hypothetical_indexes` | `"auto"` | `"auto"` asks the production planner about each candidate index when hypopg is installed; `"off"` never does. `mirqab run --no-hypothetical` turns it off for one run |
+
+`mirqab check` shows a "Hypothetical indexes" row: "hypopg 1.4.5 installed (schema public); each candidate index is
+checked with the production planner", that it is turned off, or why it cannot be used:
+
+- "hypopg 1.4.5 is available on shop but not installed. Ask an administrator to run CREATE EXTENSION hypopg; Mirqab
+  never installs it."
+- "hypopg is not available on shop; the server package must be installed by whoever runs the server."
+
+The review's notes carry the same sentence.
 
 ## LLM (`[llm]` in the config)
 
@@ -148,6 +164,9 @@ trial tested the finding, a short clause follows:
 - "Trial: staging already has this index."
 - "Trial: index not used." or "Trial: could not test."
 
+When the production planner was asked with a [hypothetical index](how-it-works.md#hypothetical-indexes), "Planner:
+would use it." or "Planner: would not use it." comes before the trial clause.
+
 ## What is sent to the LLM
 
 The analysis is deterministic. An LLM is optional: when you choose one, it rewrites the findings in
@@ -160,7 +179,8 @@ blocks per call, the diagnosis and Mirqab's own explanation, the plan shape, the
 the tables involved with row counts, sizes and existing index names and columns, plus the other
 reviewed statements that read or write the candidate's table, and, when a staging trial ran, its status and
 the before and after numbers (blocks and time per call, estimated cost), and the name of an equivalent index the
-trial database already has. For each finding of the previous review: its label and rank, status, equivalent
+trial database already has; when the production planner was asked with a hypothetical index, its status, reason,
+estimated cost before and after, estimated index size and plan node. For each finding of the previous review: its label and rank, status, equivalent
 index name, recorded decision (the reason, not the pull request URL), result, per-call numbers before and after,
 whether writes got slower, the read time saved and write time added per day, notes, and whether a revert is
 suggested (not the statement itself). For the database: its name, version,

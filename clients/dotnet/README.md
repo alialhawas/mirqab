@@ -92,6 +92,16 @@ a `FollowupStatus` (`Applied`, `Declined`, `InProgress`, `Stopped`, `Open`), a `
 when Mirqab suggests dropping an applied index again. Unknown values become
 `Unknown`.
 
+`Finding.Hypothetical` says what the reviewed database's own planner did with the candidate index created as a
+hypopg hypothetical index (`null` when the finding has no candidate): a `HypotheticalStatus` (`WouldUse`,
+`WouldNotUse`, `Untested`, `NotRun`, or `Unknown`), `Reason`, the estimated `CostBefore` and `CostAfter`,
+`IndexBytes` and `PlanNode`. `review.Hypopg` holds the installed and available hypopg versions, whether the review
+`Used` it, and a `Note` when it did not.
+
+A document from an older 0.4.x engine that does not write these fields still parses: `Followups` is empty,
+`Hypopg` and `Finding.Hypothetical` are `null`, and a follow-up without `notes`, `read_ms_saved_per_day` or
+`write_ms_added_per_day` gets an empty list or `null`.
+
 ## Build, test, pack
 
 From the repository root:

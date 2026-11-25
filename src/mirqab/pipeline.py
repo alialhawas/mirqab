@@ -2,6 +2,7 @@ from datetime import UTC, datetime, timedelta
 
 from mirqab import collect, fmt
 from mirqab import followups as F
+from mirqab import hypothetical as H
 from mirqab.analyze import indexes as hygiene_rules
 from mirqab.analyze import statements as S
 from mirqab.analyze.plans import build_tree, plan_shape
@@ -30,8 +31,9 @@ def source_key(source: Source, info: ServerInfo) -> str:
 
 
 def build_review(source: Source, cfg: Config, store: StateStore, *, period_days: int | None = None,
-                 now: datetime | None = None, remember: bool = True) -> Review:
-    """remember: store the review's findings so the next review can follow them up (off for a dry run)."""
+                 now: datetime | None = None, remember: bool = True, hypothetical: bool | None = None) -> Review:
+    """remember: store the review's findings so the next review can follow them up (off for a dry run).
+    hypothetical: None follows `[review] hypothetical_indexes`, False turns hypopg off, True uses it when installed."""
     settings: ReviewSettings = cfg.review
     period_days = period_days or settings.period_days
     info = collect.server_info(source)
@@ -131,6 +133,7 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
         finding = S.make_finding(rank, stmt, diag, share_of(stmt), flags, _plan_note(plan))
         if plan.plan is not None:
             finding.plan_shape = plan_shape(build_tree(plan.plan))
+            finding.plan_cost = float(plan.plan.get("Total Cost") or 0.0)
         if diag.candidate_index and diag.candidate_table:
             table = tindex.get(diag.candidate_table)
             if table is not None:
@@ -153,6 +156,9 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
     if plan_failures:
         review.notes.append(f"{plan_failures} of {len(scope.candidates)} findings have no plan; "
                             "see each finding for the reason.")
+    H.run(review, source, info, column_types,
+          enabled=settings.hypothetical_enabled() if hypothetical is None else hypothetical,
+          off_note=H.OFF_RUN if hypothetical is False else H.OFF_CONFIG)
     review.hygiene = hygiene_rules.build_hygiene(index_list, table_list, fk_list, settings,
                                                  review.generated_at, info.has_last_idx_scan, referenced)
     writes = F.write_statements(scope.statements, scope.inactive)

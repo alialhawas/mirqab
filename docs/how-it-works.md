@@ -54,6 +54,56 @@ Statement text from `pg_stat_statements` contains `$1`, `$2`… in place of valu
 
 When the reader role may not plan an `UPDATE` or `DELETE`, see [Reader role](read-only.md#reader-role).
 
+## Hypothetical indexes
+
+When the reviewed database has the [hypopg](https://github.com/HypoPG/hypopg) extension installed, Mirqab asks the
+production planner itself whether it would use each candidate index, before anyone builds it. A hypothetical index
+exists only in the memory of the database session that created it: no file is written, nothing is locked, other
+sessions never see it, and only a plain `EXPLAIN` (without `ANALYZE`) in that session plans with it.
+
+For each finding with a candidate index, one at a time, Mirqab:
+
+1. creates the candidate as a hypothetical index (`hypopg_create_index`), noting the session's process id;
+2. plans the statement exactly as the review did (generic plan, or placeholder values);
+3. reads hypopg's size estimate for the index (`hypopg_relation_size`);
+4. drops the hypothetical index again (`hypopg_drop_index`), also when planning failed.
+
+The finding then says one of:
+
+- "Production planner (hypothetical index): would use it, estimated cost 61,231 → 8.4, estimated size 120.0 MB." The
+  plan with the hypothetical index references it; the costs are the planner's total cost estimates without and
+  with it. The Slack summary adds "Planner: would use it."
+- "… would not use it." The planner kept its plan. Summary: "Planner: would not use it."
+- "… could not ask: <reason>", for example when the statement could not be planned or hypopg refused the index.
+
+What it shows: the production planner, with production statistics, picks the index for this statement, and how
+much cheaper it estimates the statement to be. What it cannot show: cost is the planner's estimate in its own
+units, not time; nothing is executed, so there is no timing and no block count; and it says nothing about the
+cost of maintaining the index on every write. The [staging trial](staging-trial.md) measures those, and runs
+independently: one does not skip or change the other.
+
+Mirqab never installs hypopg. Each review checks `pg_extension` and `pg_available_extensions`; when hypopg is
+available but not installed, the report notes "hypopg 1.4.5 is available on <database> but not installed. Ask an
+administrator to run CREATE EXTENSION hypopg; Mirqab never installs it." Turn it off with
+`hypothetical_indexes = "off"` ([settings](setup.md#settings-review-in-the-config)) or `mirqab run
+--no-hypothetical`.
+
+### Through Metabase
+
+Metabase runs every request on a connection from its pool, so the create, the `EXPLAIN`, the size and the drop can
+land in different database sessions. Each hypopg statement returns `pg_backend_pid()`, and the result counts only
+when the create and the drop ran in the same session. A plan that references the hypothetical index proves it was
+made in that session too. A plan that does not cannot prove it, so the finding says "would not use it (through
+Metabase the plan's session cannot be proven)" and the JSON `reason` says so. When the create and the drop ran in
+different sessions the finding says "could not ask: Metabase used different database sessions".
+The size and drop statements act only when they run in the session that created the index (`CASE WHEN
+pg_backend_pid() = <pid> THEN … END`), so they never touch another session's hypothetical index, and the drop is
+retried up to three times to reach the right session.
+
+If a drop never reaches it, the hypothetical index stays in that pooled session until the connection closes. It
+affects only a plain `EXPLAIN` run in that one session (a query, or `EXPLAIN ANALYZE`, ignores it), and Mirqab
+stops asking for the rest of that review, because its later plans could pick it up.
+
 ## Other database users
 
 Roles that are not reviewed (BI tools, people running SQL) still slow the application down. The
@@ -193,5 +243,6 @@ instead of the table names. `pg_stat_statements` keeps the comment of the first 
   replica traffic.
 - Only the database you connect to is reviewed.
 - The staging trial shows plan choice and blocks on staging data; it cannot predict production timings.
+- A hypothetical index shows the production planner's choice and estimated cost only: no timing, no write cost.
 - Through Metabase, statement text containing a `?` operator (jsonb) may not plan, because the
   JDBC driver treats `?` as a parameter marker.

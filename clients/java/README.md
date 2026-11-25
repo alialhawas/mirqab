@@ -85,6 +85,16 @@ newer engine that adds fields keeps working; a document whose `schema` is not `1
 and `revertSql()` when Mirqab suggests dropping an applied index again. Unknown
 values map to `UNKNOWN`.
 
+`Finding.hypothetical()` says what the reviewed database's own planner did with the candidate index created as a
+hypopg hypothetical index (`null` when the finding has no candidate): a `HypotheticalStatus` (`WOULD_USE`,
+`WOULD_NOT_USE`, `UNTESTED`, `NOT_RUN`, or `UNKNOWN`), `reason()`, the estimated `costBefore()` and `costAfter()`,
+`indexBytes()` and `planNode()`. `Review.hypopg()` holds the installed and available hypopg versions, whether the
+review `used()` it, and a `note()` when it did not.
+
+A document from an older 0.4.x engine that does not write these fields still parses: `followups()` is empty,
+`hypopg()` and `Finding.hypothetical()` are `null`, and a follow-up without `notes`, `read_ms_saved_per_day` or
+`write_ms_added_per_day` gets an empty list or `null`.
+
 ## Errors
 
 Every failure is an unchecked `MirqabException` or one of its subclasses:

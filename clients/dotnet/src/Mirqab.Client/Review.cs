@@ -58,13 +58,19 @@ public sealed record Review
     public required DateTimeOffset? PreviousReading { get; init; }
 
     /// <summary>Since the last review: what happened to the previous stored review's findings. Empty on the first review.</summary>
-    public required IReadOnlyList<Followup> Followups { get; init; }
+    public IReadOnlyList<Followup> Followups { get => _followups; init => _followups = value ?? []; }
+
+    // The source generator assigns null to an absent init-only property, overwriting an initializer.
+    private readonly IReadOnlyList<Followup> _followups = [];
 
     /// <summary>Index clean-up: unused, duplicate and invalid indexes, and foreign keys without an index.</summary>
     public required Hygiene Hygiene { get; init; }
 
     /// <summary>Database users outside the reviewed roles, with their heaviest statements.</summary>
     public required IReadOnlyList<OtherUser> OtherUsers { get; init; }
+
+    /// <summary>Whether the reviewed database has hypopg and whether the review used it, or <c>null</c> when the review stopped early.</summary>
+    public Hypopg? Hypopg { get; init; }
 
     /// <summary>The LLM that wrote the plain-language explanations, or <c>null</c> when none was used.</summary>
     public required LlmInfo? Llm { get; init; }

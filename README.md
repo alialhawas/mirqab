@@ -48,6 +48,8 @@ The Slack summary; each finding's detail follows in the thread.
   changes server state.
 - Plans come from `EXPLAIN` without `ANALYZE`, so the reviewed statements are never executed.
 - A direct connection also runs with `default_transaction_read_only = on` and a 60-second statement timeout.
+- When hypopg is installed, Mirqab asks the production planner about each candidate with a hypothetical index: it
+  lives only in Mirqab's session, writes nothing, and is dropped right after. Mirqab never installs hypopg.
 - The one opt-in exception is the staging trial: on a separately configured, non-production database, Mirqab
   creates and drops temporary `mirqab_trial_…` indexes to test its candidates.
 

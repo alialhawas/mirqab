@@ -9,6 +9,8 @@ from mirqab.models import (
     Finding,
     Followup,
     Hygiene,
+    HypopgSummary,
+    HypotheticalResult,
     InactiveStatement,
     LlmExplanations,
     OtherUser,
@@ -72,6 +74,20 @@ def _trial(t: TrialResult | None) -> dict | None:
     }
 
 
+def _hypothetical(h: HypotheticalResult | None) -> dict | None:
+    if h is None:
+        return None
+    return {"status": h.status, "reason": h.reason or None, "cost_before": _num(h.cost_before),
+            "cost_after": _num(h.cost_after), "index_bytes": h.index_bytes, "plan_node": h.plan_node}
+
+
+def _hypopg(s: HypopgSummary | None) -> dict | None:
+    if s is None:
+        return None
+    return {"installed_version": s.installed_version, "available_version": s.available_version, "used": s.used,
+            "note": s.note or None}
+
+
 def _explained(llm: LlmExplanations | None, rank: int) -> dict | None:
     if llm is None or rank not in llm.findings:
         return None
@@ -106,6 +122,7 @@ def _finding(f: Finding, review: Review) -> dict:
         "plan_note": f.plan_note,
         "statement": s.query,
         "explained": _explained(review.llm, f.rank),
+        "hypothetical": _hypothetical(f.hypothetical),
         "trial": _trial(f.trial),
     }
 
@@ -193,6 +210,7 @@ def review_to_dict(review: Review) -> dict[str, Any]:
         "followups": [_followup(fu) for fu in review.followups],
         "hygiene": _hygiene(review.hygiene),
         "other_users": [_other_user(u) for u in review.other_users],
+        "hypopg": _hypopg(review.hypopg),
         "llm": {"model": review.llm.model, "overview": review.llm.overview or None} if review.llm else None,
         "trial": _trial_summary(review.trial),
         "slack": {"posted": review.delivery.posted, "messages": review.delivery.messages,

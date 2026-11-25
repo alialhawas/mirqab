@@ -291,6 +291,33 @@ class TrialSummary:
     warnings: list[str] = field(default_factory=list)
 
 
+HYPO_WOULD_USE = "would_use"
+HYPO_WOULD_NOT_USE = "would_not_use"
+HYPO_UNTESTED = "untested"
+HYPO_NOT_RUN = "not_run"
+UNPROVEN_SESSION = "through Metabase the session of the plan cannot be proven"
+
+
+@dataclass
+class HypotheticalResult:
+    """What the reviewed database's planner said about a candidate index that hypopg made hypothetical."""
+    status: str
+    reason: str = ""
+    cost_before: float | None = None
+    cost_after: float | None = None
+    index_bytes: int | None = None
+    plan_node: str | None = None
+
+
+@dataclass
+class HypopgSummary:
+    installed_version: str | None = None
+    available_version: str | None = None
+    schema: str | None = None
+    used: bool = False
+    note: str = ""
+
+
 @dataclass
 class Finding:
     rank: int
@@ -308,7 +335,9 @@ class Finding:
     flags: list[str] = field(default_factory=list)
     plan_note: str = ""
     plan_shape: list[str] = field(default_factory=list)
+    plan_cost: float | None = None
     table_facts: list[TableFact] = field(default_factory=list)
+    hypothetical: HypotheticalResult | None = None
     trial: TrialResult | None = None
 
     @property
@@ -558,6 +587,7 @@ class Review:
     previous_reading: datetime | None = None
     inactive: list[InactiveStatement] = field(default_factory=list)
     inactive_unchecked: bool = False
+    hypopg: HypopgSummary | None = None
     trial: TrialSummary | None = None
     previous_review: StoredReview | None = None
     followups: list[Followup] = field(default_factory=list)

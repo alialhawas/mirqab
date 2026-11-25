@@ -4,6 +4,7 @@
 uv sync
 uv run pytest -q                  # unit tests
 uv run pytest -q -m integration   # starts postgres:17-alpine in Docker (pipeline, read-only check, staging trial)
+uv run pytest -q -m integration -k hypopg   # builds tests/docker/hypopg (postgres:17 + hypopg) and runs its test
 uv run ruff check
 uv run python tests/client_fixtures.py   # rewrite clients/fixtures/*.json after a deliberate change to the document
 ```

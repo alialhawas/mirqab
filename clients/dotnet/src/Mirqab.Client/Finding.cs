@@ -77,6 +77,12 @@ public sealed record Finding
     /// <summary>The LLM's plain-language explanation, or <c>null</c>.</summary>
     public required LlmExplanation? Explained { get; init; }
 
+    /// <summary>
+    /// What the reviewed database's planner did with <see cref="CandidateIndex"/> as a hypothetical index, or
+    /// <c>null</c> when the finding has no candidate.
+    /// </summary>
+    public Hypothetical? Hypothetical { get; init; }
+
     /// <summary>The staging trial result for <see cref="CandidateIndex"/>, or <c>null</c> when it was not tried.</summary>
     public required Trial? Trial { get; init; }
 }

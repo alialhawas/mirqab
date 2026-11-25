@@ -12,6 +12,7 @@ from rich.table import Table
 
 from mirqab import __version__, api, export, fmt, readonly
 from mirqab import collect as collect_mod
+from mirqab import hypothetical as hypo_mod
 from mirqab import llm as llm_mod
 from mirqab import trial as trial_mod
 from mirqab.analyze import statements as S
@@ -120,11 +121,13 @@ def check(config: ConfigOpt = None, state: StateOpt = None) -> None:
         except SourceError as exc:
             _fail(str(exc), cfg)
         access = _assess(source, cfg)
+        hypo_text = _hypothetical_status(cfg, source, info.database)
         trial_text, trial_warnings = _trial_status(cfg, source)
     store = _store(state)
     snapshots = len(store.list(source_key(source, info)))
     store.close()
     table = _check_table(source, info, hidden, cfg, snapshots, access)
+    table.add_row("Hypothetical indexes", hypo_text)
     table.add_row("Staging trial", trial_text)
     console.print(table)
     for warning in trial_warnings:
@@ -182,6 +185,14 @@ def _check_table(source: Source, info, hidden: int | None, cfg: Config | None, s
             table.add_row("Slack", "not configured")
         table.add_row("LLM", escape(_llm_text(cfg)))
     return table
+
+
+def _hypothetical_status(cfg: Config, source: Source, database: str) -> str:
+    try:
+        summary = hypo_mod.detect(source)
+    except SourceError as exc:
+        return f"[yellow]could not check whether hypopg is installed[/yellow]: {escape(str(exc))}"
+    return escape(hypo_mod.check_text(summary, database, cfg.review.hypothetical_enabled()))
 
 
 def _inspect_trial(dsn: str, cfg: Config, source: Source) -> trial_mod.TrialCheck:
@@ -247,12 +258,16 @@ def run(
     json_out: Annotated[bool, typer.Option(
         "--json", help="Print one JSON document to stdout (docs/review.schema.json); everything else goes to "
                        "stderr.")] = False,
+    no_hypothetical: Annotated[bool, typer.Option(
+        "--no-hypothetical", help="Do not ask the reviewed database's planner about candidate indexes with "
+                                  "hypopg in this run.")] = False,
     config: ConfigOpt = None,
     state: StateOpt = None,
 ) -> None:
     """Collect statistics, analyse them, write the Markdown report and post to Slack."""
     try:
-        _run(dry_run, period_days, output, no_slack, no_llm, trial, json_out, config, state)
+        _run(dry_run, period_days, output, no_slack, no_llm, trial, json_out, config, state,
+             False if no_hypothetical else None)
     except _Failure as exc:
         if json_out:
             typer.echo(export.dumps(export.error_to_dict(exc.message)))
@@ -263,7 +278,8 @@ DRY_RUN_TRIAL = "skipped in a dry run (add --trial to include it)"
 
 
 def _run(dry_run: bool, period_days: int | None, output: Path | None, no_slack: bool, no_llm: bool,
-         trial: bool | None, json_out: bool, config: Path | None, state: Path | None) -> None:
+         trial: bool | None, json_out: bool, config: Path | None, state: Path | None,
+         hypothetical: bool | None = None) -> None:
     def say(text: str) -> None:
         typer.echo(text, err=json_out)
 
@@ -286,7 +302,7 @@ def _run(dry_run: bool, period_days: int | None, output: Path | None, no_slack: 
         try:
             review = api.run_review(cfg, state_path=state or default_state_path(), period_days=period_days,
                                     trial=requested, llm=not no_llm, progress=progress, source=source,
-                                    remember=not dry_run)
+                                    remember=not dry_run, hypothetical=hypothetical)
         except api.ReadOnlyError as exc:
             _print_guidance(exc.report, cfg)
             _fail(str(exc), cfg)

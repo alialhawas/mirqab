@@ -11,6 +11,9 @@ from mirqab.models import (
     FOLLOWUP_IN_PROGRESS,
     FOLLOWUP_OPEN,
     FOLLOWUP_STOPPED,
+    HYPO_NOT_RUN,
+    HYPO_WOULD_NOT_USE,
+    HYPO_WOULD_USE,
     RESULT_IMPROVED,
     RESULT_NO_CLEAR_CHANGE,
     RESULT_WORSE,
@@ -19,9 +22,11 @@ from mirqab.models import (
     TRIAL_CONFIRMED,
     TRIAL_NOT_USED,
     TRIAL_SMALL_GAIN,
+    UNPROVEN_SESSION,
     Consequences,
     Finding,
     Followup,
+    HypotheticalResult,
     Measurement,
     PlanSummary,
     Review,
@@ -112,6 +117,44 @@ def consequences_lines(c: Consequences, limit: int = 10) -> list[str]:
     lines.append(f"Benefit is at most {fmt.pct(c.benefit_upper_bound_pct)} of database time (this statement's "
                  "share; an upper bound). Test the candidate on a copy of the database before applying.")
     return lines
+
+
+HYPOTHETICAL_LABEL = "Production planner (hypothetical index)"
+
+
+def hypothetical_sentence(h: HypotheticalResult) -> str:
+    if h.status == HYPO_WOULD_USE:
+        parts = ["would use it"]
+        if h.cost_after is not None:
+            before = f"{fmt.num(h.cost_before)} → " if h.cost_before is not None else ""
+            parts.append(f"estimated cost {before}{fmt.num(h.cost_after)}")
+        if h.index_bytes is not None:
+            parts.append(f"estimated size {fmt.size(h.index_bytes)}")
+        return ", ".join(parts) + "."
+    if h.status == HYPO_WOULD_NOT_USE:
+        if h.reason == UNPROVEN_SESSION:
+            return "would not use it (through Metabase the plan's session cannot be proven)."
+        return f"would not use it ({h.reason})." if h.reason else "would not use it."
+    return _ends(f"could not ask: {h.reason or 'unknown reason'}")
+
+
+def hypothetical_line(h: HypotheticalResult | None) -> str:
+    """The finding's line about the production planner; empty when hypopg did not run."""
+    if h is None or h.status == HYPO_NOT_RUN:
+        return ""
+    return f"{HYPOTHETICAL_LABEL}: {hypothetical_sentence(h)}"
+
+
+def hypothetical_clause(h: HypotheticalResult | None) -> str:
+    if h is None or h.status not in (HYPO_WOULD_USE, HYPO_WOULD_NOT_USE):
+        return ""
+    return "Planner: would use it." if h.status == HYPO_WOULD_USE else "Planner: would not use it."
+
+
+def summary_reason(f: Finding) -> str:
+    """The finding's sentence in the summaries, with the production planner's and the trial's clauses."""
+    clauses = [hypothetical_clause(f.hypothetical), trial_clause(f.trial) if f.trial is not None else ""]
+    return " ".join([f.reason, *(c for c in clauses if c)])
 
 
 def trial_title(t: TrialResult) -> str:
@@ -460,8 +503,7 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
         out.append("No statement passed the thresholds.")
     out.append("")
     for f in review.findings:
-        clause = f" {trial_clause(f.trial)}" if f.trial is not None else ""
-        out.append(f"{f.rank}. **{f.label}** — {fmt.pct(f.share_pct)} of database time — {f.reason}{clause}")
+        out.append(f"{f.rank}. **{f.label}** — {fmt.pct(f.share_pct)} of database time — {summary_reason(f)}")
     out += _followups(review)
     if review.inactive:
         out += ["", "## No longer running", "", inactive_intro(review), ""]
@@ -485,6 +527,8 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
         out += ["", f.explanation, ""]
         if f.candidate_index:
             out += [f"Suggested index ({CANDIDATE_LABEL}):", "", "```sql", f.candidate_index, "```", ""]
+        if line := hypothetical_line(f.hypothetical):
+            out += [line, ""]
         if f.trial is not None:
             out += [f"{trial_title(f.trial)}:", ""]
             out += [f"- {label}: {text}" if label else f"- {text}" for label, text in trial_bullets(f.trial)]

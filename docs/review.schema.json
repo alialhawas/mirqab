@@ -33,7 +33,7 @@
       "additionalProperties": false,
       "required": ["schema", "mirqab_version", "database", "source", "server_version", "generated_at", "stopped",
                    "period", "covered_share_pct", "notes", "roles", "thresholds", "findings", "inactive",
-                   "previous_reading", "followups", "hygiene", "other_users", "llm", "trial", "slack",
+                   "previous_reading", "followups", "hygiene", "other_users", "hypopg", "llm", "trial", "slack",
                    "report_path"],
       "properties": {
         "schema": {"const": 1},
@@ -111,6 +111,7 @@
         },
         "hygiene": {"$ref": "#/$defs/hygiene"},
         "other_users": {"type": "array", "items": {"$ref": "#/$defs/otherUser"}},
+        "hypopg": {"oneOf": [{"$ref": "#/$defs/hypopg"}, {"type": "null"}]},
         "llm": {
           "oneOf": [
             {
@@ -141,7 +142,7 @@
       "additionalProperties": false,
       "required": ["rank", "label", "kind", "tables", "role", "queryid", "rule", "headline", "reason", "explanation",
                    "share_pct", "calls", "calls_per_day", "mean_ms", "blocks_per_call", "rows_per_call", "disk_share",
-                   "flags", "candidate_index", "plan_note", "statement", "explained", "trial"],
+                   "flags", "candidate_index", "plan_note", "statement", "explained", "hypothetical", "trial"],
       "properties": {
         "rank": {"type": "integer", "minimum": 1},
         "label": {"type": "string"},
@@ -185,7 +186,34 @@
             {"type": "null"}
           ]
         },
+        "hypothetical": {"oneOf": [{"$ref": "#/$defs/hypothetical"}, {"type": "null"}]},
         "trial": {"oneOf": [{"$ref": "#/$defs/trial"}, {"type": "null"}]}
+      }
+    },
+    "hypothetical": {
+      "type": "object",
+      "description": "What the reviewed database's planner did with the candidate index created as a hypopg hypothetical index. Null when the finding has no candidate index.",
+      "additionalProperties": false,
+      "required": ["status", "reason", "cost_before", "cost_after", "index_bytes", "plan_node"],
+      "properties": {
+        "status": {"enum": ["would_use", "would_not_use", "untested", "not_run"]},
+        "reason": {"$ref": "#/$defs/nullableString", "description": "Why the planner was not asked (untested, not_run); with would_not_use through Metabase, that the plan's session cannot be proven."},
+        "cost_before": {"$ref": "#/$defs/nullableNumber", "description": "The planner's estimated total cost without the index."},
+        "cost_after": {"$ref": "#/$defs/nullableNumber", "description": "The estimated total cost with the hypothetical index."},
+        "index_bytes": {"$ref": "#/$defs/nullableInteger", "description": "hypopg's estimate of the index size (would_use)."},
+        "plan_node": {"$ref": "#/$defs/nullableString", "description": "The plan node that uses the index, or that reads the table."}
+      }
+    },
+    "hypopg": {
+      "type": "object",
+      "description": "Whether the reviewed database has hypopg, and whether this review used it.",
+      "additionalProperties": false,
+      "required": ["installed_version", "available_version", "used", "note"],
+      "properties": {
+        "installed_version": {"$ref": "#/$defs/nullableString"},
+        "available_version": {"$ref": "#/$defs/nullableString"},
+        "used": {"type": "boolean", "description": "True when at least one candidate index was created as a hypothetical index."},
+        "note": {"$ref": "#/$defs/nullableString", "description": "Why it was not used, when it was not."}
       }
     },
     "trial": {

@@ -8,7 +8,7 @@ The tool does the same for a database. It watches quietly and reports every two 
 - Written `Mirqab` in sentences and `mirqab` for the command, the package and the wordmark.
 - Pronounced *MEER-qab*.
 - One-line description: **A lookout for your database.**
-- Longer description: Mirqab keeps watch on your PostgreSQL database and reports what to fix, every two weeks, in Slack.
+- Longer description: Mirqab keeps watch on your PostgreSQL database and reports where the time goes and what to try, every two weeks, in Slack.
 
 ## What the brand promises
 

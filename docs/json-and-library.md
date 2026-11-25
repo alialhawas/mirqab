@@ -1,0 +1,69 @@
+# JSON output and Python library
+
+## JSON output
+
+`mirqab run --json` prints exactly one JSON document to stdout and nothing else; progress, the dry-run preview,
+tables and warnings go to stderr. It combines with `--dry-run` (no Slack post), `--trial`/`--no-trial`, `--no-llm`,
+`--no-slack` and `--output` (the Markdown report is still written).
+
+```bash
+mirqab run --json --dry-run --no-llm --output /tmp/mirqab.md > review.json
+```
+
+Exit codes do not change. When the run fails before a review exists (configuration, connection, read-only check),
+stdout carries `{"schema": 1, "error": "<message>"}` and the exit code is not 0. When the review exists but the Slack
+post fails, stdout carries the full review with `slack.error` set, and the exit code is 1.
+
+The document never holds secrets or the sample values used on the trial database. Numbers are JSON numbers
+(percentages as 0–100, `disk_share` as 0–1, times in milliseconds), timestamps are ISO 8601 UTC
+(`2026-11-22T06:00:00Z`), and absent values are `null`. The schema is
+[`docs/review.schema.json`](review.schema.json) (JSON Schema draft 2020-12); example documents are
+[`clients/fixtures/review.json`](../clients/fixtures/review.json) and
+[`clients/fixtures/review-stopped.json`](../clients/fixtures/review-stopped.json).
+
+| Field | Contents |
+|---|---|
+| `schema` | `1` |
+| `mirqab_version`, `database`, `source`, `server_version` | strings; `source` carries no credentials |
+| `generated_at` | when the review was made |
+| `stopped` | why the review stopped early (for example `pg_stat_statements` is missing), or `null` |
+| `period` | `start`, `end`, `days`, `first_run`; `null` when stopped |
+| `covered_share_pct` | the findings' share of the reviewed roles' time |
+| `notes` | strings |
+| `roles` | `reviewed` (names), `auto_selected`, `ignored` (`role`, `reason`) |
+| `thresholds` | `min_calls`, `min_share_pct` |
+| `findings[]` | `rank`, `label`, `kind`, `tables`, `role`, `queryid`, `rule` (the diagnosis code), `headline`, `reason`, `explanation`, `share_pct`, `calls`, `calls_per_day`, `mean_ms`, `blocks_per_call`, `rows_per_call`, `disk_share`, `flags`, `candidate_index`, `plan_note`, `statement`, `explained`, `trial` |
+| `findings[].explained` | the LLM's `what_it_does`, `why_slow`, `what_to_try`, `watch_out`, or `null` |
+| `findings[].trial` | `null`, or `status`, `sentence`, `reason`, `trial_rows`, `production_rows`, `build_ms`, `index_bytes`, `blocks_before`, `blocks_after`, `ms_before`, `ms_after`, `cost_before`, `cost_after`, `timed_out_before`, `timed_out_after`, `existing_index`, `existing_index_used`, `missing_samples`, `unanalyzed_tables`. With `already_present` only the `*_after` numbers are set: they describe the trial database as it is, with its existing index |
+| `inactive[]` | statements that stopped running: `label`, `share_pct`, `calls_per_day`, `expected_calls` |
+| `previous_reading` | the reading the inactive check compared with, or `null` |
+| `hygiene` | `unused[]` (`index`, `table`, `schema`, `bytes`, `scans`, `last_scan`, `table_writes`), `duplicates[]` (`index`, `table`, `schema`, `bytes`, `scans`, `covered_by`), `invalid[]` (`index`, `table`, `schema`, `bytes`), `fk_missing[]` (`constraint`, `table`, `schema`, `columns`, `referenced_table`, `table_rows`) |
+| `other_users[]` | `role`, `share_pct`, `hours`, `slow_statements`, `heaviest[]` (`statement`, `calls`, `mean_ms`, `blocks_per_call`) |
+| `llm` | `model`, `overview`, or `null` |
+| `trial` | `database`, `host`, `role`, `tested`, `candidates`, `reason`, `warnings`, or `null` |
+| `slack` | `posted`, `messages` (count), `error` |
+| `report_path` | the Markdown report this run wrote, or `null` |
+
+The Java and .NET clients read this document: see [`clients/java`](../clients/java/README.md) and
+[`clients/dotnet`](../clients/dotnet/README.md).
+
+## Use as a library
+
+```python
+import mirqab
+
+config = mirqab.load_config()                       # or load_config("path/to/config.toml")
+review = mirqab.run_review(config, state_path="state.db", llm=False, trial=None,
+                           progress=print)          # collects and analyses; never posts
+for finding in review.findings:
+    print(finding.rank, finding.label, f"{finding.share_pct:.0f}%", finding.candidate_index or "")
+markdown = mirqab.render_markdown(review)           # the full report
+document = mirqab.review_to_dict(review)            # the `--json` document
+mirqab.post_to_slack(review, config)                # returns the number of messages sent
+```
+
+`run_review` applies the same read-only check as the command line and raises `mirqab.ReadOnlyError` (with the
+problems in `.report`) for a source that can change data. It raises `mirqab.ConfigError` for an incomplete
+configuration and `mirqab.SourceError` when the database cannot be read. `trial=None` runs the staging trial when
+it is configured, `True` asks for it, `False` turns it off. `render_slack(review)` returns the Slack messages
+without sending them. The package ships type hints (`py.typed`). `mirqab run` calls the same functions.

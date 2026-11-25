@@ -1,0 +1,363 @@
+{
+  "schema": 1,
+  "mirqab_version": "0.4.0",
+  "database": "shop",
+  "source": "fake://demo",
+  "server_version": "17.2",
+  "generated_at": "2026-11-22T08:00:00Z",
+  "stopped": null,
+  "period": {
+    "start": "2026-11-08T06:00:00Z",
+    "end": "2026-11-22T08:00:00Z",
+    "days": 14.083,
+    "first_run": true
+  },
+  "covered_share_pct": 90.848,
+  "notes": [
+    "first run: figures cover 14 days since the statistics were last reset (2026-11-08, from pg_stat_statements_info.stats_reset)",
+    "1 statement entries show <insufficient privilege>: the reader role needs pg_read_all_stats (or pg_monitor) to see other roles' query text.",
+    "1 of 6 findings have no plan; see each finding for the reason."
+  ],
+  "roles": {
+    "reviewed": [
+      "app"
+    ],
+    "auto_selected": true,
+    "ignored": [
+      {
+        "role": "rdsadmin",
+        "reason": "managed-service monitoring"
+      },
+      {
+        "role": "metabase",
+        "reason": "mostly ad-hoc queries by people or BI tools"
+      }
+    ]
+  },
+  "thresholds": {
+    "min_calls": 1000,
+    "min_share_pct": 1.0
+  },
+  "findings": [
+    {
+      "rank": 1,
+      "label": "UPDATE on UserPresenceSessions",
+      "kind": "UPDATE",
+      "tables": [
+        "UserPresenceSessions"
+      ],
+      "role": "app",
+      "queryid": "101",
+      "rule": "index_then_filter",
+      "headline": "reads many rows through an index to return few",
+      "reason": "Index scan reads 507 blocks per call to return 1 row.",
+      "explanation": "The index IX_UserPresenceSessions_ConnectionId finds rows by \"ConnectionId\" = $3, then the filter \"DisconnectedAt\" IS NULL is checked on each of them. Each call reads 507 blocks to return 1 row. A partial index that already applies the filter helps only if the filter is what removes the rows; Mirqab does not measure how many it removes. The other common cause is the index's column order: a column placed after a range column, or after a column the query does not constrain, cannot narrow the scan.",
+      "share_pct": 46.434,
+      "calls": 1168916,
+      "calls_per_day": 82999.953,
+      "mean_ms": 36.0,
+      "blocks_per_call": 507.0,
+      "rows_per_call": 1.0,
+      "disk_share": 0.05,
+      "flags": [
+        "called very often (83,000 calls/day)"
+      ],
+      "candidate_index": "CREATE INDEX CONCURRENTLY \"UserPresenceSessions_ConnectionId_partial\" ON \"UserPresenceSessions\" (\"ConnectionId\") WHERE \"DisconnectedAt\" IS NULL;",
+      "plan_note": "generic plan",
+      "statement": "UPDATE \"UserPresenceSessions\" AS u SET \"EndReason\" = $1, \"DisconnectedAt\" = $2 WHERE u.\"ConnectionId\" = $3 AND u.\"DisconnectedAt\" IS NULL",
+      "explained": {
+        "what_it_does": "Statement 1 reads UserPresenceSessions.",
+        "why_slow": "It reads 507 blocks per call.",
+        "what_to_try": "Test the candidate on a copy first.",
+        "watch_out": "Every write to the table maintains one more index."
+      },
+      "trial": {
+        "status": "already_present",
+        "sentence": "The trial database already has this index under the name IX_UserPresenceSessions_ConnectionId_Open, so Mirqab did not build another. The planner uses that index for this statement.",
+        "reason": null,
+        "trial_rows": 3000000,
+        "production_rows": 3100000,
+        "build_ms": null,
+        "index_bytes": null,
+        "blocks_before": null,
+        "blocks_after": 24.0,
+        "ms_before": null,
+        "ms_after": 0.3,
+        "cost_before": null,
+        "cost_after": 8.4,
+        "timed_out_before": false,
+        "timed_out_after": false,
+        "existing_index": "IX_UserPresenceSessions_ConnectionId_Open",
+        "existing_index_used": true,
+        "missing_samples": [],
+        "unanalyzed_tables": []
+      }
+    },
+    {
+      "rank": 2,
+      "label": "SELECT on orders",
+      "kind": "SELECT",
+      "tables": [
+        "orders"
+      ],
+      "role": "app",
+      "queryid": "103",
+      "rule": "seq_scan_big_table",
+      "headline": "reads a whole big table; likely missing index",
+      "reason": "Scans all ~2.4M rows of orders: 25,000 blocks per call.",
+      "explanation": "The plan reads all of orders (~2.4M rows) and keeps only rows matching (customer_id = $1) AND (status = 'open'). An index on the filtered columns is the likely fix.",
+      "share_pct": 19.581,
+      "calls": 126750,
+      "calls_per_day": 9000.0,
+      "mean_ms": 140.0,
+      "blocks_per_call": 25000.0,
+      "rows_per_call": 1.0,
+      "disk_share": 0.62,
+      "flags": [
+        "disk-bound: 62% of its time is reading from disk",
+        "reads 25,000 blocks per call"
+      ],
+      "candidate_index": "CREATE INDEX CONCURRENTLY orders_customer_id_status_idx ON orders (customer_id, status);",
+      "plan_note": "generic plan",
+      "statement": "SELECT * FROM orders WHERE customer_id = $1 AND status = 'open'",
+      "explained": {
+        "what_it_does": "Statement 2 reads orders.",
+        "why_slow": "It reads 25,000 blocks per call.",
+        "what_to_try": "Test the candidate on a copy first.",
+        "watch_out": "Every write to the table maintains one more index."
+      },
+      "trial": {
+        "status": "confirmed",
+        "sentence": "The planner uses the index, and blocks per call fall from 5,200 to 24.",
+        "reason": null,
+        "trial_rows": 2000000,
+        "production_rows": 2400000,
+        "build_ms": 250.0,
+        "index_bytes": 2200000,
+        "blocks_before": 5200.0,
+        "blocks_after": 24.0,
+        "ms_before": 210.0,
+        "ms_after": 0.3,
+        "cost_before": 7629.0,
+        "cost_after": 8.4,
+        "timed_out_before": false,
+        "timed_out_after": false,
+        "existing_index": null,
+        "existing_index_used": null,
+        "missing_samples": [],
+        "unanalyzed_tables": []
+      }
+    },
+    {
+      "rank": 3,
+      "label": "GetCurrentUser",
+      "kind": "SELECT",
+      "tables": [
+        "Users"
+      ],
+      "role": "app",
+      "queryid": "106",
+      "rule": "high_frequency",
+      "headline": "cheap per call, but called very often",
+      "reason": "Called 900,000 times a day at 0.6 ms each.",
+      "explanation": "Each call is cheap (0.6 ms) but it runs 900,000 times a day. Reduce the number of calls: cache the result, poll less often, or batch.",
+      "share_pct": 8.392,
+      "calls": 12675000,
+      "calls_per_day": 900000.0,
+      "mean_ms": 0.6,
+      "blocks_per_call": 4.0,
+      "rows_per_call": 1.0,
+      "disk_share": 0.05,
+      "flags": [],
+      "candidate_index": null,
+      "plan_note": "generic plan",
+      "statement": "-- GetCurrentUser\nSELECT * FROM \"Users\" AS u WHERE u.\"Id\" = $1 LIMIT 1",
+      "explained": null,
+      "trial": null
+    },
+    {
+      "rank": 4,
+      "label": "route=/api/orders controller=orders action=index",
+      "kind": "SELECT",
+      "tables": [
+        "orders",
+        "order_items"
+      ],
+      "role": "app",
+      "queryid": "104",
+      "rule": "repeated_subquery",
+      "headline": "repeats the same lookup 3 times per run",
+      "reason": "Runs the same lookup on order_items 3 times per call.",
+      "explanation": "The plan runs the same lookup on order_items 3 times (order_id = id). Rewrite the query (one join or one subquery); no index needed.",
+      "share_pct": 7.459,
+      "calls": 169000,
+      "calls_per_day": 12000.0,
+      "mean_ms": 40.0,
+      "blocks_per_call": 400.0,
+      "rows_per_call": 40.0,
+      "disk_share": 0.05,
+      "flags": [],
+      "candidate_index": null,
+      "plan_note": "generic plan",
+      "statement": "/* route='%2Fapi%2Forders',controller='orders',action='index' */ SELECT o.id, (SELECT count(*) FROM order_items i WHERE i.order_id = o.id), (SELECT sum(i.price) FROM order_items i WHERE i.order_id = o.id), (SELECT max(i.price) FROM order_items i WHERE i.order_id = o.id) FROM orders o WHERE o.customer_id = $1",
+      "explained": null,
+      "trial": null
+    },
+    {
+      "rank": 5,
+      "label": "SELECT on ledger_entries",
+      "kind": "SELECT",
+      "tables": [
+        "ledger_entries"
+      ],
+      "role": "app",
+      "queryid": "109",
+      "rule": "heavy_read",
+      "headline": "reads many blocks per call; needs manual EXPLAIN",
+      "reason": "Reads 90,000 blocks per call; no plan was available.",
+      "explanation": "It reads 90,000 blocks per call and no plan was available. Run EXPLAIN (ANALYZE, BUFFERS) on a copy with real parameter values.",
+      "share_pct": 5.594,
+      "calls": 5633,
+      "calls_per_day": 399.976,
+      "mean_ms": 900.0,
+      "blocks_per_call": 90000.0,
+      "rows_per_call": 1.0,
+      "disk_share": 0.05,
+      "flags": [],
+      "candidate_index": null,
+      "plan_note": "plan not available: permission denied for table ledger_entries",
+      "statement": "SELECT tenant_id, sum(amount) FROM ledger_entries WHERE created_at > $1 GROUP BY tenant_id",
+      "explained": null,
+      "trial": null
+    },
+    {
+      "rank": 6,
+      "label": "UPDATE on Stages",
+      "kind": "UPDATE",
+      "tables": [
+        "Stages"
+      ],
+      "role": "app",
+      "queryid": "102",
+      "rule": "lock_wait",
+      "headline": "waits on locks, not on reading data",
+      "reason": "Waits on locks: 1.5 s per call, only 30 blocks read.",
+      "explanation": "Each call takes 1,454 ms on average but reads only 30 blocks. It spends its time waiting (locks), not reading; an index will not help. Look for long transactions or concurrent writers touching the same rows.",
+      "share_pct": 3.388,
+      "calls": 2112,
+      "calls_per_day": 149.964,
+      "mean_ms": 1454.0,
+      "blocks_per_call": 30.0,
+      "rows_per_call": 1.0,
+      "disk_share": 0.05,
+      "flags": [],
+      "candidate_index": null,
+      "plan_note": "generic plan",
+      "statement": "UPDATE \"Stages\" SET \"LastModificationTime\" = $1 WHERE \"Id\" = $2",
+      "explained": null,
+      "trial": null
+    }
+  ],
+  "inactive": [
+    {
+      "label": "SELECT on events",
+      "share_pct": 6.952,
+      "calls_per_day": 9940.828,
+      "expected_calls": 828.4
+    }
+  ],
+  "previous_reading": "2026-11-22T06:00:00Z",
+  "hygiene": {
+    "unused": [
+      {
+        "index": "orders_legacy_ref_idx",
+        "table": "orders",
+        "schema": "public",
+        "bytes": 325058560,
+        "scans": 0,
+        "last_scan": null,
+        "table_writes": 2400000
+      },
+      {
+        "index": "events_payload_idx",
+        "table": "events",
+        "schema": "public",
+        "bytes": 41943040,
+        "scans": 3,
+        "last_scan": "2026-08-24T08:00:00Z",
+        "table_writes": 12000000
+      }
+    ],
+    "duplicates": [
+      {
+        "index": "IX_UserPresenceSessions_UserId",
+        "table": "UserPresenceSessions",
+        "schema": "public",
+        "bytes": 83886080,
+        "scans": 100,
+        "covered_by": "IX_UserPresenceSessions_UserId_ConnectedAt"
+      }
+    ],
+    "invalid": [
+      {
+        "index": "orders_created_at_idx",
+        "table": "orders",
+        "schema": "public",
+        "bytes": 52428800
+      }
+    ],
+    "fk_missing": [
+      {
+        "constraint": "FK_events_users",
+        "table": "events",
+        "schema": "public",
+        "columns": [
+          "user_id"
+        ],
+        "referenced_table": "\"Users\"",
+        "table_rows": 12000000
+      }
+    ]
+  },
+  "other_users": [
+    {
+      "role": "metabase",
+      "share_pct": 2.316,
+      "hours": 0.875,
+      "slow_statements": 2,
+      "heaviest": [
+        {
+          "statement": "SELECT * FROM orders WHERE created_at > '2026-01-01'",
+          "calls": 40,
+          "mean_ms": 60000.0,
+          "blocks_per_call": 500000.0
+        },
+        {
+          "statement": "SELECT count(*) FROM events",
+          "calls": 25,
+          "mean_ms": 30000.0,
+          "blocks_per_call": 200000.0
+        }
+      ]
+    }
+  ],
+  "llm": {
+    "model": "fixture-model",
+    "overview": "Two statements take most of the database time."
+  },
+  "trial": {
+    "database": "staging",
+    "host": "staging.internal:5432",
+    "role": "mirqab_trial",
+    "tested": 2,
+    "candidates": 2,
+    "reason": null,
+    "warnings": []
+  },
+  "slack": {
+    "posted": true,
+    "messages": 10,
+    "error": null
+  },
+  "report_path": "mirqab-2026-11-22.md"
+}

@@ -1,0 +1,186 @@
+using System.Text.Json.Serialization;
+using Mirqab.Client.Serialization;
+
+namespace Mirqab.Client;
+
+/// <summary>One slow statement and what Mirqab found about it.</summary>
+public sealed record Finding
+{
+    /// <summary>Position in the report, starting at 1.</summary>
+    public required int Rank { get; init; }
+
+    /// <summary>A short name for the statement (an endpoint tag, a comment, or "UPDATE on table").</summary>
+    public required string Label { get; init; }
+
+    /// <summary>The statement kind: <c>SELECT</c>, <c>UPDATE</c>, <c>DELETE</c>, <c>INSERT</c>, …</summary>
+    public required string Kind { get; init; }
+
+    /// <summary>The tables the statement touches.</summary>
+    public required IReadOnlyList<string> Tables { get; init; }
+
+    /// <summary>The role that runs the statement.</summary>
+    public required string Role { get; init; }
+
+    /// <summary>The <c>pg_stat_statements</c> query id, as a string (JSON <c>queryid</c>).</summary>
+    [JsonPropertyName("queryid")]
+    public required string QueryId { get; init; }
+
+    /// <summary>
+    /// The diagnosis code: <c>lock_wait</c>, <c>repeated_subquery</c>, <c>seq_scan_big_table</c>,
+    /// <c>index_then_filter</c>, <c>join_then_filter</c>, <c>sort_before_limit</c>, <c>high_frequency</c>,
+    /// <c>heavy_read</c> or <c>review_manually</c>. A newer engine may add codes.
+    /// </summary>
+    public required string Rule { get; init; }
+
+    /// <summary>One line naming the problem.</summary>
+    public required string Headline { get; init; }
+
+    /// <summary>The measured numbers that triggered the rule.</summary>
+    public required string Reason { get; init; }
+
+    /// <summary>Mirqab's built-in explanation.</summary>
+    public required string Explanation { get; init; }
+
+    /// <summary>Share of the reviewed roles' time, 0 to 100.</summary>
+    public required double SharePct { get; init; }
+
+    /// <summary>Calls in the period.</summary>
+    public required long Calls { get; init; }
+
+    /// <summary>Calls per day.</summary>
+    public required double CallsPerDay { get; init; }
+
+    /// <summary>Mean time per call in milliseconds.</summary>
+    public required double MeanMs { get; init; }
+
+    /// <summary>Blocks read per call.</summary>
+    public required double BlocksPerCall { get; init; }
+
+    /// <summary>Rows returned per call.</summary>
+    public required double RowsPerCall { get; init; }
+
+    /// <summary>Fraction (0 to 1) of the time spent reading from disk, or <c>null</c> when not tracked.</summary>
+    public required double? DiskShare { get; init; }
+
+    /// <summary>Extra observations, as sentences.</summary>
+    public required IReadOnlyList<string> Flags { get; init; }
+
+    /// <summary>The proposed <c>CREATE INDEX CONCURRENTLY</c> statement, or <c>null</c> when an index will not help.</summary>
+    public required string? CandidateIndex { get; init; }
+
+    /// <summary>How the plan was obtained, or why there is none.</summary>
+    public required string PlanNote { get; init; }
+
+    /// <summary>The statement text as <c>pg_stat_statements</c> stores it.</summary>
+    public required string Statement { get; init; }
+
+    /// <summary>The LLM's plain-language explanation, or <c>null</c>.</summary>
+    public required LlmExplanation? Explained { get; init; }
+
+    /// <summary>The staging trial result for <see cref="CandidateIndex"/>, or <c>null</c> when it was not tried.</summary>
+    public required Trial? Trial { get; init; }
+}
+
+/// <summary>The LLM's plain-language explanation of a finding.</summary>
+public sealed record LlmExplanation
+{
+    /// <summary>What the statement does.</summary>
+    public required string WhatItDoes { get; init; }
+
+    /// <summary>Why it is slow.</summary>
+    public required string WhySlow { get; init; }
+
+    /// <summary>What to try.</summary>
+    public required string WhatToTry { get; init; }
+
+    /// <summary>What to watch out for.</summary>
+    public required string WatchOut { get; init; }
+}
+
+/// <summary>
+/// The result of testing a candidate index on the staging trial database. With
+/// <see cref="TrialStatus.AlreadyPresent"/> only the <c>*After</c> numbers are set: they describe the
+/// trial database as it is, with its existing index.
+/// </summary>
+public sealed record Trial
+{
+    /// <summary>The outcome.</summary>
+    public required TrialStatus Status { get; init; }
+
+    /// <summary>The result sentence the reports show.</summary>
+    public required string Sentence { get; init; }
+
+    /// <summary>Why the trial could not test the candidate, or <c>null</c>.</summary>
+    public required string? Reason { get; init; }
+
+    /// <summary>Rows in the table on the trial database.</summary>
+    public required long? TrialRows { get; init; }
+
+    /// <summary>Rows in the table in production.</summary>
+    public required long? ProductionRows { get; init; }
+
+    /// <summary>Time to build the index, in milliseconds.</summary>
+    public required double? BuildMs { get; init; }
+
+    /// <summary>Size of the built index in bytes.</summary>
+    public required long? IndexBytes { get; init; }
+
+    /// <summary>Blocks per call without the index.</summary>
+    public required double? BlocksBefore { get; init; }
+
+    /// <summary>Blocks per call with the index.</summary>
+    public required double? BlocksAfter { get; init; }
+
+    /// <summary>Milliseconds per call without the index.</summary>
+    public required double? MsBefore { get; init; }
+
+    /// <summary>Milliseconds per call with the index.</summary>
+    public required double? MsAfter { get; init; }
+
+    /// <summary>Planner cost estimate without the index.</summary>
+    public required double? CostBefore { get; init; }
+
+    /// <summary>Planner cost estimate with the index.</summary>
+    public required double? CostAfter { get; init; }
+
+    /// <summary><c>true</c> when the measurement without the index hit the statement timeout.</summary>
+    public required bool TimedOutBefore { get; init; }
+
+    /// <summary><c>true</c> when the measurement with the index hit the statement timeout.</summary>
+    public required bool TimedOutAfter { get; init; }
+
+    /// <summary>The equivalent index the trial database already has (set with <see cref="TrialStatus.AlreadyPresent"/>).</summary>
+    public required string? ExistingIndex { get; init; }
+
+    /// <summary>Whether the planner uses <see cref="ExistingIndex"/>, or <c>null</c>.</summary>
+    public required bool? ExistingIndexUsed { get; init; }
+
+    /// <summary>Parameter numbers (<c>$n</c>) for which no sample value was found.</summary>
+    public required IReadOnlyList<int> MissingSamples { get; init; }
+
+    /// <summary>Trial tables without planner statistics.</summary>
+    public required IReadOnlyList<string> UnanalyzedTables { get; init; }
+}
+
+/// <summary>The outcome of a staging trial.</summary>
+[JsonConverter(typeof(TrialStatusConverter))]
+public enum TrialStatus
+{
+    /// <summary>A value this version of the library does not know (a newer engine may add statuses).</summary>
+    Unknown = 0,
+
+    /// <summary>The planner uses the index and the statement gets much cheaper (<c>confirmed</c>).</summary>
+    Confirmed,
+
+    /// <summary>The planner uses the index but the gain is small or absent (<c>used_small_gain</c>).</summary>
+    UsedSmallGain,
+
+    /// <summary>The planner does not use the index (<c>not_used</c>).</summary>
+    NotUsed,
+
+    /// <summary>The trial database already has an equivalent index (<c>already_present</c>).</summary>
+    AlreadyPresent,
+
+    /// <summary>The candidate could not be tested (<c>untested</c>).</summary>
+    Untested,
+}

@@ -10,7 +10,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from mirqab import __version__, fmt, readonly
+from mirqab import __version__, api, export, fmt, readonly
 from mirqab import collect as collect_mod
 from mirqab import llm as llm_mod
 from mirqab import trial as trial_mod
@@ -30,11 +30,11 @@ from mirqab.config import (
     save_config,
     to_toml,
 )
-from mirqab.models import Review, TrialSummary
-from mirqab.pipeline import build_review, source_key, take_snapshot
+from mirqab.models import Review
+from mirqab.pipeline import source_key, take_snapshot
 from mirqab.readonly import ReadOnlyReport
 from mirqab.report_markdown import write_markdown
-from mirqab.report_slack import render_slack
+from mirqab.report_slack import SlackReport
 from mirqab.slack import BotTransport, SlackError, WebhookTransport, check_token, create_app_url
 from mirqab.sources import make_source
 from mirqab.sources.base import Source, SourceError
@@ -52,10 +52,16 @@ StateOpt = Annotated[Path | None, typer.Option("--state", envvar="MIRQAB_STATE",
                                                help="State database (default ~/.local/state/mirqab/state.db).")]
 
 
+class _Failure(typer.Exit):
+    def __init__(self, code: int, message: str):
+        super().__init__(code)
+        self.message = message
+
+
 def _fail(message: str, cfg: Config | None = None, code: int = 1) -> None:
     text = redact(message, cfg.secrets()) if cfg else message
     err.print(f"[red]error:[/red] {escape(text)}", soft_wrap=True)
-    raise typer.Exit(code)
+    raise _Failure(code, text)
 
 
 def _load(config: Path | None) -> Config:
@@ -238,84 +244,93 @@ def run(
     trial: Annotated[bool | None, typer.Option(
         "--trial/--no-trial", help="Test candidate indexes on the staging trial database. Default: on when it is "
                                    "configured, off in --dry-run.")] = None,
+    json_out: Annotated[bool, typer.Option(
+        "--json", help="Print one JSON document to stdout (docs/review.schema.json); everything else goes to "
+                       "stderr.")] = False,
     config: ConfigOpt = None,
     state: StateOpt = None,
 ) -> None:
     """Collect statistics, analyse them, write the Markdown report and post to Slack."""
+    try:
+        _run(dry_run, period_days, output, no_slack, no_llm, trial, json_out, config, state)
+    except _Failure as exc:
+        if json_out:
+            typer.echo(export.dumps(export.error_to_dict(exc.message)))
+        raise
+
+
+DRY_RUN_TRIAL = "skipped in a dry run (add --trial to include it)"
+
+
+def _run(dry_run: bool, period_days: int | None, output: Path | None, no_slack: bool, no_llm: bool,
+         trial: bool | None, json_out: bool, config: Path | None, state: Path | None) -> None:
+    def say(text: str) -> None:
+        typer.echo(text, err=json_out)
+
+    def progress(text: str) -> None:
+        err.print(escape(text), soft_wrap=True)
+
     cfg = _load(config)
     if not (dry_run or no_slack) and not cfg.slack_configured():
         _fail("Slack is not configured: run `mirqab init`, set MIRQAB_SLACK_TOKEN and a channel, "
               "or use --dry-run / --no-slack.", cfg, code=2)
-    store = _store(state)
+    requested, trial_reason = trial, ""
+    if trial is False and cfg.trial_configured():
+        trial_reason = "turned off with --no-trial"
+    elif trial is None and dry_run and cfg.trial_configured():
+        say("Staging trial skipped in a dry run; add --trial to include it.")
+        requested, trial_reason = False, DRY_RUN_TRIAL
+    elif trial and not cfg.trial_configured():
+        err.print("Staging trial skipped: it is not configured. Run `mirqab init` to set it up.")
     with _source(cfg) as source:
-        _require_read_only(source, cfg)
         try:
-            review = build_review(source, cfg, store, period_days=period_days)
-        except SourceError as exc:
+            review = api.run_review(cfg, state_path=state or default_state_path(), period_days=period_days,
+                                    trial=requested, llm=not no_llm, progress=progress, source=source)
+        except api.ReadOnlyError as exc:
+            _print_guidance(exc.report, cfg)
             _fail(str(exc), cfg)
-        _run_trials(review, cfg, source, trial, dry_run)
-    store.close()
-    if cfg.llm_enabled() and not no_llm and review.findings and not review.stopped:
-        review.llm, reason = llm_mod.explain(review, cfg)
-        if review.llm is None:
-            err.print(escape(redact(f"LLM explanations skipped: {reason}", cfg.secrets())))
-    report = render_slack(review)
+        except (ConfigError, SourceError) as exc:
+            _fail(str(exc), cfg)
+    if trial_reason and review.trial is not None:
+        review.trial.reason = trial_reason
     path = output or Path(f"mirqab-{datetime.now(UTC):%Y-%m-%d}.md")
+    review.delivery.report_path = str(path)
     write_markdown(review, path)
     if dry_run:
-        if cfg.slack_method == "webhook":
-            messages = [report.webhook_message(str(path))]
-        else:
-            messages = report.thread_messages()
-        for i, text in enumerate(messages):
-            if cfg.slack_method == "webhook":
-                label = "webhook: summary, then detail"
-            else:
-                label = "summary" if i == 0 else f"thread reply {i}, detail"
-            typer.echo(f"----- Slack message {i + 1} of {len(messages)} ({label}, {len(text)} chars) -----")
-            typer.echo(text)
-        typer.echo(f"----- end of dry run; nothing was sent. Report: {path} -----")
-        return
-    typer.echo(f"Report written to {path}")
-    if no_slack:
-        return
-    try:
-        if cfg.slack_method == "bot":
-            transport = BotTransport(cfg.slack_token, cfg.slack_channel)
-            sent = transport.send_report(report)
-        else:
-            transport = WebhookTransport(cfg.slack_webhook_url)
-            sent = transport.send_report(report, str(path))
-        transport.close()
-    except SlackError as exc:
-        _fail(str(exc), cfg)
-    typer.echo(f"Posted {sent} Slack message(s).")
-
-
-def _run_trials(review: Review, cfg: Config, source: Source, requested: bool | None, dry_run: bool) -> None:
-    if review.stopped:
-        return
-    host = trial_mod.describe_host(cfg.trial_dsn) if cfg.trial_dsn else ""
-    if requested is False:
-        if cfg.trial_configured():
-            review.trial = TrialSummary(host=host, reason="turned off with --no-trial")
-        return
-    if not cfg.trial_configured():
-        if requested:
-            err.print("Staging trial skipped: it is not configured. Run `mirqab init` to set it up.")
-            review.trial = TrialSummary(reason="not configured")
-        return
-    if dry_run and not requested:
-        typer.echo("Staging trial skipped in a dry run; add --trial to include it.")
-        review.trial = TrialSummary(host=host, reason="skipped in a dry run (add --trial to include it)")
-        return
-    typer.echo("Testing candidate indexes on the trial database, one at a time…")
-    summary = trial_mod.run_trials(review, cfg, source)
-    if summary.reason:
-        err.print(escape(redact(f"Staging trial did not run: {summary.reason}", cfg.secrets())), soft_wrap=True)
+        _print_dry_run(api.render_slack(review), cfg, path, say)
     else:
-        tested = fmt.plural(summary.candidates, "candidate index", "candidate indexes")
-        typer.echo(f"Tested {summary.tested} of {tested} on {summary.database}.")
+        say(f"Report written to {path}")
+    if not (dry_run or no_slack):
+        try:
+            sent = api.post_to_slack(review, cfg)
+        except SlackError as exc:
+            review.delivery.error = redact(str(exc), cfg.secrets())
+            if json_out:
+                _emit(review, cfg)
+            err.print(f"[red]error:[/red] {escape(review.delivery.error)}", soft_wrap=True)
+            raise typer.Exit(1) from None
+        say(f"Posted {sent} Slack message(s).")
+    if json_out:
+        _emit(review, cfg)
+
+
+def _emit(review: Review, cfg: Config) -> None:
+    typer.echo(redact(export.dumps(api.review_to_dict(review)), cfg.secrets()))
+
+
+def _print_dry_run(report: SlackReport, cfg: Config, path: Path, say) -> None:
+    if cfg.slack_method == "webhook":
+        messages = [report.webhook_message(str(path))]
+    else:
+        messages = report.thread_messages()
+    for i, text in enumerate(messages):
+        if cfg.slack_method == "webhook":
+            label = "webhook: summary, then detail"
+        else:
+            label = "summary" if i == 0 else f"thread reply {i}, detail"
+        say(f"----- Slack message {i + 1} of {len(messages)} ({label}, {len(text)} chars) -----")
+        say(text)
+    say(f"----- end of dry run; nothing was sent. Report: {path} -----")
 
 
 @app.command()

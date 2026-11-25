@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>Mirqab.Client</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsAotCompatible>true</IsAotCompatible>
+    <IsTrimmable>true</IsTrimmable>
+
+    <PackageId>Mirqab.Client</PackageId>
+    <Version>0.4.0</Version>
+    <Authors>mirqab contributors</Authors>
+    <Copyright>Copyright (c) 2026 mirqab contributors</Copyright>
+    <Description>Runs a Mirqab review (read-only PostgreSQL performance review: slow statements, candidate indexes, index clean-up) from .NET and returns the result as typed objects. Requires the mirqab engine (Python) on the machine that runs it.</Description>
+    <PackageTags>postgresql;performance;indexes;pg_stat_statements;mirqab</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/alialhawas/mirqab</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/alialhawas/mirqab</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageOutputPath>$(MSBuildThisFileDirectory)..\..\artifacts</PackageOutputPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
+
+</Project>

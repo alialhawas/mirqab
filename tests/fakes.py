@@ -267,6 +267,13 @@ TRIAL_STATS = [
 ]
 
 
+def existing_index_row(name: str, columns: list[str], predicate: str | None = None, *, method: str = "btree",
+                       expressions: bool = False, default_opclasses: bool = True, equivalent: bool = True) -> dict:
+    """A row of the trial_existing query; `equivalent` only tells the fake planner whether to use it."""
+    return {"name": name, "method": method, "predicate": predicate, "has_expressions": expressions,
+            "columns": json.dumps(columns), "default_opclasses": default_opclasses, "equivalent": equivalent}
+
+
 def plan_output(node: str, relation: str, cost: float, index: str | None = None, blocks: float | None = None,
                 ms: float | None = None) -> dict:
     plan = {"Node Type": node, "Relation Name": relation, "Total Cost": cost}
@@ -286,7 +293,8 @@ class FakeTrialDatabase(TrialDatabase):
 
     def __init__(self, *, settings: TrialSettings | None = None, responses: dict | None = None,
                  before=(5200, 210.0), after=(24, 0.3), cost=(7629.0, 8.4), use_index: bool = True,
-                 fail: dict | None = None, leftovers: list[str] | None = None):
+                 fail: dict | None = None, leftovers: list[str] | None = None,
+                 existing_indexes: dict[str, list[dict]] | None = None):
         super().__init__(None, settings or TrialSettings(confirmed_not_production=True), "staging.internal:5432")
         self.responses = {
             "trial_server": [{"version_num": 170002, "version": "17.2", "database": "staging",
@@ -300,6 +308,7 @@ class FakeTrialDatabase(TrialDatabase):
         }
         self.before, self.after, self.cost, self.use_index = before, after, cost, use_index
         self.fail = fail or {}
+        self.existing_indexes = existing_indexes or {}
         self.existing: set[str] = set(leftovers or [])
         self.current: str | None = None
         self.statements: list[str] = []
@@ -318,9 +327,11 @@ class FakeTrialDatabase(TrialDatabase):
             if name in self.statements[-1]:
                 relation = name
                 break
-        if self.current and self.use_index:
+        existing = [r["name"] for r in self.existing_indexes.get(relation, []) if r.get("equivalent", True)]
+        index = self.current or (existing[0] if existing else None)
+        if index and self.use_index:
             blocks, ms = self.after
-            out = plan_output("Index Scan", relation, self.cost[1], self.current,
+            out = plan_output("Index Scan", relation, self.cost[1], index,
                               blocks if analyze else None, ms if analyze else None)
         else:
             blocks, ms = self.before
@@ -357,6 +368,12 @@ class FakeTrialDatabase(TrialDatabase):
         if key == "trial_table":
             name = re.search(r"to_regclass\('\"((?:[^\"]|\"\")+)\"'\)", text).group(1)
             return [dict(TRIAL_TABLES[name])] if name in TRIAL_TABLES else []
+        if key == "trial_existing":
+            name = re.search(r"to_regclass\('\"((?:[^\"]|\"\")+)\"'\)", text).group(1)
+            return [{k: v for k, v in r.items() if k != "equivalent"} for r in self.existing_indexes.get(name, [])]
+        if key == "trial_reltuples":
+            names = re.findall(r"'((?:[^']|'')+)'", text.split("IN (", 1)[1])
+            return [{"name": n, "reltuples": TRIAL_TABLES[n]["reltuples"]} for n in names if n in TRIAL_TABLES]
         if key == "trial_locate":
             name = re.search(r"relname = '([^']+)'", text).group(1)
             return [{"schema": "public", "name": name}] if name in self.existing else []

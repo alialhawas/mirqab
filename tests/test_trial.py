@@ -2,10 +2,10 @@ import re
 
 import psycopg
 import pytest
-from fakes import TRIAL_TABLES, FakeTrialDatabase, demo_source, instance_row
+from fakes import TRIAL_STATS, TRIAL_TABLES, FakeTrialDatabase, demo_source, existing_index_row, instance_row
 from typer.testing import CliRunner
 
-from mirqab import cli, llm
+from mirqab import cli, fmt, llm
 from mirqab import trial as T
 from mirqab.analyze.params import param_uses
 from mirqab.analyze.plans import candidate_index_sql
@@ -23,7 +23,7 @@ from mirqab.models import (
     TableFact,
     TrialResult,
 )
-from mirqab.report_markdown import render_markdown
+from mirqab.report_markdown import analyze_advice, render_markdown, trial_result_sentence
 from mirqab.report_slack import render_finding, render_report_details, render_summary
 from mirqab.sources.base import UnsafeQueryError
 
@@ -533,7 +533,7 @@ def test_unmeasured_small_gain_not_used_and_untested_rendering():
     assert ("• Measured: not measured: no sample value for $2 in the trial database's statistics, so only the plans "
             "are compared") in detail
     summary, detail, _ = rendered(result(TRIAL_SMALL_GAIN, measured_after=Measurement(3000, 150.0, 3)))
-    assert "Trial: index used, small gain." in summary
+    assert "Trial: index used, small gain, 5,200 → 3,000 blocks." in summary
     assert "but blocks per call fall by less than half (5,200 to 3,000)" in detail
     summary, detail, _ = rendered(result(TRIAL_NOT_USED, plan_after=PlanSummary("Seq Scan", None, 7629)))
     assert "Trial: index not used." in summary
@@ -799,3 +799,243 @@ def test_init_keeps_a_configured_trial_when_enter_is_pressed(init_env):
     result = CliRunner().invoke(cli.app, ["init", "--config", str(path)], input="\n".join(answers) + "\n")
     assert result.exit_code == 0 and "The staging trial is turned off." in result.output
     assert not load_config(path, env={}).trial_configured()
+
+
+# --- an equivalent index already on the trial database ---------------------------------------------------------
+
+
+OPEN_INDEX = "IX_UserPresenceSessions_ConnectionId_Open"
+
+
+@pytest.mark.parametrize("ours, theirs", [
+    ('"DisconnectedAt" IS NULL', '("DisconnectedAt" IS NULL)'),
+    ('"DisconnectedAt"   IS   NULL', '(("DisconnectedAt" IS NULL))'),
+    ("status = 'open'", "((status)::text = 'open'::text)"),
+    ("status = 'open' AND flag", "(flag AND ((status)::text = 'open'::text))"),
+    ('"status" = 5', "(status = 5)"),
+    ("x = -1", "(x = '-1'::integer)"),
+    ("NOT flag", "(NOT flag)"),
+])
+def test_predicates_match_after_normalising(ours, theirs):
+    assert T.normalize_predicate(ours) == T.normalize_predicate(theirs)
+
+
+@pytest.mark.parametrize("ours, theirs", [
+    ('"DisconnectedAt" IS NULL', '("DisconnectedAt" IS NOT NULL)'),
+    ('"Status" = 1', "(status = 1)"),
+    ("status = 'open'", "((status)::text = 'closed'::text)"),
+    ("status = 'open'", "((status)::text = 'open'::text) OR flag"),
+    ('"DisconnectedAt" IS NULL', None),
+])
+def test_different_predicates_do_not_match(ours, theirs):
+    assert T.normalize_predicate(ours) != T.normalize_predicate(theirs)
+
+
+def test_equivalent_index_needs_same_method_columns_order_and_predicate():
+    candidate = T.parse_candidate(PRESENCE_INDEX)
+    match = existing_index_row(OPEN_INDEX, ["ConnectionId"], '("DisconnectedAt" IS NULL)')
+    assert T.equivalent_index([match], candidate) == OPEN_INDEX
+    assert T.equivalent_index([{**match, "default_opclasses": None}], candidate) == OPEN_INDEX
+    open_ = '("DisconnectedAt" IS NULL)'
+    for other in (existing_index_row("full", ["ConnectionId"]),
+                  existing_index_row("hash", ["ConnectionId"], open_, method="hash"),
+                  existing_index_row("two", ["ConnectionId", "UserId"], open_),
+                  existing_index_row("expr", ["ConnectionId"], open_, expressions=True),
+                  existing_index_row("pattern", ["ConnectionId"], open_, default_opclasses=False),
+                  existing_index_row("closed", ["ConnectionId"], '("DisconnectedAt" IS NOT NULL)')):
+        assert T.equivalent_index([other], candidate) is None
+    plain = T.parse_candidate(candidate_index_sql("orders", ["customer_id", "status"]))
+    assert T.equivalent_index([existing_index_row("orders_cs", ["customer_id", "status"])], plain) == "orders_cs"
+    assert T.equivalent_index([existing_index_row("orders_sc", ["status", "customer_id"])], plain) is None
+
+
+def presence_finding() -> Finding:
+    return finding(PRESENCE, PRESENCE_INDEX, 2, 3_100_000, "UserPresenceSessions")
+
+
+def test_an_equivalent_existing_index_is_not_built_again(fake_trial):
+    made, options = fake_trial
+    options["existing_indexes"] = {"UserPresenceSessions": [
+        existing_index_row("IX_UserPresenceSessions_UserId", ["UserId"], equivalent=False),
+        existing_index_row(OPEN_INDEX, ["ConnectionId"], '("DisconnectedAt" IS NULL)')]}
+    review = review_with(finding(), presence_finding())
+    summary = T.run_trials(review, trial_cfg(), demo_source())
+    db = made[0]
+    assert summary.tested == 2 and summary.reason == ""
+    assert len(db.created) == 1 and '"orders"' in db.created[0]
+    t = review.findings[1].trial
+    assert t.status == T.TRIAL_ALREADY_PRESENT and t.existing_index == OPEN_INDEX and t.existing_used
+    assert t.plan_before is None and t.measured_before is None
+    assert t.plan_after.index == OPEN_INDEX and t.measured_after.blocks == 24
+    assert t.build_seconds is None and t.index_bytes is None
+    summary_text, detail, markdown = rendered(t)
+    assert "Trial: staging already has this index." in summary_text
+    block = detail.split("*Tested on staging*\n")[1].split("\n\n")[0]
+    assert block == (
+        f"• Result: The trial database already has this index under the name {OPEN_INDEX}, so Mirqab did not build "
+        "another. The planner uses that index for this statement.\n"
+        f"• Planner: Index Scan using {OPEN_INDEX}, cost 8.4\n"
+        "• Measured: 24 blocks per call · 0.3 ms · median of 3 runs with the most common values and histogram "
+        "bounds on the trial database")
+    assert f"- Result: The trial database already has this index under the name {OPEN_INDEX}" in markdown
+
+
+def test_an_existing_index_the_planner_ignores_is_reported(fake_trial):
+    _, options = fake_trial
+    options.update(use_index=False, existing_indexes={"UserPresenceSessions": [
+        existing_index_row(OPEN_INDEX, ["ConnectionId"], '("DisconnectedAt" IS NULL)')]})
+    TRIAL_TABLES["UserPresenceSessions"]["owns"] = False
+    try:
+        review = review_with(presence_finding())
+        T.run_trials(review, trial_cfg(), demo_source())
+    finally:
+        TRIAL_TABLES["UserPresenceSessions"]["owns"] = True
+    t = review.findings[0].trial
+    assert t.status == T.TRIAL_ALREADY_PRESENT and t.existing_used is False
+    assert t.plan_after.node == "Seq Scan"
+    assert trial_result_sentence(t).endswith("The planner does not use that index for this statement.")
+
+
+def test_a_similar_but_different_index_does_not_stop_the_trial(fake_trial):
+    made, options = fake_trial
+    options["existing_indexes"] = {"UserPresenceSessions": [
+        existing_index_row("IX_UserPresenceSessions_ConnectionId", ["ConnectionId"], equivalent=False)]}
+    review = review_with(presence_finding())
+    T.run_trials(review, trial_cfg(), demo_source())
+    assert review.findings[0].trial.status == TRIAL_CONFIRMED and len(made[0].created) == 1
+
+
+# --- wording when the numbers do not fall ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("before, after, sentence, clause", [
+    (900, 1200, "The planner uses the index, but blocks per call rise from 900 to 1,200.",
+     "Trial: index used, no gain, 900 → 1,200 blocks."),
+    (300, 300, "The planner uses the index, but blocks per call are unchanged (300).",
+     "Trial: index used, no gain, 300 → 300 blocks."),
+    (5200, 3000, "The planner uses the index, but blocks per call fall by less than half (5,200 to 3,000).",
+     "Trial: index used, small gain, 5,200 → 3,000 blocks."),
+    (1, 2, "The planner uses the index, but the statement is already cheap on the trial database (1 → 2 blocks per "
+           "call), so the test cannot show a difference.",
+     "Trial: index used, already cheap on staging, 1 → 2 blocks."),
+    (4, 1, "The planner uses the index, but the statement is already cheap on the trial database (4 → 1 block per "
+           "call), so the test cannot show a difference.",
+     "Trial: index used, already cheap on staging, 4 → 1 block."),
+])
+def test_measured_wording_follows_the_numbers(before, after, sentence, clause):
+    summary, detail, _ = rendered(result(TRIAL_SMALL_GAIN, measured_before=Measurement(before, 1.0, 3),
+                                         measured_after=Measurement(after, 1.0, 3)))
+    assert f"• Result: {sentence}" in detail
+    assert clause in summary
+
+
+@pytest.mark.parametrize("before, after, sentence, clause", [
+    (100, 120, "The planner uses the index, but the estimated cost rises from 100 to 120.",
+     "Trial: index used, no gain, cost 100 → 120."),
+    (100, 100, "The planner uses the index, but the estimated cost is unchanged (100).",
+     "Trial: index used, no gain, cost 100 → 100."),
+    (100, 70, "The planner uses the index, but the estimated cost falls by less than half (100 to 70).",
+     "Trial: index used, small gain, cost 100 → 70."),
+    (3.2, 4.1, "The planner uses the index, but the statement is already cheap on the trial database (estimated "
+               "cost 3.2 → 4.1), so the test cannot show a difference.",
+     "Trial: index used, already cheap on staging, cost 3.2 → 4.1."),
+])
+def test_cost_wording_follows_the_numbers(before, after, sentence, clause):
+    t = result(TRIAL_SMALL_GAIN, measured_before=None, measured_after=None, plan_before=PlanSummary("Seq Scan", None,
+                                                                                                    before),
+               plan_after=PlanSummary("Index Scan", "the trial index", after, True))
+    summary, detail, _ = rendered(t)
+    assert f"• Result: {sentence}" in detail
+    assert clause in summary
+
+
+def test_tiny_numbers_are_never_confirmed():
+    m = Measurement
+    assert T.classify(True, m(4, 1, 3), m(1, 1, 3), 100, 99) == TRIAL_SMALL_GAIN
+    assert T.classify(True, m(12, 1, 3), m(2, 1, 3), 100, 99) == TRIAL_CONFIRMED
+    assert T.classify(True, None, None, 8, 3) == TRIAL_SMALL_GAIN
+
+
+def test_the_staging_case_one_to_two_blocks(fake_trial):
+    _, options = fake_trial
+    options.update(before=(1, 0.05), after=(2, 0.06), cost=(8.3, 8.4))
+    review = review_with(presence_finding())
+    T.run_trials(review, trial_cfg(), demo_source())
+    t = review.findings[0].trial
+    assert t.status == TRIAL_SMALL_GAIN
+    summary, detail, _ = rendered(t)
+    assert "Trial: index used, already cheap on staging, 1 → 2 blocks." in summary
+    assert "fall by less than half" not in detail
+    assert "• Measured: 1 → 2 blocks per call · 0.05 ms → 0.06 ms" in detail
+
+
+# --- tables without statistics ---------------------------------------------------------------------------------
+
+
+def test_a_table_without_statistics_gets_the_analyze_advice(fake_trial):
+    made, options = fake_trial
+    options["responses"] = {"trial_stats": [r for r in TRIAL_STATS if r["table_name"] != "UserPresenceSessions"]}
+    review = review_with(presence_finding())
+    T.run_trials(review, trial_cfg(), demo_source())
+    t = review.findings[0].trial
+    assert t.missing_samples == [1] and t.unanalyzed_tables == ["UserPresenceSessions"]
+    assert t.status == TRIAL_CONFIRMED and not t.measured
+    _, detail, markdown = rendered(t)
+    advice = ('Table UserPresenceSessions has no statistics on the trial database. Run ANALYZE "UserPresenceSessions" '
+              "there and try again.")
+    assert f"• Measured: not measured, so only the plans are compared\n• {advice}" in detail
+    assert f"- {advice}" in markdown
+    assert not any("ANALYZE" in s and not s.startswith("EXPLAIN") for s in made[0].statements)
+
+
+def test_an_empty_analysed_table_is_not_called_unanalysed(fake_trial):
+    _, options = fake_trial
+    options["responses"] = {"trial_stats": [r for r in TRIAL_STATS if r["table_name"] != "UserPresenceSessions"]}
+    TRIAL_TABLES["UserPresenceSessions"]["reltuples"] = 0.0
+    try:
+        review = review_with(presence_finding())
+        T.run_trials(review, trial_cfg(), demo_source())
+    finally:
+        TRIAL_TABLES["UserPresenceSessions"]["reltuples"] = 3_000_000.0
+    t = review.findings[0].trial
+    assert t.missing_samples == [1] and t.unanalyzed_tables == []
+    assert "no sample value for $1" in rendered(t)[1]
+
+
+def test_analyze_advice_for_several_tables():
+    assert analyze_advice(["orders", "Users"]) == ('Tables orders and Users have no statistics on the trial database. '
+                                                   'Run ANALYZE "orders", "Users" there and try again.')
+    assert analyze_advice([]) == ""
+
+
+# --- singular and plural ------------------------------------------------------------------------------------
+
+
+def test_counts_read_correctly():
+    assert fmt.change(153, 1, "block") == "153 → 1 block"
+    assert fmt.change(1, 2, "block") == "1 → 2 blocks"
+    assert fmt.count(1.0, "block per call", "blocks per call") == "1 block per call"
+    assert fmt.count(0.5, "block") == "0.5 blocks"
+    summary, detail, _ = rendered(result(TRIAL_CONFIRMED, measured_before=Measurement(153, 2.0, 1),
+                                         measured_after=Measurement(1, 0.1, 1)))
+    assert "Trial: confirmed, 153 → 1 block." in summary
+    assert "• Measured: 153 → 1 block per call · 2 ms → 0.1 ms · median of 1 run with" in detail
+    _, detail, _ = rendered(result(TRIAL_CONFIRMED, measured_before=Measurement(runs=3, timed_out=True),
+                                   measured_after=Measurement(1, 0.1, 3)))
+    assert "with it 1 block per call, 0.1 ms" in detail
+    _, detail, _ = rendered(result(TRIAL_CONFIRMED, trial_rows=1, production_rows=2_400_000))
+    assert "The trial table has 1 row; production has ~2.4M." in detail
+
+
+def test_trial_reasons_and_checks_count_correctly(fake_trial):
+    _, options = fake_trial
+    review = review_with(finding(candidate=candidate_index_sql("orders", ["nope", "gone"])),
+                         finding(candidate=candidate_index_sql("orders", ["nope"]), rank=2))
+    T.run_trials(review, trial_cfg(), demo_source())
+    assert review.findings[0].trial.reason == "columns nope, gone of orders do not exist on the trial database"
+    assert review.findings[1].trial.reason == "column nope of orders does not exist on the trial database"
+    db = FakeTrialDatabase(responses={"trial_tables": [{"total": 1, "indexable": 0}]})
+    check = T.inspect(db, demo_source())
+    assert "can index none of the 1 user table;" in check.problem
+    db = FakeTrialDatabase(responses={"trial_tables": [{"total": 1, "indexable": 1}]})
+    assert ("Tables it can index", "1 of 1 user table") in T.inspect(db, demo_source()).rows

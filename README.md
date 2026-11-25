@@ -203,7 +203,8 @@ stores it (values are already replaced by `$1`, `$2`…), calls, share of time, 
 blocks per call, the diagnosis and Mirqab's own explanation, the plan shape, the candidate index, and
 the tables involved with row counts, sizes and existing index names and columns, plus the other
 reviewed statements that read or write the candidate's table, and, when a staging trial ran, its status and
-the before and after numbers (blocks and time per call, estimated cost). For the database: its name, version,
+the before and after numbers (blocks and time per call, estimated cost), and the name of an equivalent index the
+trial database already has. For the database: its name, version,
 the period, the number of findings and the index hygiene counts. Table rows are never sent.
 
 The answer is used only when it is valid JSON. Text for a finding is dropped, and Mirqab's built-in
@@ -279,8 +280,79 @@ Secrets are masked in all output.
 The summary has one bold line per finding (label and share of database time) and one sentence that
 names the rule and the measured numbers that triggered it, for example "Filters after a row-by-row
 join: 11,916 blocks per call for 1 row." The Markdown report's Summary uses the same sentence. When a staging
-trial tested the finding, a short clause follows: "Trial: confirmed, 5,200 → 24 blocks.", "Trial: index used, small
-gain.", "Trial: index not used." or "Trial: could not test."
+trial tested the finding, a short clause follows:
+
+- "Trial: confirmed, 5,200 → 24 blocks." (or "cost 7,629 → 8.4" when nothing was measured)
+- "Trial: index used, small gain, 5,200 → 3,000 blocks."
+- "Trial: index used, no gain, 900 → 1,200 blocks." (unchanged or rising)
+- "Trial: index used, already cheap on staging, 1 → 2 blocks." (both under 10 blocks, or under 10 cost units)
+- "Trial: staging already has this index."
+- "Trial: index not used." or "Trial: could not test."
+
+## JSON output
+
+`mirqab run --json` prints exactly one JSON document to stdout and nothing else; progress, the dry-run preview,
+tables and warnings go to stderr. It combines with `--dry-run` (no Slack post), `--trial`/`--no-trial`, `--no-llm`,
+`--no-slack` and `--output` (the Markdown report is still written).
+
+```bash
+mirqab run --json --dry-run --no-llm --output /tmp/mirqab.md > review.json
+```
+
+Exit codes do not change. When the run fails before a review exists (configuration, connection, read-only check),
+stdout carries `{"schema": 1, "error": "<message>"}` and the exit code is not 0. When the review exists but the Slack
+post fails, stdout carries the full review with `slack.error` set, and the exit code is 1.
+
+The document never holds secrets or the sample values used on the trial database. Numbers are JSON numbers
+(percentages as 0–100, `disk_share` as 0–1, times in milliseconds), timestamps are ISO 8601 UTC
+(`2026-11-22T06:00:00Z`), and absent values are `null`. The schema is
+[`docs/review.schema.json`](docs/review.schema.json) (JSON Schema draft 2020-12); example documents are
+[`clients/fixtures/review.json`](clients/fixtures/review.json) and
+[`clients/fixtures/review-stopped.json`](clients/fixtures/review-stopped.json).
+
+| Field | Contents |
+|---|---|
+| `schema` | `1` |
+| `mirqab_version`, `database`, `source`, `server_version` | strings; `source` carries no credentials |
+| `generated_at` | when the review was made |
+| `stopped` | why the review stopped early (for example `pg_stat_statements` is missing), or `null` |
+| `period` | `start`, `end`, `days`, `first_run`; `null` when stopped |
+| `covered_share_pct` | the findings' share of the reviewed roles' time |
+| `notes` | strings |
+| `roles` | `reviewed` (names), `auto_selected`, `ignored` (`role`, `reason`) |
+| `thresholds` | `min_calls`, `min_share_pct` |
+| `findings[]` | `rank`, `label`, `kind`, `tables`, `role`, `queryid`, `rule` (the diagnosis code), `headline`, `reason`, `explanation`, `share_pct`, `calls`, `calls_per_day`, `mean_ms`, `blocks_per_call`, `rows_per_call`, `disk_share`, `flags`, `candidate_index`, `plan_note`, `statement`, `explained`, `trial` |
+| `findings[].explained` | the LLM's `what_it_does`, `why_slow`, `what_to_try`, `watch_out`, or `null` |
+| `findings[].trial` | `null`, or `status`, `sentence`, `reason`, `trial_rows`, `production_rows`, `build_ms`, `index_bytes`, `blocks_before`, `blocks_after`, `ms_before`, `ms_after`, `cost_before`, `cost_after`, `timed_out_before`, `timed_out_after`, `existing_index`, `existing_index_used`, `missing_samples`, `unanalyzed_tables`. With `already_present` only the `*_after` numbers are set: they describe the trial database as it is, with its existing index |
+| `inactive[]` | statements that stopped running: `label`, `share_pct`, `calls_per_day`, `expected_calls` |
+| `previous_reading` | the reading the inactive check compared with, or `null` |
+| `hygiene` | `unused[]` (`index`, `table`, `schema`, `bytes`, `scans`, `last_scan`, `table_writes`), `duplicates[]` (`index`, `table`, `schema`, `bytes`, `scans`, `covered_by`), `invalid[]` (`index`, `table`, `schema`, `bytes`), `fk_missing[]` (`constraint`, `table`, `schema`, `columns`, `referenced_table`, `table_rows`) |
+| `other_users[]` | `role`, `share_pct`, `hours`, `slow_statements`, `heaviest[]` (`statement`, `calls`, `mean_ms`, `blocks_per_call`) |
+| `llm` | `model`, `overview`, or `null` |
+| `trial` | `database`, `host`, `role`, `tested`, `candidates`, `reason`, `warnings`, or `null` |
+| `slack` | `posted`, `messages` (count), `error` |
+| `report_path` | the Markdown report this run wrote, or `null` |
+
+## Use as a library
+
+```python
+import mirqab
+
+config = mirqab.load_config()                       # or load_config("path/to/config.toml")
+review = mirqab.run_review(config, state_path="state.db", llm=False, trial=None,
+                           progress=print)          # collects and analyses; never posts
+for finding in review.findings:
+    print(finding.rank, finding.label, f"{finding.share_pct:.0f}%", finding.candidate_index or "")
+markdown = mirqab.render_markdown(review)           # the full report
+document = mirqab.review_to_dict(review)            # the `--json` document
+mirqab.post_to_slack(review, config)                # returns the number of messages sent
+```
+
+`run_review` applies the same read-only check as the command line and raises `mirqab.ReadOnlyError` (with the
+problems in `.report`) for a source that can change data. It raises `mirqab.ConfigError` for an incomplete
+configuration and `mirqab.SourceError` when the database cannot be read. `trial=None` runs the staging trial when
+it is configured, `True` asks for it, `False` turns it off. `render_slack(review)` returns the Slack messages
+without sending them. The package ships type hints (`py.typed`). `mirqab run` calls the same functions.
 
 ## How the two-week window works
 
@@ -372,8 +444,22 @@ whether the index works there and how much it changes the statement.
 before and after (scan node, index, estimated cost), and, when sample values are available, the measured shared
 blocks and execution time per call before and after (median of `runs` runs after one warm-up), plus how long the
 index took to build and its size. Each finding gets a block "Tested on <database>" after "What to try", with a
-result: `confirmed` (the planner uses the index and blocks, or the estimated cost when nothing was measured, fall by
-at least half), `used_small_gain`, `not_used`, or "could not test: <reason>".
+result:
+
+| Status | Meaning |
+|---|---|
+| `confirmed` | the planner uses the index, and blocks per call (or the estimated cost, when nothing was measured) fall by at least half |
+| `used_small_gain` | the planner uses the index, but the numbers fall by less than half, stay the same or rise; the sentence says which. When before and after are both under 10 blocks (or 10 cost units), it says the statement is already cheap on the trial database, so the test cannot show a difference |
+| `not_used` | the planner does not choose the index |
+| `already_present` | the trial database already has an equivalent index (below); Mirqab builds nothing and reports its name, the current plan, the measurement when sample values exist, and whether the planner uses that index |
+| `untested` | "could not test: <reason>" |
+
+**An equivalent index already exists.** Before building, Mirqab compares the candidate with the valid indexes of
+that table on the trial database: same access method (btree), default operator classes, no expressions, the same
+key columns in the same order, and the same partial-index condition after normalising whitespace, quoting,
+redundant parentheses, the type casts PostgreSQL adds when it stores the condition, and the order of `AND` terms
+(the condition comes from `pg_get_expr`). Uniqueness and `INCLUDE` columns are not compared. If one matches, nothing
+is built.
 
 **What it cannot show.** How much time production saves. A staging database is usually smaller, has different data
 and cache, other hardware and no production load, so its timings do not carry over. Blocks per call and the plan
@@ -393,7 +479,9 @@ changes other statements' plans; the finding's "What the change touches" still a
    last bound, `LIMIT` the statement's rows per call, `OFFSET` 0, a bare condition `true`. Values are quoted by psycopg
    and cast to the column type. The report names the kind of value ("the most common values on the trial database")
    but never the values themselves. If any `$n` has no sample, nothing is measured and only the plans are compared;
-   the report says which parameters had none.
+   the report says which parameters had none. When a sample is missing because a table has never been analysed on
+   the trial database (no `pg_stats` rows, and not known to be empty), the report says so: "Table X has no
+   statistics on the trial database. Run ANALYZE "X" there and try again." Mirqab never runs `ANALYZE` itself.
 4. Before: the plan (`EXPLAIN (GENERIC_PLAN)` on PostgreSQL 16+, placeholder values below 16), then
    `EXPLAIN (ANALYZE, BUFFERS)` of the `SELECT` in a `READ ONLY` transaction.
 5. The trial index is built with `CREATE INDEX CONCURRENTLY` under `build_timeout_s`.
@@ -492,7 +580,11 @@ uv sync
 uv run pytest -q                  # unit tests
 uv run pytest -q -m integration   # starts postgres:17-alpine in Docker (pipeline, read-only check, staging trial)
 uv run ruff check
+uv run python tests/client_fixtures.py   # rewrite clients/fixtures/*.json after a deliberate change to the document
 ```
+
+A unit test fails when `clients/fixtures/*.json` no longer matches what the code produces, and another validates the
+documents against `docs/review.schema.json`.
 
 ## License
 

@@ -32,7 +32,7 @@ def cfg(**kw) -> Config:
 
 
 def test_public_api_is_exported():
-    assert mirqab.__version__ == "0.4.0"
+    assert mirqab.__version__ == "0.4.1"
     for name in ("load_config", "run_review", "post_to_slack", "render_markdown", "render_slack", "review_to_dict",
                  "ReadOnlyError", "Config", "Review", "SlackReport"):
         assert name in mirqab.__all__ and getattr(mirqab, name) is not None

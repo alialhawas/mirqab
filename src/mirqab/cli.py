@@ -242,7 +242,7 @@ def snapshot(config: ConfigOpt = None, state: StateOpt = None) -> None:
         except SourceError as exc:
             _fail(str(exc), cfg)
     store.close()
-    typer.echo(f"Stored snapshot of {len(snap.statements):,} statements at {snap.taken_at:%Y-%m-%d %H:%M} UTC.")
+    typer.echo(f"Stored snapshot of {len(snap.statements):,} statements at {fmt.when(snap.taken_at)}.")
 
 
 @app.command()

@@ -80,7 +80,7 @@ newer engine that adds fields keeps working; a document whose `schema` is not `1
 
 `followups()` says what happened to the previous review's findings ("Since the last review"). Each `Followup` has a
 `FollowupStatus` (`APPLIED`, `DECLINED`, `IN_PROGRESS`, `STOPPED`, `OPEN`), a `Followup.Result` (`IMPROVED`,
-`WORSE`, `NO_CLEAR_CHANGE`, or `null` when the statement no longer runs), the per-call numbers `before()` and
+`WORSE`, `MIXED`, `TOO_EARLY`, `NO_CLEAR_CHANGE`, or `null` when the statement no longer runs), the per-call numbers `before()` and
 `after()`, `readMsSavedPerDay()` and `writeMsAddedPerDay()` for an applied index, the recorded `decision()`, `notes()`,
 and `revertSql()` when Mirqab suggests dropping an applied index again. Unknown
 values map to `UNKNOWN`.

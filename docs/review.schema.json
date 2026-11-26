@@ -283,8 +283,8 @@
           ]
         },
         "result": {
-          "enum": ["improved", "worse", "no_clear_change", null],
-          "description": "Per-call numbers of the previous review against this period; null when the statement no longer runs."
+          "enum": ["improved", "worse", "mixed", "too_early", "no_clear_change", null],
+          "description": "Per-call numbers of the previous review against this period: mixed when one metric got worse while the other fell by at least 25%, too_early when this period has less than 3 days of data for the statement; null when the statement no longer runs."
         },
         "before": {"oneOf": [{"$ref": "#/$defs/perCall"}, {"type": "null"}], "description": "The previous review's numbers."},
         "after": {"oneOf": [{"$ref": "#/$defs/perCall"}, {"type": "null"}], "description": "This period's numbers, or null."},

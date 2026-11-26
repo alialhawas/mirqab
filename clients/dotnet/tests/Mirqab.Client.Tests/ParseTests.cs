@@ -234,6 +234,16 @@ public class ParseTests
 
         Assert.Equal(FollowupStatus.InProgress, followups[4].Status);
         Assert.Equal(FollowupStatus.Open, followups[5].Status);
+        Assert.Equal(FollowupResult.Mixed, followups[5].Result);
+        Assert.Equal(new PerCall { MeanMs = 1000.0, BlocksPerCall = 60.0 }, followups[5].Before);
+    }
+
+    [Fact]
+    public void Parses_a_too_early_result()
+    {
+        var json = Fixtures.Modified(Fixtures.Review, root => root["followups"]![0]!["result"] = "too_early");
+
+        Assert.Equal(FollowupResult.TooEarly, MirqabClient.Parse(json).Followups[0].Result);
     }
 
     [Fact]
@@ -243,7 +253,7 @@ public class ParseTests
         {
             var followup = root["followups"]![0]!.AsObject();
             followup["status"] = "half_applied";
-            followup["result"] = "mixed";
+            followup["result"] = "judged_twice";
             followup["decision"]!["kind"] = "postponed";
             followup["new_metric"] = 1;
             followup["notes"] = new JsonArray("an equivalent index (x) already existed at the previous review");

@@ -251,7 +251,8 @@ def previous_review(at: datetime = PREVIOUS_AT, findings: list[StoredFinding] | 
                     writes: list[StoredWrite] | None = None, indexes=...) -> StoredReview:
     """A review stored two weeks before the demo's statistics reset. Against demo_source() its findings come out as:
     1 applied and worse (revert), 2 applied and improved, 3 declined, 4 open (stopped when 105 is inactive),
-    5 in progress, 6 open with no clear change. `indexes=None` is a review stored before index lists were kept."""
+    5 in progress, 6 open and mixed (time per call rose, blocks per call halved). `indexes=None` is a review
+    stored before index lists were kept."""
     if findings is None:
         findings = [
             stored_finding(1, 101, PRESENCE_UPDATE, "index_then_filter", 12.0, 480,
@@ -262,7 +263,7 @@ def previous_review(at: datetime = PREVIOUS_AT, findings: list[StoredFinding] | 
             stored_finding(4, 105, EVENTS_SORT, "sort_before_limit", 45.0, 3_000, None, 10_000, 7.0, 20.0),
             stored_finding(5, 103, ORDERS_SEQ, "seq_scan_big_table", 140.0, 25_000,
                            candidate_index_sql("orders", ["customer_id", "status"]), 9_000, 6.0),
-            stored_finding(6, 102, STAGES_UPDATE, "lock_wait", 1_400.0, 30, None, 150, 3.0),
+            stored_finding(6, 102, STAGES_UPDATE, "lock_wait", 1_000.0, 60, None, 150, 3.0),
         ]
     if writes is None:
         calls = 83_000 * DAYS

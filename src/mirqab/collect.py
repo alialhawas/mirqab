@@ -192,6 +192,7 @@ def server_info(source: Source) -> ServerInfo:
         version_num=int(v["version_num"]), version=str(v["version"]), database=str(v["database"]),
         reader=str(v["reader"]), has_pss=False, track_io_timing=to_bool(s["track_io_timing"]),
         can_read_all_stats=to_bool(s["can_read_all_stats"]), now=to_dt(s["now"]),
+        postmaster_start=to_dt(s.get("postmaster_start")),
     )
     ext = source.query(EXTENSION_SQL)
     if ext:

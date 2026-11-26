@@ -95,6 +95,7 @@ class ServerInfo:
     stats_reset: datetime | None = None
     stats_reset_source: str = ""
     now: datetime | None = None
+    postmaster_start: datetime | None = None
 
     @property
     def supports_generic_plan(self) -> bool:
@@ -443,7 +444,11 @@ FOLLOWUP_OPEN = "open"
 FOLLOWUP_STATUSES = (FOLLOWUP_APPLIED, FOLLOWUP_DECLINED, FOLLOWUP_IN_PROGRESS, FOLLOWUP_STOPPED, FOLLOWUP_OPEN)
 RESULT_IMPROVED = "improved"
 RESULT_WORSE = "worse"
+RESULT_MIXED = "mixed"
+RESULT_TOO_EARLY = "too_early"
 RESULT_NO_CLEAR_CHANGE = "no_clear_change"
+METRIC_MS = "ms"
+METRIC_BLOCKS = "blocks"
 DECISION_DECLINED = "declined"
 DECISION_PR = "pr"
 
@@ -549,10 +554,21 @@ class Followup:
     write_ms_added_per_day: float | None = None
     revert_sql: str | None = None
     notes: list[str] = field(default_factory=list)
+    after_days: float | None = None
+    reset_at: datetime | None = None
 
     @property
     def revert_suggested(self) -> bool:
         return self.revert_sql is not None
+
+
+@dataclass
+class StatsReset:
+    """A statistics reset between the end of the previous review's period and this review."""
+    at: datetime
+    period_days: float
+    period_starts_at_reset: bool
+    server_restarted: bool
 
 
 @dataclass
@@ -590,6 +606,7 @@ class Review:
     hypopg: HypopgSummary | None = None
     trial: TrialSummary | None = None
     previous_review: StoredReview | None = None
+    reset_since_previous: StatsReset | None = None
     followups: list[Followup] = field(default_factory=list)
     delivery: Delivery = field(default_factory=Delivery)
 

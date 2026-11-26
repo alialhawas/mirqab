@@ -34,6 +34,7 @@ from mirqab.report_markdown import (
     llm_lines,
     low_volume_text,
     other_statement_parts,
+    reset_note,
     revert_note,
     review_title,
     scans_text,
@@ -184,6 +185,8 @@ def render_followups(review: Review) -> str | None:
     if not review.followups:
         return None
     lines = ["*Since the last review*", esc(followup_intro(review))]
+    if note := reset_note(review):
+        lines += ["", italic(esc(note))]
     for fu in review.followups:
         lines += ["", bold(f"{esc(fu.label)} · {FOLLOWUP_TITLES[fu.status]}")]
         lines += [f"• {label}: {esc(text)}" if label else f"• {esc(text)}" for label, text in followup_bullets(fu)]

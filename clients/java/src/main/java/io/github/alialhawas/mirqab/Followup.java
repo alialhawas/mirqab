@@ -123,8 +123,15 @@ public record Followup(
     public enum Result {
         /** Blocks or time per call fell by at least half, and neither rose by a quarter. */
         IMPROVED("improved"),
-        /** Blocks or time per call rose by at least a quarter and by a minimum amount. */
+        /**
+         * Blocks or time per call rose by at least a quarter and by a minimum amount, and the other did not fall by a
+         * quarter.
+         */
         WORSE("worse"),
+        /** One of blocks or time per call got worse while the other fell by at least a quarter. */
+        MIXED("mixed"),
+        /** This period has less than three days of data for the statement, so the numbers are not judged. */
+        TOO_EARLY("too_early"),
         /** Neither. */
         NO_CLEAR_CHANGE("no_clear_change"),
         /** A result this client does not know, written by a newer engine. */

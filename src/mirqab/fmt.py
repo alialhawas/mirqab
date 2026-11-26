@@ -37,11 +37,11 @@ def hours(value: float) -> str:
 
 def duration(days: float) -> str:
     if days >= 1.5:
-        return f"{days:,.0f} days"
+        return count(days, "day")
     if days >= 1:
         return "1 day"
     if days * 24 >= 1:
-        return f"{days * 24:,.1f} hours"
+        return count(days * 24, "hour")
     minutes = max(1, round(days * 1440))
     return "1 minute" if minutes == 1 else f"{minutes:,} minutes"
 
@@ -65,16 +65,28 @@ def change(before: float, after: float, word: str, words: str | None = None) -> 
     return f"{num(before)} → {count(after, word, words)}"
 
 
+def change_pct(before: float, after: float) -> str:
+    """The signed change from before to after, for example "+31%" or "−57%"; empty when before is not positive."""
+    if before <= 0:
+        return ""
+    value = 100 * (after - before) / before
+    text = pct(abs(value))
+    if text in ("0%", "0.0%"):
+        return "0%"
+    return ("+" if value > 0 else "−") + text
+
+
+def utc(value: datetime) -> datetime:
+    """The instant in UTC; a naive value is taken to be UTC already."""
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
 def day(value: datetime | None) -> str:
-    return value.strftime("%Y-%m-%d") if value else "never"
+    return utc(value).strftime("%Y-%m-%d") if value else "never"
 
 
 def when(value: datetime | None) -> str:
-    if value is None:
-        return "never"
-    if value.tzinfo is not None:
-        value = value.astimezone(UTC)
-    return value.strftime("%Y-%m-%d %H:%M UTC")
+    return utc(value).strftime("%Y-%m-%d %H:%M UTC") if value else "never"
 
 
 def rows(value: float) -> str:

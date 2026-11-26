@@ -15,6 +15,7 @@ from mirqab.models import (
     StatementRef,
     TrialResult,
 )
+from mirqab.report_markdown import reset_note, result_text
 
 DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
@@ -45,7 +46,8 @@ no Markdown.
 Answer with JSON only:
 - overview: 2 or 3 sentences for the top of the report about where database time goes. When the evidence has \
 since_last_review, one of them may say what happened to the previous review's findings (applied, declined, \
-improved, worse, a revert suggested), using only those numbers.
+improved, worse, mixed, too early to judge, a revert suggested), using only those numbers and naming the metric \
+that decided each result as its result_sentence does. Do not call a too_early result better or worse.
 - findings: one entry per finding, using the finding's id from the evidence:
   - what_it_does: what the statement does for the application.
   - why_slow: why it costs time, based on the diagnosis and the numbers.
@@ -174,6 +176,7 @@ def followup_evidence(fu: Followup) -> dict:
         "existing_index": fu.index,
         "decision": None if d is None else ("declined: " + d.reason if d.reason else "pull request in progress"),
         "result": fu.result,
+        "result_sentence": result_text(fu) if fu.result is not None else None,
         "per_call_before": per_call(fu.before),
         "per_call_after": per_call(fu.after),
         "writes_on_table_slower": fu.writes_slower,
@@ -204,6 +207,8 @@ def evidence(review: Review) -> dict:
     }
     if review.followups:
         out["since_last_review"] = [followup_evidence(fu) for fu in review.followups]
+        if note := reset_note(review):
+            out["since_last_review_note"] = note
     return out
 
 

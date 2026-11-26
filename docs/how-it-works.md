@@ -189,12 +189,30 @@ the default, so Mirqab only rules out the `*_pattern_ops` classes.
 **Result** compares the statement's per-call numbers in the previous review's period with this one. These are
 production numbers from `pg_stat_statements`:
 
-- `improved`: blocks per call or mean time falls by at least 50%, and neither rises by 25% or more;
-- `worse`: blocks per call rises by at least 25% and by at least 100 blocks, or mean time rises by at least 25% and
-  by at least 1 ms;
-- `no_clear_change`: anything else.
+A metric is *worse* when blocks per call rises by at least 25% and by at least 100 blocks, or when mean time rises by
+at least 25% and by at least 1 ms.
 
-A stopped statement has no result.
+| Result | When |
+|---|---|
+| `too_early` | this period has less than 3 days of data for the statement (for example, the statistics were reset a day ago). The numbers are shown, but not judged |
+| `mixed` | one metric is worse and the other falls by at least 25% |
+| `worse` | at least one metric is worse and the other does not fall by 25% |
+| `improved` | blocks per call or mean time falls by at least 50%, and neither rises by 25% or more |
+| `no_clear_change` | anything else |
+
+Each result sentence names the metric that decided it first, with the change in percent:
+
+- `improved: time per call 84 → 26 ms (−69%); blocks per call 4,732 → 5,443 (+15%)`
+- `mixed: time per call fell 44 → 19 ms (−57%) but blocks per call rose 6,254 → 8,201 (+31%)`
+- `too early to judge: 22 hours of data since the statistics were reset on 2026-11-24 22:43 UTC; …`
+
+A stopped statement has no result. The status does not depend on the result: an index that exists is `applied`
+whether or not it is too early to judge it.
+
+**A statistics reset between the reviews.** When the statistics were reset after the previous review's period ended,
+the section starts with a note giving the reset time in UTC and how much data this period has. It says the server
+restarted when the server start time is within 5 minutes of the reset. With less than 3 days of data, the note says
+that results are judged once at least 3 days have accumulated. All times in the report are UTC.
 
 **Write cost** (only for `applied`): Mirqab takes the other reviewed `INSERT`, `UPDATE` and `DELETE` statements on
 the indexed table that ran in both periods. It adds up their time per day at the earlier period's call rates, so more
@@ -206,7 +224,8 @@ mean time per call multiplied by the statement's calls per day in this period. T
 rise in the writes' time per day above. The report shows both and the difference ("net: X saved per day").
 
 **Revert.** Mirqab suggests a revert for an `applied` index when the result is `worse`, or when the writes are slower
-and the write time added per day is greater than the read time saved per day. Writes that are slower but cost less
+and the write time added per day is greater than the read time saved per day. A `mixed` result alone never suggests a
+revert, and a `too_early` one never does. Writes that are slower but cost less
 than the reads saved are reported with the net figure and no revert. When a revert is suggested, the report prints:
 
 ```sql

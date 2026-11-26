@@ -167,8 +167,10 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
                                     F.PREVIOUS_REVIEW_TOLERANCE)
     if previous is not None:
         review.previous_review = store.load_review(previous.id)
+        review.reset_since_previous = F.stats_reset_since(review.previous_review, period, info.stats_reset,
+                                                          info.postmaster_start)
         review.followups = F.follow_up(review.previous_review, store.decisions(snap.source_key), period.statements,
-                                       frozenset(expected), indexes, writes)
+                                       frozenset(expected), indexes, writes, review.reset_since_previous)
     if remember:
         store.save_review(snap.source_key, review, writes, indexes)
     return review

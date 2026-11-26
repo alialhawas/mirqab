@@ -254,6 +254,8 @@ class ReviewParsingTest {
 
         assertEquals(FollowupStatus.IN_PROGRESS, followups.get(4).status());
         assertEquals(FollowupStatus.OPEN, followups.get(5).status());
+        assertEquals(Followup.Result.MIXED, followups.get(5).result());
+        assertEquals(new Followup.PerCall(1000.0, 60.0), followups.get(5).before());
     }
 
     @Test
@@ -268,6 +270,8 @@ class ReviewParsingTest {
                 assertEquals(result, Followup.Result.fromJson(result.jsonValue()));
             }
         }
+        assertEquals(Followup.Result.TOO_EARLY, Followup.Result.fromJson("too_early"));
+        assertEquals(Followup.Result.MIXED, Followup.Result.fromJson("mixed"));
         for (Followup.DecisionKind kind : Followup.DecisionKind.values()) {
             if (kind != Followup.DecisionKind.UNKNOWN) {
                 assertEquals(kind, Followup.DecisionKind.fromJson(kind.jsonValue()));
@@ -345,7 +349,7 @@ class ReviewParsingTest {
         ((ObjectNode) doc.get("hygiene").get("unused").get(0)).put("new_field", "x");
         ((ObjectNode) doc.get("slack")).put("thread_ts", "1.2");
         ObjectNode followup = (ObjectNode) doc.get("followups").get(0);
-        followup.put("status", "half_applied").put("result", "mixed").put("new_metric", 1);
+        followup.put("status", "half_applied").put("result", "judged_twice").put("new_metric", 1);
         ((ObjectNode) followup.get("decision")).put("kind", "postponed");
         followup.putArray("notes").add("an equivalent index (x) already existed at the previous review");
 

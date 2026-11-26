@@ -1,6 +1,6 @@
 import json
 import sqlite3
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import jsonschema
@@ -39,16 +39,27 @@ from mirqab.models import (
     FOLLOWUP_OPEN,
     FOLLOWUP_STOPPED,
     RESULT_IMPROVED,
+    RESULT_MIXED,
     RESULT_NO_CLEAR_CHANGE,
+    RESULT_TOO_EARLY,
     RESULT_WORSE,
     Decision,
     Followup,
     PerCall,
+    PeriodStatement,
+    StatsReset,
     StoredReview,
     StoredWrite,
 )
 from mirqab.pipeline import build_review
-from mirqab.report_markdown import followup_bullets, render_markdown
+from mirqab.report_markdown import (
+    followup_bullets,
+    followup_intro,
+    followup_sentence,
+    render_markdown,
+    reset_note,
+    result_text,
+)
 from mirqab.report_slack import MORE_IN_THREAD, SLACK_LIMIT, SUMMARY_TARGET, render_slack
 from mirqab.sources import source_name
 from mirqab.state import SCHEMA, StateStore, pick_previous_review
@@ -280,7 +291,11 @@ def test_equivalent_index_needs_same_table_schema_columns_and_condition():
     ((100.0, 1000.0), (100.0, 400.0), RESULT_IMPROVED),
     ((10.0, 100.0), (5.0, 100.0), RESULT_IMPROVED),
     ((10.0, 100.0), (5.1, 100.0), RESULT_NO_CLEAR_CHANGE),
-    ((100.0, 1000.0), (40.0, 1300.0), RESULT_WORSE),
+    ((100.0, 1000.0), (40.0, 1300.0), RESULT_MIXED),
+    ((100.0, 1000.0), (80.0, 1300.0), RESULT_WORSE),
+    ((100.0, 1000.0), (200.0, 700.0), RESULT_MIXED),
+    ((100.0, 1000.0), (200.0, 800.0), RESULT_WORSE),
+    ((100.0, 1000.0), (200.0, 2000.0), RESULT_WORSE),
     ((100.0, 200.0), (40.0, 260.0), RESULT_NO_CLEAR_CHANGE),
     ((0.6, 4.0), (1.4, 4.0), RESULT_NO_CLEAR_CHANGE),
     ((2.0, 4.0), (3.0, 4.0), RESULT_WORSE),
@@ -302,7 +317,9 @@ def test_results_against_the_demo_database():
     fu = by_rank(review_with_history()[0])
     assert (fu[1].result, fu[1].before, fu[1].after) == (RESULT_WORSE, PerCall(12.0, 480), PerCall(36.0, 507))
     assert fu[2].result == RESULT_IMPROVED and fu[2].after == PerCall(40.0, 400)
-    assert {fu[r].result for r in (3, 4, 5, 6)} == {RESULT_NO_CLEAR_CHANGE}
+    assert {fu[r].result for r in (3, 4, 5)} == {RESULT_NO_CLEAR_CHANGE}
+    assert (fu[6].result, fu[6].before, fu[6].after) == (RESULT_MIXED, PerCall(1_000.0, 60), PerCall(1_454.0, 30))
+    assert fu[6].status == FOLLOWUP_OPEN and fu[6].revert_sql is None
 
 
 # --- write cost and revert ------------------------------------------------------------------------------------
@@ -387,7 +404,73 @@ def test_slower_writes_suggest_a_revert_when_they_cost_more_than_the_reads_saved
     assert "added per day" in dict(followup_bullets(item))["Writes on UserPresenceSessions"]
 
 
+@pytest.mark.parametrize("before, after, result, deciding", [
+    ((44.0, 6_254.0), (19.0, 8_201.0), RESULT_MIXED, ["ms", "blocks"]),
+    ((10.0, 400.0), (30.0, 200.0), RESULT_MIXED, ["blocks", "ms"]),
+    ((10.0, 400.0), (30.0, 400.0), RESULT_WORSE, ["ms"]),
+    ((10.0, 400.0), (10.0, 800.0), RESULT_WORSE, ["blocks"]),
+    ((10.0, 400.0), (30.0, 800.0), RESULT_WORSE, ["ms", "blocks"]),
+    ((84.0, 4_732.0), (26.0, 5_443.0), RESULT_IMPROVED, ["ms"]),
+    ((10.0, 400.0), (4.0, 100.0), RESULT_IMPROVED, ["ms", "blocks"]),
+    ((10.0, 400.0), (9.0, 410.0), RESULT_NO_CLEAR_CHANGE, []),
+])
+def test_judge_names_the_deciding_metrics(before, after, result, deciding):
+    assert F.judge(PerCall(*before), PerCall(*after)) == (result, deciding)
+
+
+def test_verdict_constants_for_mixed_and_too_early():
+    assert (F.MIXED_FALL, F.FOLLOWUP_MIN_DAYS) == (0.25, 3.0)
+
+
+def followup(before, after, result, status=FOLLOWUP_OPEN, **kw):
+    return Followup("x", "1", "app", 1, NOW, status, result=result, before=PerCall(*before), after=PerCall(*after),
+                    **kw)
+
+
+@pytest.mark.parametrize("fu, text", [
+    (followup((44.0, 6_254.0), (19.0, 8_201.0), RESULT_MIXED),
+     "mixed: time per call fell 44 → 19 ms (−57%) but blocks per call rose 6,254 → 8,201 (+31%)"),
+    (followup((84.0, 4_732.0), (26.0, 5_443.0), RESULT_IMPROVED),
+     "improved: time per call 84 → 26 ms (−69%); blocks per call 4,732 → 5,443 (+15%)"),
+    (followup((44.0, 6_254.0), (50.0, 8_201.0), RESULT_WORSE),
+     "worse: blocks per call 6,254 → 8,201 (+31%); time per call 44 → 50 ms (+14%)"),
+    (followup((44.0, 6_254.0), (44.0, 8_201.0), RESULT_WORSE),
+     "worse: blocks per call 6,254 → 8,201 (+31%); time per call 44 → 44 ms (0%)"),
+    (followup((44.0, 0.0), (45.0, 0.0), RESULT_NO_CLEAR_CHANGE),
+     "no clear change: time per call 44 → 45 ms (+2.3%); blocks per call 0 → 0"),
+    (followup((44.0, 6_254.0), (19.0, 8_201.0), RESULT_TOO_EARLY, after_days=2.5),
+     "too early to judge: 2.5 days of data; time per call 44 → 19 ms (−57%); blocks per call 6,254 → 8,201 (+31%)"),
+])
+def test_result_text_puts_the_deciding_metric_first(fu, text):
+    assert result_text(fu) == text
+
+
+def test_open_and_applied_sentences_name_the_deciding_metric():
+    mixed = followup((44.0, 6_254.0), (19.0, 8_201.0), RESULT_MIXED)
+    assert followup_sentence(mixed) == ("still open, mixed: time per call fell 44 → 19 ms (−57%) but blocks per call "
+                                        "rose 6,254 → 8,201 (+31%).")
+    improved = followup((84.0, 4_732.0), (26.0, 5_443.0), RESULT_IMPROVED, FOLLOWUP_APPLIED)
+    assert followup_sentence(improved) == ("index applied, improved: time per call 84 → 26 ms (−69%); blocks per call "
+                                           "4,732 → 5,443 (+15%).")
+    worse = followup((44.0, 6_254.0), (44.0, 8_201.0), RESULT_WORSE)
+    assert followup_sentence(worse).startswith("still open, and worse: blocks per call 6,254 → 8,201 (+31%)")
+
+
+def test_too_early_without_a_reset_says_only_how_much_data_there_is():
+    previous = previous_review(findings=[previous_review().findings[0]])
+    statement = PeriodStatement("app", "101", 10_000, 10_000 * 36.0, 10_000, 5_070_000, 0, 0.0, "UPDATE x", 2.0)
+    (item,) = F.follow_up(previous, {}, [statement], frozenset(), [], [], None)
+    assert item.result == RESULT_TOO_EARLY and item.after_days == 2.0 and item.reset_at is None
+    assert result_text(item).startswith("too early to judge: 2 days of data; time per call 12 → 36 ms (+200%)")
+    long = PeriodStatement("app", "101", 10_000, 10_000 * 36.0, 10_000, 5_070_000, 0, 0.0, "UPDATE x", 3.0)
+    assert F.follow_up(previous, {}, [long], frozenset(), [], [], None)[0].result == RESULT_WORSE
+
+
 @pytest.mark.parametrize("result, slower, saved, added, expected", [
+    (RESULT_MIXED, False, None, None, False),
+    (RESULT_MIXED, True, 1000.0, 1001.0, True),
+    (RESULT_TOO_EARLY, False, None, None, False),
+    (RESULT_TOO_EARLY, True, -5.0, 0.0, False),
     (RESULT_WORSE, False, None, None, True),
     (RESULT_IMPROVED, True, 1000.0, 999.0, False),
     (RESULT_IMPROVED, True, 1000.0, 1000.0, False),
@@ -426,8 +509,8 @@ def test_slack_summary_block_is_short_and_ordered(history):
     report = render_slack(history)
     summary = report.summary_message()
     block = summary.split("*Since the last review*\n", 1)[1].split("\n\n", 1)[0].splitlines()
-    assert block[0] == ("• UPDATE on UserPresenceSessions: index applied, worse: 12 → 36 ms per call; "
-                        "revert suggested.")
+    assert block[0] == ("• UPDATE on UserPresenceSessions: index applied, worse: time per call 12 → 36 ms (+200%); "
+                        "blocks per call 480 → 507 (+5.6%); revert suggested.")
     assert block[-1] == f"• +{len(history.followups) - len(block) + 1}{MORE_IN_THREAD}"
     assert len(summary) <= SUMMARY_TARGET + 100
     assert summary.index("*Since the last review*") > summary.index("*7. ")
@@ -446,9 +529,10 @@ def test_slack_summary_shows_up_to_three_when_there_is_room():
     summary = render_slack(build_review(demo_source(), cfg, store)).summary
     block = summary.split("*Since the last review*\n", 1)[1].split("\n\n", 1)[0].splitlines()
     assert block == [
-        "• UPDATE on UserPresenceSessions: index applied, worse: 12 → 36 ms per call; revert suggested.",
-        "• route=/api/orders controller=orders action=index: index applied, 18,000 → 400 blocks per call, "
-        "600 → 40 ms.",
+        "• UPDATE on UserPresenceSessions: index applied, worse: time per call 12 → 36 ms (+200%); "
+        "blocks per call 480 → 507 (+5.6%); revert suggested.",
+        "• route=/api/orders controller=orders action=index: index applied, improved: time per call 600 → 40 ms "
+        "(−93%) and blocks per call 18,000 → 400 (−98%).",
         "• GetCurrentUser: declined (cached in app instead).",
         f"• +1{MORE_IN_THREAD}",
     ]
@@ -459,13 +543,15 @@ def test_slack_thread_reply_has_the_detail_and_the_revert_sql(history):
     (reply,) = [d for d in report.details if d.startswith("*Since the last review*")]
     assert report.details.index(reply) == 1 + len(history.findings)
     assert "*UPDATE on UserPresenceSessions · index applied*" in reply
-    assert "• Result: worse, 480 → 507 blocks per call, 12 → 36 ms per call" in reply
+    assert "• Result: worse: time per call 12 → 36 ms (+200%); blocks per call 480 → 507 (+5.6%)" in reply
     assert ('```DROP INDEX CONCURRENTLY IF EXISTS "public"."IX_UserPresenceSessions_ConnectionId";```\n'
             "If this index came from a pull request, revert that pull request instead. Recorded pull request: "
             f"{PRESENCE_PR}") in reply
     assert "*GetCurrentUser · declined*" in reply and "• Decision: declined: cached in app instead" in reply
     assert f"• Decision: pull request {ORDERS_PR}" in reply
-    assert "• Result: improved, 18,000 → 400 blocks per call, 600 → 40 ms per call" in reply
+    assert "• Result: improved: time per call 600 → 40 ms (−93%) and blocks per call 18,000 → 400 (−98%)" in reply
+    assert ("• Result: mixed: blocks per call fell 60 → 30 (−50%) but time per call rose 1.0 s → 1.5 s (+45%)"
+            in reply)
     assert "fix" not in reply.lower().replace("prefix", "")
     for message in report.thread_messages():
         assert len(message) <= SLACK_LIMIT
@@ -505,6 +591,111 @@ def test_no_previous_review_shows_nothing():
     assert not any("Since the last review" in d for d in report.details)
     assert "Since the last review" not in render_markdown(review)
     assert export.review_to_dict(review)["followups"] == []
+
+
+# --- a statistics reset and too little data -------------------------------------------------------------------
+
+
+RESET = NOW - timedelta(hours=22)
+
+
+def review_after_reset(postmaster_start=None):
+    source = demo_source(scale=22 / 24 / DAYS, stats_reset=RESET)
+    if postmaster_start is not None:
+        source.responses["settings"][0]["postmaster_start"] = postmaster_start
+    return review_with_history(source)[0]
+
+
+def test_too_early_after_a_reset_keeps_the_status_and_suggests_no_revert():
+    review = review_after_reset()
+    fu = by_rank(review)
+    running = [f for f in review.followups if f.after is not None]
+    assert running and {f.result for f in running} == {RESULT_TOO_EARLY}
+    assert all(f.reset_at == RESET and f.after_days == pytest.approx(22 / 24) for f in running)
+    assert [fu[r].status for r in range(1, 7)] == [FOLLOWUP_APPLIED, FOLLOWUP_APPLIED, FOLLOWUP_DECLINED,
+                                                   FOLLOWUP_OPEN, FOLLOWUP_IN_PROGRESS, FOLLOWUP_OPEN]
+    assert not any(f.revert_suggested for f in review.followups)
+    assert followup_sentence(fu[1]) == (
+        "index applied, too early to judge: 22 hours of data since the statistics were reset on 2026-11-21 08:00 UTC; "
+        "time per call 12 → 36 ms (+200%); blocks per call 480 → 507 (+5.6%).")
+    assert review.reset_since_previous == StatsReset(RESET, pytest.approx(22 / 24), True, False)
+
+
+def test_a_reset_after_the_previous_review_adds_one_note_to_the_section():
+    review = review_after_reset()
+    note = ("The statistics were reset on 2026-11-21 08:00 UTC, after the previous review's period ended, so this "
+            "comparison uses 22 hours of data since then. Results are judged once at least 3 days have accumulated.")
+    assert reset_note(review) == note
+    section = render_markdown(review).split("## Since the last review\n", 1)[1].split("\n## ", 1)[0]
+    assert section.count(note) == 1 and section.index(note) < section.index("### ")
+    reply = next(d for d in render_slack(review).details if d.startswith("*Since the last review*"))
+    assert f"_{note}_" in reply and reply.index(note) < reply.index("• Previous review")
+    data = llm.evidence(review)
+    assert data["since_last_review_note"] == note
+    assert data["since_last_review"][0]["result"] == "too_early"
+    assert data["since_last_review"][0]["result_sentence"].startswith("too early to judge: 22 hours of data since")
+    assert export.review_to_dict(review)["followups"][0]["result"] == "too_early"
+
+
+def test_the_note_says_the_server_restarted_when_it_started_at_the_reset():
+    restarted = review_after_reset(postmaster_start=RESET + timedelta(minutes=2))
+    assert reset_note(restarted).startswith(
+        "The server restarted and the statistics were reset on 2026-11-21 08:00 UTC")
+    assert restarted.reset_since_previous.server_restarted
+    later = review_after_reset(postmaster_start=RESET + timedelta(minutes=10))
+    assert reset_note(later).startswith("The statistics were reset on")
+
+
+def test_no_note_without_a_reset_after_the_previous_review():
+    previous = previous_review(at=NOW - timedelta(days=DAYS - 1))
+    review = review_with_history(previous=previous)[0]
+    assert review.followups and review.reset_since_previous is None and reset_note(review) == ""
+    assert "statistics were reset" not in render_markdown(review).split("## Since the last review", 1)[1]
+    assert "since_last_review_note" not in llm.evidence(review)
+
+
+def test_a_reset_note_with_enough_data_does_not_hold_the_results_back():
+    review = review_with_history()[0]
+    assert reset_note(review) == ("The statistics were reset on 2026-11-08 06:00 UTC, after the previous review's "
+                                  "period ended, so this comparison uses 14 days of data since then.")
+    assert RESULT_TOO_EARLY not in {f.result for f in review.followups}
+
+
+# --- UTC ------------------------------------------------------------------------------------------------------
+
+
+RIYADH = timezone(timedelta(hours=3))
+
+
+def test_aware_times_print_in_utc_and_naive_ones_as_utc():
+    late = datetime(2026, 11, 25, 1, 30, tzinfo=RIYADH)
+    assert fmt.day(late) == "2026-11-24" and fmt.when(late) == "2026-11-24 22:30 UTC"
+    assert fmt.day(datetime(2026, 11, 25, 1, 30)) == "2026-11-25"
+    assert fmt.when(datetime(2026, 11, 25, 1, 30)) == "2026-11-25 01:30 UTC"
+    assert fmt.day(None) == "never" and fmt.when(None) == "never"
+
+
+def test_the_report_prints_utc_for_a_server_clock_ahead_of_utc():
+    now = datetime(2026, 11, 22, 1, 30, tzinfo=RIYADH)
+    store = StateStore(":memory:")
+    remember_previous(store, previous_review(at=datetime(2026, 11, 7, 1, 0, tzinfo=RIYADH)))
+    review = build_review(demo_source(now), CFG, store)
+    markdown = render_markdown(review)
+    assert "- Period: 2026-11-07 to 2026-11-21 (14 days)" in markdown
+    assert "- Generated: 2026-11-21 22:30 UTC" in markdown
+    assert followup_intro(review).startswith("What happened to the findings of the review of 2026-11-06 "
+                                             "(2026-10-23 to 2026-11-06).")
+    assert "- Previous review: finding 1 on 2026-11-06, queryid 101" in markdown
+    assert reset_note(review).startswith("The statistics were reset on 2026-11-07 22:30 UTC")
+    assert render_slack(review).summary.startswith("*Mirqab review: shop* · 14 days to 2026-11-21")
+    assert llm.evidence(review)["period"]["start"] == "2026-11-07"
+
+
+def test_change_pct_and_hours():
+    assert (fmt.change_pct(84, 26), fmt.change_pct(4_732, 5_443), fmt.change_pct(1, 1)) == ("−69%", "+15%", "0%")
+    assert fmt.change_pct(0, 5) == "" and fmt.change_pct(100, 105.6) == "+5.6%"
+    assert (fmt.duration(22 / 24), fmt.duration(1 / 24), fmt.duration(5.5 / 24)) == ("22 hours", "1 hour",
+                                                                                      "5.5 hours")
 
 
 # --- JSON and LLM ---------------------------------------------------------------------------------------------

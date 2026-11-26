@@ -44,6 +44,8 @@ internal sealed class FollowupResultConverter : StringEnumConverter<FollowupResu
     {
         ["improved"] = FollowupResult.Improved,
         ["worse"] = FollowupResult.Worse,
+        ["mixed"] = FollowupResult.Mixed,
+        ["too_early"] = FollowupResult.TooEarly,
         ["no_clear_change"] = FollowupResult.NoClearChange,
     };
 

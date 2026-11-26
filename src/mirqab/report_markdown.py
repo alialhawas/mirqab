@@ -3,7 +3,7 @@ from pathlib import Path
 from mirqab import fmt
 from mirqab.analyze.indexes import UNUSED_CAUTION
 from mirqab.analyze.statements import SLOW_STATEMENT_MS
-from mirqab.followups import REVERT_PR_NOTE, worse_metrics
+from mirqab.followups import FOLLOWUP_MIN_DAYS, REVERT_PR_NOTE, judge
 from mirqab.models import (
     DECISION_DECLINED,
     FOLLOWUP_APPLIED,
@@ -14,8 +14,12 @@ from mirqab.models import (
     HYPO_NOT_RUN,
     HYPO_WOULD_NOT_USE,
     HYPO_WOULD_USE,
+    METRIC_BLOCKS,
+    METRIC_MS,
     RESULT_IMPROVED,
+    RESULT_MIXED,
     RESULT_NO_CLEAR_CHANGE,
+    RESULT_TOO_EARLY,
     RESULT_WORSE,
     TRIAL_ALREADY_PRESENT,
     TRIAL_CHEAP_LIMIT,
@@ -342,7 +346,9 @@ def trial_summary_text(summary: TrialSummary) -> str:
 FOLLOWUP_TITLES = {FOLLOWUP_APPLIED: "index applied", FOLLOWUP_DECLINED: "declined",
                    FOLLOWUP_IN_PROGRESS: "change in progress", FOLLOWUP_STOPPED: "no longer runs",
                    FOLLOWUP_OPEN: "still open"}
-RESULT_WORDS = {RESULT_IMPROVED: "improved", RESULT_WORSE: "worse", RESULT_NO_CLEAR_CHANGE: "no clear change"}
+RESULT_WORDS = {RESULT_IMPROVED: "improved", RESULT_WORSE: "worse", RESULT_MIXED: "mixed",
+                RESULT_TOO_EARLY: "too early to judge", RESULT_NO_CLEAR_CHANGE: "no clear change"}
+METRIC_ORDER = (METRIC_MS, METRIC_BLOCKS)
 STOPPED_TEXT = ("The statement no longer runs. Its replacement, if any, has a new queryid and cannot be matched "
                 "automatically.")
 REVERT_TEXT = "Revert suggested. Mirqab only prints this statement; it never runs it."
@@ -361,20 +367,34 @@ def ms_change(before: float, after: float) -> str:
     return f"{fmt.ms(before)} → {fmt.ms(after)}"
 
 
-def followup_numbers(fu: Followup) -> str:
+def metric_change(fu: Followup, metric: str, verb: str = "") -> str:
     b, a = fu.before, fu.after
-    return (f"{fmt.change(b.blocks_per_call, a.blocks_per_call, 'block per call', 'blocks per call')}, "
-            f"{ms_change(b.mean_ms, a.mean_ms)}")
+    if metric == METRIC_MS:
+        name, pair, change = "time per call", ms_change(b.mean_ms, a.mean_ms), fmt.change_pct(b.mean_ms, a.mean_ms)
+    else:
+        name = "blocks per call"
+        pair = f"{fmt.num(b.blocks_per_call)} → {fmt.num(a.blocks_per_call)}"
+        change = fmt.change_pct(b.blocks_per_call, a.blocks_per_call)
+    text = f"{name} {verb} {pair}" if verb else f"{name} {pair}"
+    return f"{text} ({change})" if change else text
 
 
-def _worse_numbers(fu: Followup) -> str:
-    blocks, ms = worse_metrics(fu.before, fu.after)
-    parts = []
-    if blocks:
-        parts.append(f"{fmt.num(fu.before.blocks_per_call)} → {fmt.num(fu.after.blocks_per_call)} blocks")
-    if ms:
-        parts.append(ms_change(fu.before.mean_ms, fu.after.mean_ms))
-    return " and ".join(parts) + " per call"
+def result_text(fu: Followup) -> str:
+    """The result with the metric that decided it first, for example "mixed: time per call fell 44 → 19 ms (−57%)
+    but blocks per call rose 6,254 → 8,201 (+31%)"."""
+    word = RESULT_WORDS[fu.result]
+    result, deciding = judge(fu.before, fu.after)
+    if result != fu.result:
+        deciding = []
+    if fu.result == RESULT_MIXED and deciding:
+        fell, rose = deciding
+        return f"{word}: {metric_change(fu, fell, 'fell')} but {metric_change(fu, rose, 'rose')}"
+    parts = [" and ".join(metric_change(fu, m) for m in deciding)] if deciding else []
+    parts += [metric_change(fu, m) for m in METRIC_ORDER if m not in deciding]
+    if fu.result == RESULT_TOO_EARLY and fu.after_days is not None:
+        since = f" since the statistics were reset on {fmt.when(fu.reset_at)}" if fu.reset_at else ""
+        parts.insert(0, f"{fmt.duration(fu.after_days)} of data{since}")
+    return f"{word}: " + "; ".join(parts)
 
 
 def _writes_text(fu: Followup) -> str:
@@ -404,19 +424,14 @@ def followup_sentence(fu: Followup, short: bool = False) -> str:
     if fu.status == FOLLOWUP_STOPPED:
         return "no longer runs; its replacement cannot be matched automatically."
     if fu.status == FOLLOWUP_OPEN:
-        if fu.result == RESULT_IMPROVED:
-            return f"still open, but improved: {followup_numbers(fu)}."
-        if fu.result == RESULT_WORSE:
-            return f"still open, and worse: {_worse_numbers(fu)}."
-        return "still open, no clear change."
+        if fu.result == RESULT_NO_CLEAR_CHANGE:
+            return "still open, no clear change."
+        joiner = {RESULT_IMPROVED: "but ", RESULT_WORSE: "and "}.get(fu.result, "")
+        return f"still open, {joiner}{result_text(fu)}."
     if fu.result is None:
         text = "index applied; the statement no longer runs"
-    elif fu.result == RESULT_WORSE:
-        text = f"index applied, worse: {_worse_numbers(fu)}"
-    elif fu.result == RESULT_IMPROVED:
-        text = f"index applied, {followup_numbers(fu)}"
     else:
-        text = f"index applied, no clear change: {followup_numbers(fu)}"
+        text = f"index applied, {result_text(fu)}"
     if fu.writes_slower:
         text += f"; {_writes_text(fu)}"
         if not fu.revert_suggested and net_text(fu):
@@ -431,6 +446,19 @@ def followup_intro(review: Review) -> str:
             "that review's period, then this one.")
 
 
+def reset_note(review: Review) -> str:
+    r = review.reset_since_previous
+    if r is None:
+        return ""
+    what = "The server restarted and the statistics were reset" if r.server_restarted else "The statistics were reset"
+    since = " since then" if r.period_starts_at_reset else ""
+    text = (f"{what} on {fmt.when(r.at)}, after the previous review's period ended, so this comparison uses "
+            f"{fmt.duration(r.period_days)} of data{since}.")
+    if r.period_days < FOLLOWUP_MIN_DAYS:
+        text += f" Results are judged once at least {fmt.num(FOLLOWUP_MIN_DAYS)} days have accumulated."
+    return text
+
+
 def followup_bullets(fu: Followup) -> list[tuple[str, str]]:
     out = [("Previous review", f"finding {fu.previous_rank} on {fmt.day(fu.previous_review_at)}, "
                                f"queryid {fu.queryid}")]
@@ -441,7 +469,7 @@ def followup_bullets(fu: Followup) -> list[tuple[str, str]]:
     elif fu.after is None:
         out.append(("Result", "the statement no longer runs, so there is nothing to compare"))
     else:
-        out.append(("Result", f"{RESULT_WORDS[fu.result]}, {followup_numbers(fu)} per call"))
+        out.append(("Result", result_text(fu)))
     if fu.writes is not None:
         w = fu.writes
         statements = fmt.plural(w.statements, "other write statement")
@@ -482,7 +510,7 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
     if p := review.period:
         out.append(f"- Period: {fmt.day(p.start)} to {fmt.day(p.end)} ({fmt.duration(p.days)})")
     out.append(f"- Source: `{review.source_name}`, PostgreSQL {review.server_version}")
-    out.append(f"- Generated: {review.generated_at:%Y-%m-%d %H:%M} UTC")
+    out.append(f"- Generated: {fmt.when(review.generated_at)}")
     if review.stopped:
         out += ["", "## Review stopped", "", review.stopped, ""]
         return "\n".join(out)
@@ -553,6 +581,8 @@ def _followups(review: Review) -> list[str]:
     if not review.followups:
         return []
     out = ["", "## Since the last review", "", followup_intro(review)]
+    if note := reset_note(review):
+        out += ["", note]
     for fu in review.followups:
         out += ["", f"### {fu.label}: {FOLLOWUP_TITLES[fu.status]}", ""]
         out += [f"- {label}: {text}" if label else f"- {text}" for label, text in followup_bullets(fu)]

@@ -87,7 +87,7 @@ library does not know becomes `TrialStatus.Unknown`.
 
 `review.Followups` says what happened to the previous review's findings ("Since the last review"). Each `Followup` has
 a `FollowupStatus` (`Applied`, `Declined`, `InProgress`, `Stopped`, `Open`), a `FollowupResult?` (`Improved`,
-`Worse`, `NoClearChange`, or `null` when the statement no longer runs), the per-call numbers `Before` and `After`,
+`Worse`, `Mixed`, `TooEarly`, `NoClearChange`, or `null` when the statement no longer runs), the per-call numbers `Before` and `After`,
 `ReadMsSavedPerDay` and `WriteMsAddedPerDay` for an applied index, the recorded `Decision`, `Notes`, and `RevertSql`
 when Mirqab suggests dropping an applied index again. Unknown values become
 `Unknown`.

@@ -128,8 +128,17 @@ public enum FollowupResult
     /// <summary>Blocks or time per call fell by at least half, and neither rose by a quarter (<c>improved</c>).</summary>
     Improved,
 
-    /// <summary>Blocks or time per call rose by at least a quarter and by a minimum amount (<c>worse</c>).</summary>
+    /// <summary>
+    /// Blocks or time per call rose by at least a quarter and by a minimum amount, and the other did not fall by a
+    /// quarter (<c>worse</c>).
+    /// </summary>
     Worse,
+
+    /// <summary>One of blocks or time per call got worse while the other fell by at least a quarter (<c>mixed</c>).</summary>
+    Mixed,
+
+    /// <summary>This period has less than three days of data for the statement, so the numbers are not judged (<c>too_early</c>).</summary>
+    TooEarly,
 
     /// <summary>Neither (<c>no_clear_change</c>).</summary>
     NoClearChange,

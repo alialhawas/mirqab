@@ -1,6 +1,6 @@
 """Since the last review: what happened in production to the previous review's findings."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from mirqab.analyze.indexmatch import CandidateParts, normalize_predicate, same_normalized_shape, split_candidate
 from mirqab.analyze.sqltext import WRITE_KINDS, analyze_sql, bare_name
@@ -13,14 +13,20 @@ from mirqab.models import (
     FOLLOWUP_IN_PROGRESS,
     FOLLOWUP_OPEN,
     FOLLOWUP_STOPPED,
+    METRIC_BLOCKS,
+    METRIC_MS,
     RESULT_IMPROVED,
+    RESULT_MIXED,
     RESULT_NO_CLEAR_CHANGE,
+    RESULT_TOO_EARLY,
     RESULT_WORSE,
     Decision,
     Followup,
     IndexInfo,
     PerCall,
+    Period,
     PeriodStatement,
+    StatsReset,
     StoredFinding,
     StoredIndex,
     StoredReview,
@@ -30,7 +36,10 @@ from mirqab.models import (
 from mirqab.sources.base import UnsafeQueryError
 
 PREVIOUS_REVIEW_TOLERANCE = timedelta(days=1)
+FOLLOWUP_MIN_DAYS = 3.0
+RESTART_TOLERANCE = timedelta(minutes=5)
 IMPROVED_FALL = 0.5
+MIXED_FALL = 0.25
 WORSE_RISE = 0.25
 WORSE_MIN_MS = 1.0
 WORSE_MIN_BLOCKS = 100.0
@@ -56,8 +65,8 @@ def write_statements(statements: list[PeriodStatement],
     return out
 
 
-def _fell(before: float, after: float) -> bool:
-    return before > 0 and after <= before * (1 - IMPROVED_FALL)
+def _fell(before: float, after: float, by: float = IMPROVED_FALL) -> bool:
+    return before > 0 and after <= before * (1 - by)
 
 
 def _rose(before: float, after: float) -> bool:
@@ -72,17 +81,40 @@ def worse_metrics(before: PerCall, after: PerCall) -> tuple[bool, bool]:
     return blocks, ms
 
 
+def judge(before: PerCall, after: PerCall) -> tuple[str, list[str]]:
+    """The result and the metrics that decided it. A metric is worse when it rises by a quarter and by at least
+    WORSE_MIN_BLOCKS blocks or WORSE_MIN_MS ms. mixed: one metric is worse and the other falls by MIXED_FALL (the
+    fallen metric first). worse: a metric is worse and the other does not fall that much. improved: blocks or time
+    per call fall by half and neither rises by a quarter."""
+    blocks_worse, ms_worse = worse_metrics(before, after)
+    ms_fell = _fell(before.mean_ms, after.mean_ms, MIXED_FALL)
+    blocks_fell = _fell(before.blocks_per_call, after.blocks_per_call, MIXED_FALL)
+    if blocks_worse and ms_fell:
+        return RESULT_MIXED, [METRIC_MS, METRIC_BLOCKS]
+    if ms_worse and blocks_fell:
+        return RESULT_MIXED, [METRIC_BLOCKS, METRIC_MS]
+    if ms_worse or blocks_worse:
+        return RESULT_WORSE, [m for m, worse in ((METRIC_MS, ms_worse), (METRIC_BLOCKS, blocks_worse)) if worse]
+    halved = [m for m, fell in ((METRIC_MS, _fell(before.mean_ms, after.mean_ms)),
+                                (METRIC_BLOCKS, _fell(before.blocks_per_call, after.blocks_per_call))) if fell]
+    if halved and not _rose(before.mean_ms, after.mean_ms) \
+            and not _rose(before.blocks_per_call, after.blocks_per_call):
+        return RESULT_IMPROVED, halved
+    return RESULT_NO_CLEAR_CHANGE, []
+
+
 def verdict(before: PerCall, after: PerCall) -> str:
-    """improved: blocks or time per call fall by half and neither rises by a quarter. worse: blocks or time per call
-    rise by a quarter and by at least WORSE_MIN_BLOCKS blocks or WORSE_MIN_MS ms."""
-    ms_rose = _rose(before.mean_ms, after.mean_ms)
-    blocks_rose = _rose(before.blocks_per_call, after.blocks_per_call)
-    if (_fell(before.mean_ms, after.mean_ms) or _fell(before.blocks_per_call, after.blocks_per_call)) \
-            and not ms_rose and not blocks_rose:
-        return RESULT_IMPROVED
-    if any(worse_metrics(before, after)):
-        return RESULT_WORSE
-    return RESULT_NO_CLEAR_CHANGE
+    return judge(before, after)[0]
+
+
+def stats_reset_since(previous: StoredReview, period: Period, stats_reset: datetime | None,
+                      postmaster_start: datetime | None) -> StatsReset | None:
+    """The statistics reset that happened after the previous review's period ended, if any. The server restarted
+    when it started within RESTART_TOLERANCE of the reset."""
+    if stats_reset is None or stats_reset <= previous.period_end:
+        return None
+    restarted = postmaster_start is not None and abs(postmaster_start - stats_reset) <= RESTART_TOLERANCE
+    return StatsReset(stats_reset, period.days, period.start <= stats_reset, restarted)
 
 
 def stored_indexes(indexes: list[IndexInfo]) -> list[StoredIndex]:
@@ -165,7 +197,9 @@ def _candidate(f: StoredFinding) -> CandidateParts | None:
 
 def revert_suggested(fu: Followup) -> bool:
     """For an applied index: the statement got worse, or the writes on its table got slower by more time per day
-    than the statement's reads saved."""
+    than the statement's reads saved. Never while it is too early to judge."""
+    if fu.result == RESULT_TOO_EARLY:
+        return False
     if fu.result == RESULT_WORSE:
         return True
     return (fu.writes_slower and fu.read_ms_saved_per_day is not None and fu.write_ms_added_per_day is not None
@@ -174,7 +208,7 @@ def revert_suggested(fu: Followup) -> bool:
 
 def follow_up(previous: StoredReview, decisions: dict[str, Decision], statements: list[PeriodStatement],
               inactive: frozenset[tuple[str, str]], indexes: list[StoredIndex],
-              writes: list[StoredWrite]) -> list[Followup]:
+              writes: list[StoredWrite], reset: StatsReset | None = None) -> list[Followup]:
     by_key = {(s.rolname, s.queryid): s for s in statements}
     out = []
     for f in previous.findings:
@@ -187,7 +221,14 @@ def follow_up(previous: StoredReview, decisions: dict[str, Decision], statements
                         decision=decision, before=PerCall(f.mean_ms, f.blocks_per_call))
         if running:
             item.after = PerCall(current.mean_ms, current.blocks_per_call)
-            item.result = verdict(item.before, item.after)
+            item.after_days = current.days
+            if current.days < FOLLOWUP_MIN_DAYS:
+                item.result = RESULT_TOO_EARLY
+                if reset is not None and reset.period_starts_at_reset \
+                        and current.days >= reset.period_days - 1 / 1440:
+                    item.reset_at = reset.at
+            else:
+                item.result = verdict(item.before, item.after)
         candidate = _candidate(f)
         ix = equivalent_index(indexes, candidate) if candidate is not None else None
         earlier = None

@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from mirqab import fmt
 from mirqab.analyze import plans as P
 from mirqab.analyze.sqltext import (
+    PLANNABLE_KINDS,
     WRITE_KINDS,
     analyze_sql,
     bare_name,
@@ -379,10 +380,29 @@ def secondary_flags(stmt: PeriodStatement, code: str, track_io_timing: bool) -> 
     return flags
 
 
+def table_names(table: TableInfo) -> set[str]:
+    return {table.name, table.qualified, f"{table.schema}.{table.name}"}
+
+
+def statements_reading(table: TableInfo, statements: list[PeriodStatement]) -> list[PeriodStatement]:
+    """The plannable statements that read `table` (an INSERT only when it reads it as a source), busiest first."""
+    names = table_names(table)
+    out = []
+    for s in statements:
+        info = analyze_sql(s.query)
+        if info.kind not in PLANNABLE_KINDS or not names.intersection(info.tables):
+            continue
+        if info.kind == "INSERT" and info.target in names:
+            continue
+        out.append(s)
+    out.sort(key=lambda s: s.total_exec_time, reverse=True)
+    return out
+
+
 def build_consequences(table: TableInfo, index_count: int, finding_stmt: PeriodStatement,
                        scope: Scope, all_app: list[PeriodStatement], share_of) -> Consequences:
     writers, readers = [], []
-    names = {table.name, table.qualified, f"{table.schema}.{table.name}"}
+    names = table_names(table)
     for s in scope.statements:
         if s is finding_stmt or (s.rolname, s.queryid) in scope.inactive:
             continue

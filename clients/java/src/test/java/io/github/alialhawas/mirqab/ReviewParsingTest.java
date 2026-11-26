@@ -55,7 +55,7 @@ class ReviewParsingTest {
         assertEquals(new TrialSummary("staging", "staging.internal:5432", "mirqab_trial", 2, 2, null, List.of()),
                 review.trial());
         assertEquals(new SlackDelivery(true, 11, null), review.slack());
-        assertEquals(new Hypopg("1.4.5", "1.4.5", true, null), review.hypopg());
+        assertEquals(new Hypopg("1.4.5", "1.4.5", true, null, null), review.hypopg());
     }
 
     @Test
@@ -138,7 +138,7 @@ class ReviewParsingTest {
                 null, null, null), review.findings().get(0).hypothetical());
         assertEquals(new Hypothetical(HypotheticalStatus.NOT_RUN, "hypopg is not installed", null, null, null, null),
                 review.findings().get(1).hypothetical());
-        assertEquals(new Hypopg(null, "1.4.5", false, "hypopg 1.4.5 is available on shop but not installed."),
+        assertEquals(new Hypopg(null, "1.4.5", false, "hypopg 1.4.5 is available on shop but not installed.", null),
                 review.hypopg());
     }
 
@@ -284,10 +284,14 @@ class ReviewParsingTest {
         Hygiene hygiene = review().hygiene();
 
         assertEquals(new Hygiene.UnusedIndex("orders_legacy_ref_idx", "orders", "public", 325_058_560L, 0, null,
-                2_400_000L), hygiene.unused().get(0));
+                2_400_000L, new HideCheck(HideCheckStatus.NOT_USED, "not used by the busiest statements on orders",
+                        List.of())), hygiene.unused().get(0));
         assertEquals(Instant.parse("2026-08-24T08:00:00Z"), hygiene.unused().get(1).lastScan());
         assertEquals(new Hygiene.DuplicateIndex("IX_UserPresenceSessions_UserId", "UserPresenceSessions", "public",
-                83_886_080L, 100, "IX_UserPresenceSessions_UserId_ConnectedAt"), hygiene.duplicates().get(0));
+                83_886_080L, 100, "IX_UserPresenceSessions_UserId_ConnectedAt",
+                new HideCheck(HideCheckStatus.SAFE_TO_DROP, null, List.of(new HideCheck.Statement("108", "app",
+                        "SELECT on UserPresenceSessions", "switches", "IX_UserPresenceSessions_UserId_ConnectedAt",
+                        "Index Scan", 12.46, 12.88, null)))), hygiene.duplicates().get(0));
         assertEquals(new Hygiene.InvalidIndex("orders_created_at_idx", "orders", "public", 52_428_800L),
                 hygiene.invalid().get(0));
         assertEquals(new Hygiene.UnindexedForeignKey("FK_events_users", "events", "public", List.of("user_id"),
@@ -347,6 +351,8 @@ class ReviewParsingTest {
         trial.putArray("new_list").add("x");
         ((ObjectNode) doc.get("hygiene")).putArray("bloat").addObject().put("table", "orders");
         ((ObjectNode) doc.get("hygiene").get("unused").get(0)).put("new_field", "x");
+        ((ObjectNode) doc.get("hygiene").get("duplicates").get(0).get("hide_check")).put("status", "hidden_twice")
+                .put("new_field", 1);
         ((ObjectNode) doc.get("slack")).put("thread_ts", "1.2");
         ObjectNode followup = (ObjectNode) doc.get("followups").get(0);
         followup.put("status", "half_applied").put("result", "judged_twice").put("new_metric", 1);
@@ -365,6 +371,35 @@ class ReviewParsingTest {
         assertEquals(8.4, review.findings().get(1).hypothetical().costAfter());
         assertEquals(24.0, review.findings().get(1).trial().blocksAfter());
         assertEquals(2, review.hygiene().unused().size());
+        HideCheck hidden = review.hygiene().duplicates().get(0).hideCheck();
+        assertEquals(HideCheckStatus.UNKNOWN, hidden.status());
+        assertEquals(12.88, hidden.statements().get(0).costAfter());
+    }
+
+    @Test
+    void readsEveryKnownHideCheckStatus() {
+        for (HideCheckStatus status : HideCheckStatus.values()) {
+            if (status != HideCheckStatus.UNKNOWN) {
+                assertEquals(status, HideCheckStatus.fromJson(status.jsonValue()));
+            }
+        }
+        assertEquals(HideCheckStatus.SAFE_TO_DROP, HideCheckStatus.fromJson("safe_to_drop"));
+        assertEquals(HideCheckStatus.UNKNOWN, HideCheckStatus.fromJson("dropped_it"));
+    }
+
+    @Test
+    void readsTheHypopgSuggestion() {
+        ObjectNode doc = Fixtures.tree("review.json");
+        ((ObjectNode) doc.get("hypopg")).putNull("installed_version").put("used", false)
+                .put("suggestion", "Mirqab would ask the production planner ...");
+        ((ObjectNode) doc.get("hygiene").get("duplicates").get(0)).putObject("hide_check")
+                .put("status", "not_run").put("reason", "hypopg is not installed").putArray("statements");
+
+        Review review = MirqabClient.parse(doc.toString());
+
+        assertEquals("Mirqab would ask the production planner ...", review.hypopg().suggestion());
+        assertEquals(new HideCheck(HideCheckStatus.NOT_RUN, "hypopg is not installed", List.of()),
+                review.hygiene().duplicates().get(0).hideCheck());
     }
 
     @Test
@@ -380,9 +415,17 @@ class ReviewParsingTest {
             ((ObjectNode) followup).remove(List.of("notes", "read_ms_saved_per_day", "write_ms_added_per_day"));
         }
         doc.remove("followups");
+        ObjectNode withoutHideChecks = Fixtures.tree("review.json");
+        ((ObjectNode) withoutHideChecks.get("hypopg")).remove("suggestion");
+        for (String group : List.of("unused", "duplicates")) {
+            for (JsonNode entry : withoutHideChecks.get("hygiene").get(group)) {
+                ((ObjectNode) entry).remove("hide_check");
+            }
+        }
 
         Review review = MirqabClient.parse(doc.toString());
         Review olderFollowups = MirqabClient.parse(withoutNewerFollowupFields.toString());
+        Review olderHygiene = MirqabClient.parse(withoutHideChecks.toString());
 
         assertNull(review.hypopg());
         assertTrue(review.findings().stream().allMatch(f -> f.hypothetical() == null));
@@ -394,6 +437,9 @@ class ReviewParsingTest {
         assertNull(worse.writeMsAddedPerDay());
         assertEquals(FollowupStatus.APPLIED, worse.status());
         assertNull(olderFollowups.hypopg());
+        assertNull(olderHygiene.hypopg().suggestion());
+        assertTrue(olderHygiene.hygiene().unused().stream().allMatch(u -> u.hideCheck() == null));
+        assertNull(olderHygiene.hygiene().duplicates().get(0).hideCheck());
     }
 
     @Test

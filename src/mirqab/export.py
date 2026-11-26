@@ -8,6 +8,7 @@ from mirqab import __version__
 from mirqab.models import (
     Finding,
     Followup,
+    HideCheck,
     Hygiene,
     HypopgSummary,
     HypotheticalResult,
@@ -85,7 +86,17 @@ def _hypopg(s: HypopgSummary | None) -> dict | None:
     if s is None:
         return None
     return {"installed_version": s.installed_version, "available_version": s.available_version, "used": s.used,
-            "note": s.note or None}
+            "note": s.note or None, "suggestion": s.suggestion or None}
+
+
+def _hide_check(c: HideCheck | None) -> dict | None:
+    if c is None:
+        return None
+    return {"status": c.status, "reason": c.reason or None,
+            "statements": [{"queryid": s.queryid, "rolname": s.rolname, "label": s.label, "outcome": s.outcome,
+                            "uses_after": s.uses_after, "node_after": s.node_after,
+                            "cost_before": _num(s.cost_before), "cost_after": _num(s.cost_after),
+                            "reason": s.reason or None} for s in c.statements]}
 
 
 def _explained(llm: LlmExplanations | None, rank: int) -> dict | None:
@@ -137,9 +148,10 @@ def _hygiene(h: Hygiene) -> dict:
     return {
         "unused": [{"index": u.index.name, "table": u.index.table_name, "schema": u.index.schema,
                     "bytes": u.index.bytes, "scans": u.index.idx_scan, "last_scan": _iso(u.index.last_idx_scan),
-                    "table_writes": u.table_writes} for u in h.unused],
+                    "table_writes": u.table_writes, "hide_check": _hide_check(u.hide_check)} for u in h.unused],
         "duplicates": [{"index": d.redundant.name, "table": d.redundant.table_name, "schema": d.redundant.schema,
-                        "bytes": d.redundant.bytes, "scans": d.redundant.idx_scan, "covered_by": d.covered_by.name}
+                        "bytes": d.redundant.bytes, "scans": d.redundant.idx_scan, "covered_by": d.covered_by.name,
+                        "hide_check": _hide_check(d.hide_check)}
                        for d in h.duplicates],
         "invalid": [{"index": ix.name, "table": ix.table_name, "schema": ix.schema, "bytes": ix.bytes}
                     for ix in h.invalid],

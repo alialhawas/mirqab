@@ -32,7 +32,8 @@ class FakeHypopg:
     one repeats); a plain EXPLAIN sees the hypothetical index when the candidate's table is in `uses`."""
 
     def __init__(self, *, uses=("orders",), cost: float = 8.4, size: int | None = 120 * 2**20,
-                 pids: list[int] | None = None, fail: dict | None = None, first_oid: int = 13630):
+                 pids: list[int] | None = None, fail: dict | None = None, first_oid: int = 13630,
+                 without: dict | None = None, hidden_visible: bool = True, unhide_pids: list[int] | None = None):
         self.uses = set(uses)
         self.cost, self.size = cost, size
         self.pids = list(pids or [4242])
@@ -41,6 +42,10 @@ class FakeHypopg:
         self.live: dict[int, tuple[int, str, str]] = {}
         self.statements: list[str] = []
         self.dropped: list[int] = []
+        self.without = PRESENCE_READ_WITHOUT if without is None else without
+        self.hidden_visible = hidden_visible
+        self.unhide_pids = unhide_pids
+        self.hidden: dict[int, int] = {}
 
     def _pid(self) -> int:
         return self.pids.pop(0) if len(self.pids) > 1 else self.pids[0]
@@ -50,7 +55,19 @@ class FakeHypopg:
 
     def execute(self, sql: str) -> list[dict]:
         self.statements.append(sql)
-        pid = self._pid()
+        pid = self.unhide_pids.pop(0) if self.unhide_pids and "hypopg_unhide_index(" in sql else self._pid()
+        if "hypopg_hide_index(" in sql:
+            if "hide" in self.fail:
+                raise self.fail["hide"]
+            oid = int(re.search(r"hypopg_hide_index\((\d+)\)", sql).group(1))
+            fresh = oid not in self.hidden
+            self.hidden.setdefault(oid, pid)
+            return [{"pid": pid, "hidden": fresh}]
+        if "hypopg_unhide_index(" in sql:
+            guard, oid = (int(n) for n in re.findall(r"(?:= |\()(\d+)", sql)[:2])
+            if pid != guard:
+                return [{"pid": pid, "unhidden": None}]
+            return [{"pid": pid, "unhidden": self.hidden.pop(oid, None) is not None}]
         for key, function in (("create", "hypopg_create_index("), ("size", "hypopg_relation_size("),
                               ("drop", "hypopg_drop_index(")):
             if key in self.fail and function in sql:
@@ -75,6 +92,13 @@ class FakeHypopg:
         return [{"pid": pid, "dropped": found}]
 
     def explain(self, sql: str) -> dict | None:
+        if self.hidden_visible:
+            for oid in self.hidden:
+                for needle, plan in self.without.get(oid, []):
+                    if needle in sql:
+                        if isinstance(plan, Exception):
+                            raise plan
+                        return plan
         for _, name, table in self.live.values():
             if table in self.uses and re.search(rf'\b{re.escape(table)}\b|"{re.escape(table)}"', sql):
                 if "explain" in self.fail:
@@ -189,6 +213,10 @@ EVENTS_JOIN = ('SELECT c."Id", c."ConversationId", c."SourceId", c."Direction", 
                'LIMIT $5 OFFSET $6')
 
 DAYS = 14
+PRESENCE_READ_WITHOUT = {13: [('"UserId" = $1 AND "DisconnectedAt"', {"Plan": {
+    "Node Type": "Index Scan", "Index Name": "IX_UserPresenceSessions_UserId_ConnectedAt",
+    "Relation Name": "UserPresenceSessions", "Startup Cost": 0.43, "Total Cost": 12.88,
+    "Index Cond": '("UserId" = $1)', "Filter": '("DisconnectedAt" IS NULL)'}})]}
 
 
 def demo_statements(scale: float = 1.0) -> list[dict]:
@@ -390,6 +418,7 @@ def demo_explains() -> list[tuple[str, object]]:
         ("FROM order_items i", plan_fixture("orders_repeated_subplans.json")),
         ("ORDER BY created_at DESC", plan_fixture("events_sort_limit.json")),
         ('"Users" AS u', plan_fixture("users_pk.json")),
+        ('"UserId" = $1 AND "DisconnectedAt"', plan_fixture("presence_read.json")),
         ("ledger_entries", SourceError("permission denied for table ledger_entries")),
     ]
 

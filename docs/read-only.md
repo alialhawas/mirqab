@@ -16,16 +16,22 @@ The guard is a second line of defence. The first is a reader role that cannot wr
 checks it every time ([Read-only check](#read-only-check)). Nothing on this page changes when the staging trial is
 turned on.
 
-## The one exception on the reviewed database: hypothetical indexes
+## The one exception on the reviewed database: hypothetical and hidden indexes
 
-When the reviewed database has hypopg installed, Mirqab sends three statements the guard above refuses, through a
+When the reviewed database has hypopg installed, Mirqab sends five statements the guard above refuses, through a
 separate entry point (`Source.query_hypothetical`) that accepts nothing else
-([Hypothetical indexes](how-it-works.md#hypothetical-indexes)). A hypothetical index lives only in the memory of
-the session that created it. It writes nothing to disk or to the catalog, takes no lock, is invisible to other
+([Hypothetical indexes](how-it-works.md#hypothetical-indexes),
+[Drop candidates with the index hidden](how-it-works.md#drop-candidates-with-the-index-hidden)). A hypothetical
+index lives only in the memory of the session that created it. It writes nothing to disk or to the catalog, takes no lock, is invisible to other
 sessions and to query execution, and works with `default_transaction_read_only = on` and in a `READ ONLY`
 transaction (and, per hypopg's documentation, on a standby). The read-only role check is unchanged, and the reader role needs no extra privilege.
 
-The three shapes, matched in full (`<schema>` is the extension's schema, quoted; `<pid>` and `<oid>` are positive
+A hidden index is the same kind of session-only state: hypopg keeps a list of hidden index oids in that session's
+memory and applies it only while it plans a plain `EXPLAIN` there. Real queries, `EXPLAIN ANALYZE` and other
+sessions keep using the index; nothing is dropped, written or locked. The hide check is read-only, session-only and
+`EXPLAIN`-only (hypopg 1.4.0 or later).
+
+The five shapes, matched in full (`<schema>` is the extension's schema, quoted; `<pid>` and `<oid>` are positive
 integers):
 
 ```sql
@@ -33,6 +39,8 @@ SELECT pg_backend_pid() AS pid, indexrelid, indexname
   FROM <schema>.hypopg_create_index($mirqab$<candidate>$mirqab$)
 SELECT pg_backend_pid() AS pid, CASE WHEN pg_backend_pid() = <pid> THEN <schema>.hypopg_relation_size(<oid>) END AS bytes
 SELECT pg_backend_pid() AS pid, CASE WHEN pg_backend_pid() = <pid> THEN <schema>.hypopg_drop_index(<oid>) END AS dropped
+SELECT pg_backend_pid() AS pid, <schema>.hypopg_hide_index(<oid>) AS hidden
+SELECT pg_backend_pid() AS pid, CASE WHEN pg_backend_pid() = <pid> THEN <schema>.hypopg_unhide_index(<oid>) END AS unhidden
 ```
 
 (each on one line when sent).
@@ -42,14 +50,18 @@ SELECT pg_backend_pid() AS pid, CASE WHEN pg_backend_pid() = <pid> THEN <schema>
   index condition. It is dollar-quoted with the tag `$mirqab$`; a candidate containing that tag or a line break is
   refused. The statements are built by one function each in `mirqab.hypothetical`.
 - `hypopg` hands out the same small fake oids in every session, so the size and drop statements only act in the
-  session whose `<pid>` created the index. Run anywhere else they return `NULL` and change nothing.
-- Mirqab never runs `CREATE EXTENSION` and never calls `hypopg_reset()`, `hypopg_reset_index()`, the hide and
-  unhide functions, or `hypopg_create_index` with any other text. Those stay refused.
-- The drop runs in a `finally` block, also when planning fails. A direct connection uses one session for the whole
+  session whose `<pid>` created the index. Run anywhere else they return `NULL` and change nothing. The unhide
+  statement is guarded the same way, so it only unhides in the session that hid the index. An index that hypopg
+  reports as already hidden in that session is left alone.
+- Mirqab never runs `CREATE EXTENSION` or `ALTER EXTENSION` and never calls `hypopg_reset()`, `hypopg_reset_index()`,
+  `hypopg_unhide_all_indexes()`, or `hypopg_create_index` with any other text. Those stay refused.
+- The drop and the unhide run in a `finally` block, also when planning fails. A direct connection uses one session for the whole
   review, and closing it removes anything hypopg holds.
 - Through Metabase the statements can land in different pooled sessions. A hypothetical index that cannot be dropped
   there stays in that session until Metabase closes the connection, and affects only a plain `EXPLAIN` in that one
-  session (queries and `EXPLAIN ANALYZE` never use it). Mirqab then stops asking for the rest of the review.
+  session (queries and `EXPLAIN ANALYZE` never use it). Mirqab then stops asking for the rest of the review. An index
+  that cannot be unhidden likewise stays hidden from plain `EXPLAIN` in that one session; the report notes it, and
+  Mirqab stops hiding indexes for the rest of the review.
 
 Turn it off with `[review] hypothetical_indexes = "off"` or `mirqab run --no-hypothetical`.
 

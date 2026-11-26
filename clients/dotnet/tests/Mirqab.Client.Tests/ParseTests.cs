@@ -319,6 +319,27 @@ public class ParseTests
         var duplicate = Assert.Single(hygiene.Duplicates);
         Assert.Equal("IX_UserPresenceSessions_UserId_ConnectedAt", duplicate.CoveredBy);
         Assert.Equal(100, duplicate.Scans);
+        Assert.Equal(new HideCheck
+        {
+            Status = HideCheckStatus.SafeToDrop,
+            Reason = null,
+            Statements =
+            [
+                new HiddenStatement
+                {
+                    QueryId = "108",
+                    RolName = "app",
+                    Label = "SELECT on UserPresenceSessions",
+                    Outcome = "switches",
+                    UsesAfter = "IX_UserPresenceSessions_UserId_ConnectedAt",
+                    NodeAfter = "Index Scan",
+                    CostBefore = 12.46,
+                    CostAfter = 12.88,
+                    Reason = null,
+                },
+            ],
+        }, duplicate.HideCheck);
+        Assert.Equal(new HideCheck { Status = HideCheckStatus.NotUsed, Reason = "not used by the busiest statements on orders" }, hygiene.Unused[0].HideCheck);
 
         Assert.Equal(new InvalidIndex { Index = "orders_created_at_idx", Table = "orders", Schema = "public", Bytes = 52_428_800 }, Assert.Single(hygiene.Invalid));
 
@@ -373,6 +394,9 @@ public class ParseTests
             finding["hypothetical"]!["status"] = "asked_twice";
             finding["hypothetical"]!["new_cost"] = 1.0;
             root["hypopg"]!["new_flag"] = true;
+            var hideCheck = root["hygiene"]!["duplicates"]![0]!["hide_check"]!.AsObject();
+            hideCheck["status"] = "hidden_twice";
+            hideCheck["new_field"] = 1;
         });
 
         var review = MirqabClient.Parse(json);
@@ -381,6 +405,52 @@ public class ParseTests
         Assert.Equal(HypotheticalStatus.Unknown, review.Findings[1].Hypothetical?.Status);
         Assert.Equal(8.4, review.Findings[1].Hypothetical?.CostAfter);
         Assert.Equal(6, review.Findings.Count);
+        Assert.Equal(HideCheckStatus.Unknown, review.Hygiene.Duplicates[0].HideCheck?.Status);
+        Assert.Equal(12.88, review.Hygiene.Duplicates[0].HideCheck?.Statements[0].CostAfter);
+    }
+
+    [Fact]
+    public void Parses_the_hypopg_suggestion_and_a_not_run_hide_check()
+    {
+        var json = Fixtures.Modified(Fixtures.Review, root =>
+        {
+            var hypopg = root["hypopg"]!.AsObject();
+            hypopg["installed_version"] = null;
+            hypopg["used"] = false;
+            hypopg["suggestion"] = "Mirqab would ask the production planner ...";
+            root["hygiene"]!["duplicates"]![0]!["hide_check"] = new JsonObject
+            {
+                ["status"] = "not_run",
+                ["reason"] = "hypopg is not installed",
+                ["statements"] = new JsonArray(),
+            };
+        });
+
+        var review = MirqabClient.Parse(json);
+
+        Assert.Equal("Mirqab would ask the production planner ...", review.Hypopg?.Suggestion);
+        Assert.Equal(new HideCheck { Status = HideCheckStatus.NotRun, Reason = "hypopg is not installed" }, review.Hygiene.Duplicates[0].HideCheck);
+    }
+
+    [Fact]
+    public void Parses_documents_without_the_suggestion_or_hide_checks()
+    {
+        var json = Fixtures.Modified(Fixtures.Review, root =>
+        {
+            root["hypopg"]!.AsObject().Remove("suggestion");
+            foreach (var entry in root["hygiene"]!["unused"]!.AsArray().Concat(root["hygiene"]!["duplicates"]!.AsArray()))
+            {
+                entry!.AsObject().Remove("hide_check");
+            }
+            root["hygiene"]!["unused"]![1]!["hide_check"] = new JsonObject { ["status"] = "untested", ["reason"] = "x" };
+        });
+
+        var review = MirqabClient.Parse(json);
+
+        Assert.Null(review.Hypopg?.Suggestion);
+        Assert.Null(review.Hygiene.Unused[0].HideCheck);
+        Assert.Null(review.Hygiene.Duplicates[0].HideCheck);
+        Assert.Empty(review.Hygiene.Unused[1].HideCheck!.Statements);
     }
 
     [Theory]

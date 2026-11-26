@@ -50,9 +50,11 @@ def test_summary_is_short_and_numbered(review):
         assert re.fullmatch(r"\*\d+\. .+ · \d[\d.]*%\*", lines[i])
         assert lines[i + 1] == f.reason and lines[i + 1][0].isupper() and lines[i + 1].endswith(".")
     assert "*1. UPDATE on UserPresenceSessions · 46%*\nIndex scan reads 507 blocks per call to return 1 row." in summary
-    assert lines[-2:] == ["Indexes: 2 unused (350.0 MB) · 1 duplicate · 1 invalid · 1 foreign key without an index.",
+    assert lines[-3:] == ["Indexes: 2 unused (350.0 MB) · 1 duplicate · 1 invalid · 1 foreign key without an index.",
+                          "Suggested: install hypopg so the next review can check candidate and drop-candidate "
+                          "indexes with the production planner. Details in the thread.",
                           "_Full detail in the thread._"]
-    assert len(summary) < 1000
+    assert len(summary) - len(lines[-2]) - 1 < 1000
     for banned in ("!", "fix", "Fix", "|", "#", "\n "):
         assert banned not in summary
     assert report.thread_messages()[0] == summary

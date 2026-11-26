@@ -25,6 +25,7 @@ from typer.testing import CliRunner
 
 from mirqab import cli, export, fmt, llm
 from mirqab import followups as F
+from mirqab import hypothetical as H
 from mirqab.analyze.indexmatch import split_candidate
 from mirqab.analyze.plans import candidate_index_sql
 from mirqab.collect import indexes as collect_indexes
@@ -512,7 +513,9 @@ def test_slack_summary_block_is_short_and_ordered(history):
     assert block[0] == ("• UPDATE on UserPresenceSessions: index applied, worse: time per call 12 → 36 ms (+200%); "
                         "blocks per call 480 → 507 (+5.6%); revert suggested.")
     assert block[-1] == f"• +{len(history.followups) - len(block) + 1}{MORE_IN_THREAD}"
-    assert len(summary) <= SUMMARY_TARGET + 100
+    suggestion = H.slack_suggestion(history.hypopg)
+    assert suggestion in summary.splitlines()
+    assert len(summary) - len(suggestion) - 1 <= SUMMARY_TARGET + 100
     assert summary.index("*Since the last review*") > summary.index("*7. ")
     assert summary.index("*Since the last review*") < summary.index("Indexes:")
     for banned in ("fix", "Fix", "!", "DROP INDEX", "https://"):

@@ -82,11 +82,23 @@ units, not time; nothing is executed, so there is no timing and no block count; 
 cost of maintaining the index on every write. The [staging trial](staging-trial.md) measures those, and runs
 independently: one does not skip or change the other.
 
-Mirqab never installs hypopg. Each review checks `pg_extension` and `pg_available_extensions`; when hypopg is
-available but not installed, the report notes "hypopg 1.4.5 is available on <database> but not installed. Ask an
-administrator to run CREATE EXTENSION hypopg; Mirqab never installs it." Turn it off with
-`hypothetical_indexes = "off"` ([settings](setup.md#settings-review-in-the-config)) or `mirqab run
---no-hypothetical`.
+Mirqab never installs or updates hypopg. Each review checks `pg_extension` and `pg_available_extensions`. When
+hypopg is missing, or older than 1.4.0 (which cannot [hide an index](#drop-candidates-with-the-index-hidden)), the
+report has a short section right after the Summary, "Suggested: install hypopg" (or "Suggested: update hypopg"). It
+says what hypopg would check in this review, with its counts, and the exact action:
+
+- available on the server: "An administrator runs once on <database>: `CREATE EXTENSION hypopg;` (hypopg 1.4.5 is
+  available on the server). It adds functions only; it changes no table."
+- not available: "hypopg is not available on this server: install the hypopg package for PostgreSQL 17 (on a managed
+  service, check its list of supported extensions), then run `CREATE EXTENSION hypopg;`."
+- installed but older than 1.4.0: "`ALTER EXTENSION hypopg UPDATE;`", for the drop-candidate check.
+
+It always ends "Mirqab never installs or updates it." The Slack summary ends with one line ("Suggested: install
+hypopg so the next review can check candidate and drop-candidate indexes with the production planner. Details in
+the thread."), the thread carries the full text, `mirqab check` and `mirqab init` print it, and the JSON has it as
+`hypopg.suggestion`. Turn hypothetical indexes off with `hypothetical_indexes = "off"`
+([settings](setup.md#settings-review-in-the-config)) or `mirqab run --no-hypothetical`; then there is no suggestion
+either.
 
 ### Through Metabase
 
@@ -103,6 +115,50 @@ retried up to three times to reach the right session.
 If a drop never reaches it, the hypothetical index stays in that pooled session until the connection closes. It
 affects only a plain `EXPLAIN` run in that one session (a query, or `EXPLAIN ANALYZE`, ignores it), and Mirqab
 stops asking for the rest of that review, because its later plans could pick it up.
+
+## Drop candidates with the index hidden
+
+Duplicate and unused indexes are drop candidates, but a scan count cannot say which statements would slow down
+without them. With hypopg 1.4.0 or later, Mirqab asks the production planner by hiding each one
+(`hypopg_hide_index`). hypopg removes a hidden index from the planner's list only while it plans a plain `EXPLAIN`
+(without `ANALYZE`) in the session that hid it: real queries, `EXPLAIN ANALYZE` and every other session keep using
+the index. This is how hypopg's planner hook is written (it applies the hidden list only while a simple `EXPLAIN`
+runs), and `tests/test_hypopg_integration.py` checks it: with the index hidden, a plain `EXPLAIN` in that session
+plans a Seq Scan while a real `SELECT` and `EXPLAIN ANALYZE` in the same session still scan the index
+(`pg_stat_user_indexes.idx_scan` rises by 2).
+
+All duplicates (the covered index) and unused indexes are checked, largest first, at most 20 per review. For each:
+
+1. the reviewed statements that read its table (`SELECT`, `UPDATE`, `DELETE`, and an `INSERT … SELECT` that reads it),
+   busiest by total time first, at most 10, are planned as the findings are (generic plan, or placeholder values);
+   each statement is planned once per review, however many candidates share its table;
+2. only the statements whose plan uses the index are kept. With none, the result is "not used by the busiest
+   statements on <table>";
+3. the index is hidden, noting the session's process id, those statements are planned again, and the index is
+   unhidden (`hypopg_unhide_index`, only in that session), also when planning failed.
+
+The duplicate list and the unused table gain "Planner without it":
+
+- "safe to drop: SELECT on contacts switches to contacts_workspace_id_name_idx, cost 1,799 → 1,815": every
+  statement that used the index switches to another plan and no estimated cost more than doubles;
+- "keep: SELECT on ledger falls back to a Seq Scan, cost 8.4 → 5,656": a statement falls back to a Seq Scan on the
+  table, or its estimated cost more than doubles;
+- "not used by the busiest statements on <table>";
+- "could not check: <reason>".
+
+The Slack summary's index line adds "Production planner: 1 of 3 drop candidates safe to drop." In the JSON, each
+`hygiene.unused[]` and `hygiene.duplicates[]` entry has a `hide_check`.
+
+Each index is checked on its own: "safe to drop" for two indexes of one table does not mean both can go. Costs are
+estimates; only statements in the review are checked, so search the code for rarer ones before dropping.
+
+Through Metabase the hide, the `EXPLAIN` and the unhide can land in different pooled sessions. A plan that no longer
+uses the index proves it was made in the session that hid it. A plan that still uses it was made elsewhere, so that
+statement is "unproven" and never counts as safe. The unhide is guarded by the process id like the drop and is
+retried up to five times. If it never reaches the session, the report notes that the index stays hidden for plain
+`EXPLAIN` in that one session until the session ends (queries still use it), and Mirqab stops hiding indexes for the
+rest of the review. Mirqab never calls `hypopg_unhide_all_indexes()` or `hypopg_reset()`: they would change other
+sessions' state.
 
 ## Other database users
 
@@ -263,5 +319,6 @@ instead of the table names. `pg_stat_statements` keeps the comment of the first 
 - Only the database you connect to is reviewed.
 - The staging trial shows plan choice and blocks on staging data; it cannot predict production timings.
 - A hypothetical index shows the production planner's choice and estimated cost only: no timing, no write cost.
+  The same holds for a hidden drop candidate.
 - Through Metabase, statement text containing a `?` operator (jsonb) may not plan, because the
   JDBC driver treats `?` as a parameter marker.

@@ -376,6 +376,8 @@ def demo_responses(now: datetime = NOW, scale: float = 1.0, stats_reset: datetim
         "readonly": [readonly_row()],
         "instance": [instance_row()],
         "hypopg": [hypopg_row()],
+        "column_stats": [],
+        "extended_stats": [],
     }
 
 
@@ -450,11 +452,32 @@ TRIAL_STATS = [
 ]
 
 
+def statistics_plan(node: str, estimate: float, actual: float, blocks: float, ms: float,
+                    index: str = "orders_customer_id_idx", relation: str = "orders",
+                    index_cond: str = "(customer_id = $1)", filter_: str = "((status)::text = $2)") -> dict:
+    """An EXPLAIN (ANALYZE) of a statement under a Limit, with the scan's estimated and actual rows."""
+    scan = {"Node Type": node, "Relation Name": relation, "Alias": relation, "Total Cost": 100.0,
+            "Plan Rows": estimate, "Actual Rows": actual, "Actual Loops": 1,
+            "Filter": f"({index_cond[1:-1]} AND {filter_[1:-1]})" if filter_ else index_cond}
+    if node != "Seq Scan":
+        scan["Index Name"] = index
+        scan["Index Cond"] = index_cond
+        if filter_:
+            scan["Filter"] = filter_
+        else:
+            scan.pop("Filter")
+    plan = {"Node Type": "Limit", "Total Cost": 120.0, "Plan Rows": estimate, "Actual Rows": actual,
+            "Shared Hit Blocks": int(blocks), "Shared Read Blocks": 0, "Plans": [scan]}
+    return {"Plan": plan, "Execution Time": ms}
+
+
 def existing_index_row(name: str, columns: list[str], predicate: str | None = None, *, method: str = "btree",
-                       expressions: bool = False, default_opclasses: bool = True, equivalent: bool = True) -> dict:
+                       expressions: bool = False, default_opclasses: bool = True, equivalent: bool = True,
+                       include: list[str] | None = None) -> dict:
     """A row of the trial_existing query; `equivalent` only tells the fake planner whether to use it."""
     return {"name": name, "method": method, "predicate": predicate, "has_expressions": expressions,
-            "columns": json.dumps(columns), "default_opclasses": default_opclasses, "equivalent": equivalent}
+            "columns": json.dumps(columns), "include_columns": json.dumps(include or []),
+            "default_opclasses": default_opclasses, "equivalent": equivalent}
 
 
 def plan_output(node: str, relation: str, cost: float, index: str | None = None, blocks: float | None = None,
@@ -477,7 +500,9 @@ class FakeTrialDatabase(TrialDatabase):
     def __init__(self, *, settings: TrialSettings | None = None, responses: dict | None = None,
                  before=(5200, 210.0), after=(24, 0.3), cost=(7629.0, 8.4), use_index: bool = True,
                  fail: dict | None = None, leftovers: list[str] | None = None,
-                 existing_indexes: dict[str, list[dict]] | None = None):
+                 existing_indexes: dict[str, list[dict]] | None = None,
+                 stale_statistics: list[tuple[str, str]] | None = None,
+                 statistics_plans: tuple[dict, dict] | dict[str, tuple[dict, dict]] | None = None):
         super().__init__(None, settings or TrialSettings(confirmed_not_production=True), "staging.internal:5432")
         self.responses = {
             "trial_server": [{"version_num": 170002, "version": "17.2", "database": "staging",
@@ -487,6 +512,9 @@ class FakeTrialDatabase(TrialDatabase):
             "trial_stats": TRIAL_STATS,
             "trial_index_size": [{"bytes": 2_200_000}],
             "columns": demo_columns(),
+            "trial_statistics_leftovers": lambda: [{"schema": schema, "name": name}
+                                                   for schema, name in sorted(self.statistics)],
+            "extended_stats": [],
             **(responses or {}),
         }
         self.before, self.after, self.cost, self.use_index = before, after, cost, use_index
@@ -498,6 +526,12 @@ class FakeTrialDatabase(TrialDatabase):
         self.created: list[str] = []
         self.dropped: list[str] = []
         self.analyzed: list[str] = []
+        self.statistics: set[tuple[str, str]] = set(stale_statistics or [])
+        self.statistics_created: list[str] = []
+        self.statistics_dropped: list[str] = []
+        self.tables_analyzed: list[str] = []
+        self.statistics_plans = statistics_plans
+        self.joint_samples: list[str] = []
         self.closed = False
 
     def _maybe_fail(self, key: str) -> None:
@@ -505,6 +539,11 @@ class FakeTrialDatabase(TrialDatabase):
             raise self.fail[key]
 
     def _plan(self, analyze: bool) -> list[dict]:
+        plans = self.statistics_plans
+        if isinstance(plans, dict):
+            plans = next((pair for needle, pair in plans.items() if needle in self.statements[-1]), None)
+        if plans is not None:
+            return [{"QUERY PLAN": [json.loads(json.dumps(plans[bool(self.statistics)]))]}]
         relation = "orders"
         for name in ("CheckoutSessions", "orders"):
             if name in self.statements[-1]:
@@ -542,6 +581,21 @@ class FakeTrialDatabase(TrialDatabase):
             if self.current == name:
                 self.current = None
             return []
+        if text.startswith("CREATE STATISTICS"):
+            schema, name = re.search(r'^CREATE STATISTICS "([^"]+)"\."(mirqab_trial_[0-9a-f]{8})"', text).groups()
+            self.statistics_created.append(text)
+            self.statistics.add((schema, name))
+            self._maybe_fail("create_statistics")
+            return []
+        if text.startswith("DROP STATISTICS"):
+            schema, name = re.search(r'"([^"]+)"\."(mirqab_trial_[0-9a-f]{8})"$', text).groups()
+            self.statistics_dropped.append(name)
+            self.statistics.discard((schema, name))
+            return []
+        if text.startswith("ANALYZE "):
+            self.tables_analyzed.append(text)
+            self._maybe_fail("analyze_table")
+            return []
         if text.startswith("EXPLAIN"):
             self._maybe_fail("explain_after" if self.current else "explain_before")
             return self._plan(analyze=False)
@@ -549,7 +603,7 @@ class FakeTrialDatabase(TrialDatabase):
         key = tag.group(1) if tag else ""
         self._maybe_fail(key)
         if key == "trial_table":
-            name = re.search(r"to_regclass\('\"((?:[^\"]|\"\")+)\"'\)", text).group(1)
+            name = re.search(r"to_regclass\('(?:\"public\"\.)?\"((?:[^\"]|\"\")+)\"'\)", text).group(1)
             return [dict(TRIAL_TABLES[name])] if name in TRIAL_TABLES else []
         if key == "trial_existing":
             name = re.search(r"to_regclass\('\"((?:[^\"]|\"\")+)\"'\)", text).group(1)
@@ -569,6 +623,11 @@ class FakeTrialDatabase(TrialDatabase):
 
     def _execute_read_only(self, text: str, timeout_ms: int) -> list[dict]:
         self.statements.append(text)
+        if "/* mirqab:trial_joint_sample */" in text:
+            self.joint_samples.append(text)
+            self._maybe_fail("trial_joint_sample")
+            rows = self.responses.get("trial_joint_sample", [])
+            return [dict(r) for r in (rows() if callable(rows) else rows)]
         self.analyzed.append(text)
         self._maybe_fail("analyze_after" if self.current else "analyze_before")
         return self._plan(analyze=True)

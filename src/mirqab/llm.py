@@ -13,9 +13,10 @@ from mirqab.models import (
     LlmExplanations,
     Review,
     StatementRef,
+    StatisticsTrial,
     TrialResult,
 )
-from mirqab.report_markdown import reset_note, result_text
+from mirqab.report_markdown import reset_note, result_text, usage_window_text
 
 DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
@@ -116,6 +117,7 @@ def finding_evidence(f: Finding) -> dict:
         "plan": f.plan_note,
         "plan_nodes": f.plan_shape,
         "candidate_index": f.candidate_index,
+        "candidate_statistics": f.statistics.sql if f.statistics else None,
         "tables": [{"name": t.name, "rows": round(t.reltuples), "size": fmt.size(t.total_bytes),
                     "existing_indexes": t.indexes} for t in f.table_facts],
     }
@@ -123,6 +125,8 @@ def finding_evidence(f: Finding) -> dict:
         item["production_planner_with_hypothetical_index"] = hypothetical_evidence(f.hypothetical)
     if f.trial is not None:
         item["staging_trial"] = trial_evidence(f.trial)
+    if f.statistics is not None and f.statistics.trial is not None:
+        item["staging_trial_of_statistics"] = statistics_evidence(f.statistics.trial)
     c = f.consequences
     if c is not None:
         item["candidate_consequences"] = {
@@ -164,6 +168,15 @@ def trial_evidence(t: TrialResult) -> dict:
     return item
 
 
+def statistics_evidence(t: StatisticsTrial) -> dict:
+    before, after = t.measured_before, t.measured_after
+    return {"status": t.status, "plan_changed": t.plan_changed,
+            "estimated_rows_before": t.estimate_before, "estimated_rows_after": t.estimate_after,
+            "actual_rows": t.actual_after if t.actual_after is not None else t.actual_before,
+            "blocks_per_call_before": None if before is None or before.blocks is None else _round(before.blocks, 1),
+            "blocks_per_call_after": None if after is None or after.blocks is None else _round(after.blocks, 1)}
+
+
 def followup_evidence(fu: Followup) -> dict:
     def per_call(p) -> dict | None:
         return None if p is None else {"mean_ms": _round(p.mean_ms, 2), "blocks_per_call": _round(p.blocks_per_call)}
@@ -202,7 +215,8 @@ def evidence(review: Review) -> dict:
         "notes": review.notes,
         "index_hygiene": {"unused_indexes": len(h.unused), "unused_index_size": fmt.size(h.unused_bytes),
                           "duplicate_indexes": len(h.duplicates), "invalid_indexes": len(h.invalid),
-                          "foreign_keys_without_index": len(h.fk_missing)},
+                          "foreign_keys_without_index": len(h.fk_missing),
+                          "usage_counts_cover": usage_window_text(h.usage_window) or None},
         "findings": [finding_evidence(f) for f in review.findings[:MAX_FINDINGS]],
     }
     if review.followups:

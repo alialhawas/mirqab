@@ -1,0 +1,19 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Index Scan",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Scan Direction": "Forward",
+      "Index Name": "IX_ShipmentEvents_InboundLookup",
+      "Relation Name": "ShipmentEvents",
+      "Alias": "w",
+      "Startup Cost": 0.56,
+      "Total Cost": 4211.38,
+      "Plan Rows": 3,
+      "Plan Width": 48,
+      "Index Cond": "((\"StoreId\" = $1) AND (\"RegionId\" = $2) AND (\"CreatedAt\" >= $3))",
+      "Filter": "((NOT \"IsBatch\") AND (NOT \"IsTest\"))"
+    }
+  }
+]

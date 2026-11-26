@@ -5,7 +5,7 @@ from mirqab import followups as F
 from mirqab import hypothetical as H
 from mirqab.analyze import indexes as hygiene_rules
 from mirqab.analyze import statements as S
-from mirqab.analyze.plans import build_tree, plan_shape
+from mirqab.analyze.plans import SCAN_TYPES, build_tree, plan_shape
 from mirqab.analyze.sqltext import analyze_sql
 from mirqab.config import Config, ReviewSettings
 from mirqab.models import InactiveStatement, IndexInfo, Review, ServerInfo, Snapshot, StatementStat, TableFact
@@ -120,15 +120,23 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
     referenced = []
     plan_failures = 0
     column_types = {}
-    if scope.candidates and not collect.uses_generic_plan(source, info):
+    if scope.candidates:
         names = [t for s in scope.candidates for t in analyze_sql(s.query).tables]
-        column_types = collect.columns(source, names)
-    for rank, stmt in enumerate(scope.candidates, start=1):
-        plan = collect.plan_statement(source, info, stmt.query, column_types, stmt.rows_per_call)
+        if collect.uses_generic_plan(source, info):
+            try:
+                column_types = collect.columns(source, names)
+            except SourceError:
+                column_types = {}
+        else:
+            column_types = collect.columns(source, names)
+    planned = [(stmt, collect.plan_statement(source, info, stmt.query, column_types, stmt.rows_per_call))
+               for stmt in scope.candidates]
+    planner_stats = _planner_stats(source, [plan for _, plan in planned], review)
+    for rank, (stmt, plan) in enumerate(planned, start=1):
         if plan.plan is None:
             plan_failures += 1
         kind = analyze_sql(stmt.query).kind
-        diag = S.diagnose(stmt, kind, plan, tindex, settings, index_by_name)
+        diag = S.diagnose(stmt, kind, plan, tindex, settings, index_by_name, column_types, planner_stats)
         flags = S.secondary_flags(stmt, diag.code, info.track_io_timing)
         finding = S.make_finding(rank, stmt, diag, share_of(stmt), flags, _plan_note(plan))
         if plan.plan is not None:
@@ -139,6 +147,10 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
             if table is not None:
                 finding.consequences = S.build_consequences(table, index_counts.get(table.relid, 0), stmt,
                                                             scope, app_statements, share_of)
+        if finding.statistics is not None and (table := tindex.get(finding.statistics.qualified)) is not None:
+            touched = S.build_consequences(table, index_counts.get(table.relid, 0), stmt, scope, app_statements,
+                                           share_of)
+            finding.statistics.readers = len(touched.readers) + len(touched.writers)
         for name in finding.tables:
             t = tindex.get(name)
             if t is None:
@@ -160,7 +172,8 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
           enabled=settings.hypothetical_enabled() if hypothetical is None else hypothetical,
           off_note=H.OFF_RUN if hypothetical is False else H.OFF_CONFIG)
     review.hygiene = hygiene_rules.build_hygiene(index_list, table_list, fk_list, settings,
-                                                 review.generated_at, info.has_last_idx_scan, referenced)
+                                                 review.generated_at, info.has_last_idx_scan, referenced,
+                                                 info.db_stats_reset)
     active = [s for s in scope.statements if (s.rolname, s.queryid) not in scope.inactive]
     hide_check.run(review, source, info, active, {t.relid: t for t in table_list}, indexes_by_table, column_types)
     H.suggest(review, info)
@@ -177,6 +190,26 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
     if remember:
         store.save_review(snap.source_key, review, writes, indexes)
     return review
+
+
+def _planner_stats(source: Source, plans: list, review: Review) -> S.PlannerStats:
+    """pg_stats for the columns the plans' scans compare with `=`, and the extended statistics on those tables."""
+    wanted: dict[str, set[str]] = {}
+    for plan in plans:
+        if plan.plan is None:
+            continue
+        for node in build_tree(plan.plan).walk():
+            if node.type in SCAN_TYPES and node.relation:
+                wanted.setdefault(node.relation, set()).update(S.equality_columns(node))
+    wanted = {table: columns for table, columns in wanted.items() if columns}
+    if not wanted:
+        return S.PlannerStats(extended=[])
+    try:
+        return S.PlannerStats(collect.column_stats(source, wanted), collect.extended_stats(source, list(wanted)))
+    except SourceError as exc:
+        review.notes.append(f"Could not read the planner statistics of the findings' tables ({exc}); statistics "
+                            "candidates are left out.")
+        return S.PlannerStats()
 
 
 def describe_index(ix: IndexInfo) -> str:

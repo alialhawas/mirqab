@@ -331,3 +331,76 @@ def test_run_json_with_trial_end_to_end(server, tmp_path, monkeypatch):
     assert any(f["trial"] and f["trial"]["status"] == "confirmed" for f in doc["findings"])
     assert "owner" not in result.stdout.replace("staging_owner", "")
     assert trial_indexes(server, "staging") == []
+
+
+CALLS_TABLE = "CREATE TABLE calls (id bigint PRIMARY KEY, workspace_id int NOT NULL, channel_id int NOT NULL)"
+CALLS_ROWS = "INSERT INTO calls SELECT i, (i % 2000) % 20, i % 2000 FROM generate_series(1, 400000) AS i"
+
+
+def trial_statistics_objects(srv: Server) -> list[str]:
+    with srv.admin("staging") as conn:
+        return [r["stxname"] for r in conn.execute(
+            "SELECT stxname FROM pg_statistic_ext WHERE stxname LIKE 'mirqab_trial%' ORDER BY 1")]
+
+
+def test_statistics_trial_measures_the_estimate_and_leaves_nothing_behind(server):
+    from mirqab.analyze.plans import candidate_statistics_sql
+    from mirqab.models import STATS_UNTESTED, StatisticsCandidate
+
+    with server.admin("staging") as conn:
+        conn.execute(CALLS_TABLE)
+        conn.execute(CALLS_ROWS)
+        conn.execute("ALTER TABLE calls OWNER TO staging_owner")
+        conn.execute("ANALYZE calls")
+        conn.execute("SET ROLE staging_owner")
+        conn.execute("CREATE STATISTICS mirqab_trial_0badc0de (dependencies) ON workspace_id, channel_id FROM calls")
+    before_sum = None
+    with server.admin("staging") as conn:
+        before_sum = conn.execute("SELECT md5(string_agg(t::text, ',' ORDER BY id)) AS sum FROM calls t").fetchone()
+    query = "SELECT id FROM calls WHERE workspace_id = $1 AND channel_id = $2"
+    f = Finding(rank=1, statement=statement(query), kind="SELECT", tables=["calls"], caller="", share_pct=40.0,
+                diagnosis="index_then_filter", headline="", explanation="", reason="Reads a lot.")
+    f.statistics = StatisticsCandidate("public", "calls", ["workspace_id", "channel_id"],
+                                       candidate_statistics_sql("public", "calls", ["workspace_id", "channel_id"]), 10)
+    review = Review(database="postgres", source_name="it", server_version="17", generated_at=datetime.now(UTC),
+                    period=None, findings=[f])
+    cfg = Config(source_type="postgres", postgres_dsn=server.reader, trial_dsn=server.staging,
+                 trial=TrialSettings(confirmed_not_production=True))
+    try:
+        with PostgresSource(server.reader) as source:
+            summary = run_trials(review, cfg, source)
+        print(f"\n{render_finding(f)}")
+        t = f.statistics.trial
+        assert summary.reason == "", summary.reason
+        assert any("Dropped 1 trial statistics object left by an earlier run" in w for w in summary.warnings)
+        assert t.status != STATS_UNTESTED, t.reason
+        assert summary.statistics == 1 and summary.statistics_tested == 1
+        assert t.estimate_before is not None and t.estimate_after is not None and t.actual_before is not None
+        assert t.estimate_after > 5 * t.estimate_before, t
+        assert t.actual_before and t.actual_before == t.actual_after, t
+        assert t.sample_values == ("the most common combination of workspace_id and channel_id in sampled rows of "
+                                   "calls on the trial database")
+        assert t.measured_before.blocks is not None and t.measured_after.blocks is not None
+        assert trial_statistics_objects(server) == []
+        with server.admin() as conn:
+            assert conn.execute("SELECT count(*) AS n FROM pg_statistic_ext").fetchone()["n"] == 0
+        with server.admin("staging") as conn:
+            after_sum = conn.execute("SELECT md5(string_agg(t::text, ',' ORDER BY id)) AS sum FROM calls t").fetchone()
+            assert after_sum == before_sum
+            plan = conn.execute("EXPLAIN (FORMAT JSON) SELECT id FROM calls WHERE workspace_id = 3 AND channel_id = 3"
+                                ).fetchone()["QUERY PLAN"][0]["Plan"]
+            assert plan["Plan Rows"] < t.estimate_after
+    finally:
+        with server.admin("staging") as conn:
+            conn.execute("DROP TABLE calls")
+
+
+def test_reviewed_database_refuses_statistics_writes(server):
+    from mirqab.analyze.plans import candidate_statistics_sql
+    from mirqab.sources.base import UnsafeQueryError
+
+    with PostgresSource(server.reader) as source:
+        for bad in (candidate_statistics_sql("public", "orders", ["customer_id", "status"]),
+                    'DROP STATISTICS IF EXISTS "public"."mirqab_trial_0123abcd"', 'ANALYZE "public"."orders"'):
+            with pytest.raises(UnsafeQueryError):
+                source.query(bad)

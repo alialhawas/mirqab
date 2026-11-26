@@ -167,7 +167,8 @@
         "rows_per_call": {"type": "number"},
         "disk_share": {"$ref": "#/$defs/nullableNumber", "description": "Fraction (0 to 1) of the time spent reading from disk; null when not tracked."},
         "flags": {"type": "array", "items": {"type": "string"}},
-        "candidate_index": {"$ref": "#/$defs/nullableString"},
+        "candidate_index": {"$ref": "#/$defs/nullableString", "description": "CREATE INDEX CONCURRENTLY: key columns (equality, then at most one range column), optional INCLUDE columns for an index-only scan, optional partial-index condition."},
+        "statistics": {"oneOf": [{"$ref": "#/$defs/statistics"}, {"type": "null"}], "description": "A CREATE STATISTICS candidate for the columns of the finding's driving scan. Absent in documents of earlier engines."},
         "plan_note": {"type": "string"},
         "statement": {"type": "string", "description": "The statement text as pg_stat_statements stores it."},
         "explained": {
@@ -276,6 +277,60 @@
         "unanalyzed_tables": {"type": "array", "items": {"type": "string"}}
       }
     },
+    "statistics": {
+      "type": "object",
+      "description": "Extended statistics (dependencies) for two or more columns the driving scan compares with =, when no extended statistics with dependencies or ndistinct cover them. No write cost; ANALYZE of the table takes a little longer; other plans on the table may change.",
+      "additionalProperties": false,
+      "required": ["sql", "schema", "table", "columns", "estimated_rows", "other_statements", "trial"],
+      "properties": {
+        "sql": {"type": "string"},
+        "schema": {"type": "string"},
+        "table": {"type": "string"},
+        "columns": {"type": "array", "items": {"type": "string"}, "minItems": 2},
+        "estimated_rows": {"$ref": "#/$defs/nullableNumber", "description": "The production planner's estimated rows (per loop) for the driving scan."},
+        "other_statements": {"type": "integer", "minimum": 0, "description": "Other reviewed statements on the table whose plans may change."},
+        "trial": {"oneOf": [{"$ref": "#/$defs/statisticsTrial"}, {"type": "null"}]}
+      }
+    },
+    "statisticsTrial": {
+      "type": "object",
+      "description": "The statistics candidate measured on the trial database: the driving scan's estimated and actual rows per loop, and the statement's blocks and time per call, before and after the trial statistics object and ANALYZE.",
+      "additionalProperties": false,
+      "required": ["status", "sentence", "reason", "estimate_before", "estimate_after", "actual_before", "actual_after",
+                   "plan_changed", "blocks_before", "blocks_after", "ms_before", "ms_after", "timed_out_before",
+                   "timed_out_after", "trial_rows", "production_rows", "missing_samples"],
+      "properties": {
+        "status": {"enum": ["confirmed", "small_gain", "plan_unchanged", "not_reproduced", "untested"], "description": "confirmed: the plan changes and blocks per call fall by at least half; small_gain: the plan changes but blocks fall by less, stay or rise; plan_unchanged: the trial database underestimates the driving scan by more than 2x and the planner still keeps its plan; not_reproduced: the plan is unchanged and the trial database does not underestimate the driving scan by more than 2x (or estimate and actual are both 10 rows or fewer), so the trial cannot show whether the statistics help."},
+        "sentence": {"type": "string"},
+        "reason": {"$ref": "#/$defs/nullableString"},
+        "estimate_before": {"$ref": "#/$defs/nullableNumber"},
+        "estimate_after": {"$ref": "#/$defs/nullableNumber"},
+        "actual_before": {"$ref": "#/$defs/nullableNumber"},
+        "actual_after": {"$ref": "#/$defs/nullableNumber"},
+        "plan_changed": {"type": ["boolean", "null"]},
+        "blocks_before": {"$ref": "#/$defs/nullableNumber"},
+        "blocks_after": {"$ref": "#/$defs/nullableNumber"},
+        "ms_before": {"$ref": "#/$defs/nullableNumber"},
+        "ms_after": {"$ref": "#/$defs/nullableNumber"},
+        "timed_out_before": {"type": "boolean"},
+        "timed_out_after": {"type": "boolean"},
+        "trial_rows": {"$ref": "#/$defs/nullableInteger"},
+        "production_rows": {"$ref": "#/$defs/nullableInteger"},
+        "missing_samples": {"type": "array", "items": {"type": "integer"}}
+      }
+    },
+    "usageWindow": {
+      "type": "object",
+      "description": "How long the index usage counters (pg_stat_user_indexes) cover, independent of the statement period.",
+      "additionalProperties": false,
+      "required": ["kind", "since", "days", "sentence"],
+      "properties": {
+        "kind": {"enum": ["reset", "lower_bound", "unknown"], "description": "reset: since pg_stat_database.stats_reset; lower_bound: never reset, at least since the oldest last_idx_scan (PostgreSQL 16+); unknown: neither is known."},
+        "since": {"$ref": "#/$defs/nullableTimestamp"},
+        "days": {"$ref": "#/$defs/nullableNumber"},
+        "sentence": {"type": "string"}
+      }
+    },
     "perCall": {
       "type": "object",
       "additionalProperties": false,
@@ -345,6 +400,8 @@
         "role": {"$ref": "#/$defs/nullableString"},
         "tested": {"type": "integer", "minimum": 0},
         "candidates": {"type": "integer", "minimum": 0},
+        "statistics_tested": {"type": "integer", "minimum": 0, "description": "Absent in documents of earlier engines."},
+        "statistics": {"type": "integer", "minimum": 0, "description": "Statistics candidates. Absent in documents of earlier engines."},
         "reason": {"$ref": "#/$defs/nullableString", "description": "Why the trial did not run; null when it ran."},
         "warnings": {"type": "array", "items": {"type": "string"}}
       }
@@ -354,6 +411,7 @@
       "additionalProperties": false,
       "required": ["unused", "duplicates", "invalid", "fk_missing"],
       "properties": {
+        "usage_window": {"oneOf": [{"$ref": "#/$defs/usageWindow"}, {"type": "null"}], "description": "Absent in documents of earlier engines."},
         "unused": {
           "type": "array",
           "items": {

@@ -43,10 +43,13 @@ from mirqab.report_markdown import (
     review_title,
     scans_text,
     slow_statements_text,
+    statistics_result_sentence,
+    statistics_trial_title,
     summary_reason,
     trial_bullets,
     trial_summary_text,
     trial_title,
+    usage_window_text,
 )
 from mirqab.sqllex import split_comments
 
@@ -315,6 +318,11 @@ def render_finding(f: Finding, review: Review | None = None) -> str:
     if f.trial is not None:
         lines += ["", bold(esc(trial_title(f.trial)))]
         lines += [f"• {label}: {esc(text)}" if label else f"• {esc(text)}" for label, text in trial_bullets(f.trial)]
+    if (c := f.statistics) is not None:
+        lines += ["", f"*Statistics candidate* · no write cost, ANALYZE a little slower, other plans on "
+                      f"{esc(c.qualified)} may change: {code(esc(c.sql))}"]
+        if c.trial is not None:
+            lines.append(f"• {esc(statistics_trial_title(c.trial))}: {esc(statistics_result_sentence(c, c.trial))}")
     if f.consequences:
         lines += ["", "*What the change touches*", *consequence_bullets(f.consequences)]
     query = " ".join(split_comments(f.statement.query)[1].split())
@@ -365,6 +373,8 @@ def render_hygiene(review: Review) -> str | None:
     if not (h.unused or h.duplicates or h.invalid or h.fk_missing):
         return None
     lines = ["*Index clean-up*"]
+    if window := usage_window_text(h.usage_window, h.usage_window.required_days if h.usage_window else None):
+        lines.append(italic(esc(window)))
     if hide_checks_ran(h):
         lines.append(italic(HIDE_INTRO))
     if h.unused:

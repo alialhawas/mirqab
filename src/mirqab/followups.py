@@ -125,12 +125,13 @@ def stored_indexes(indexes: list[IndexInfo]) -> list[StoredIndex]:
         predicate = normalize_predicate(ix.predicate)
         if ix.is_valid and predicate is not None:
             out.append(StoredIndex(ix.schema, ix.table_name, ix.name, ix.method, list(ix.columns), predicate,
-                                   ix.has_expressions, list(ix.opclasses)))
+                                   ix.has_expressions, list(ix.opclasses), list(ix.include)))
     return out
 
 
 def equivalent_index(indexes: list[StoredIndex], candidate: CandidateParts) -> StoredIndex | None:
-    """An index with the candidate's table, method, key columns and condition. The collected index list names
+    """An index with the candidate's table, method, key columns and condition, and at least its INCLUDE columns.
+    The collected index list names
     operator classes without saying which are the default, so only the common non-default btree classes
     (text_pattern_ops and the like) are told apart."""
     schema = candidate.schema or "public"
@@ -140,7 +141,8 @@ def equivalent_index(indexes: list[StoredIndex], candidate: CandidateParts) -> S
             continue
         if any(op.endswith(NON_DEFAULT_OPCLASS_SUFFIX) for op in ix.opclasses):
             continue
-        if same_normalized_shape(ix.method, ix.has_expressions, ix.columns, ix.predicate, candidate.columns, wanted):
+        if same_normalized_shape(ix.method, ix.has_expressions, ix.columns, ix.predicate, candidate.columns, wanted,
+                                 ix.include, candidate.include):
             return ix
     return None
 

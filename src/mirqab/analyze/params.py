@@ -276,6 +276,26 @@ def param_uses(sql: str, column_types: ColumnTypes, rows_per_call: float | None 
     return {n: uses.get(n) for n in numbers}
 
 
+def equality_uses(sql: str, column_types: ColumnTypes) -> list[tuple[int, ParamUse]]:
+    """Every `column = $n` comparison in `sql`, one entry per occurrence, in text order."""
+    masked = mask_sql(sql)
+    try:
+        tree = sqlglot.parse_one(_spaced(_rewrite_typed_literals(sql, masked)), read="postgres")
+    except Exception:
+        return []
+    if tree is None:
+        return []
+    resolver = _Resolver(tree, column_types)
+    out: list[tuple[int, ParamUse]] = []
+    for param in tree.find_all(exp.Parameter, bfs=False):
+        if not param.name.isdigit():
+            continue
+        use = _infer_use(param, resolver, DEFAULT_LIMIT)
+        if use is not None and use.kind == "equal" and use.table and use.column:
+            out.append((int(param.name), use))
+    return out
+
+
 def substitute_params(sql: str, column_types: ColumnTypes, rows_per_call: float | None = None,
                       *, untyped_fallback: bool = True) -> Substitution:
     uses = param_uses(sql, column_types, rows_per_call)
@@ -318,3 +338,32 @@ def _apply(sql: str, masked: str, replacements: dict[int, str]) -> str:
             last = end
     out.append(sql[last:])
     return "".join(out)
+
+
+def columns_of_table(sql: str, table: str, column_types: ColumnTypes) -> list[str] | None:
+    """The columns of `table` the statement references anywhere, in order of appearance; None when it reads every
+    column (`*`), names the table more than once, references a column whose table and type are not known, or cannot
+    be parsed."""
+    try:
+        tree = sqlglot.parse_one(_spaced(sql), read="postgres")
+    except Exception:
+        return None
+    if tree is None:
+        return None
+    wanted = bare_name(table)
+    if sum(1 for t in tree.find_all(exp.Table) if _table_name(t) == wanted) != 1:
+        return None
+    for star in tree.find_all(exp.Star):
+        if isinstance(star.parent, (exp.Select, exp.Column)):
+            return None
+    resolver = _Resolver(tree, column_types)
+    found: list[str] = []
+    for column in tree.find_all(exp.Column):
+        ref = resolver.column_ref(column)
+        if ref is None:
+            return None
+        if bare_name(ref[0]) == wanted:
+            name = _identifier(column.this)
+            if name not in found:
+                found.append(name)
+    return found

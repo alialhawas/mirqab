@@ -68,28 +68,49 @@ Turn it off with `[review] hypothetical_indexes = "off"` or `mirqab run --no-hyp
 ## The one place Mirqab writes: the optional trial database
 
 If you set up a [staging trial](staging-trial.md), Mirqab opens a second, separately configured connection to a
-database that is not production. That database is the only place Mirqab ever writes, and the only thing it writes
-there is one temporary index at a time, which Mirqab creates and drops again itself:
+database that is not production. That database is the only place Mirqab ever writes. It writes one temporary object
+at a time there, a candidate index or a candidate statistics object, and creates and drops it again itself:
 
-- The trial connection runs with `default_transaction_read_only = on`. It is turned off only around one
-  `CREATE INDEX CONCURRENTLY` or `DROP INDEX CONCURRENTLY IF EXISTS` statement, and turned on again right after.
+- The trial connection runs with `default_transaction_read_only = on`. It is turned off only around one of these
+  statements, and turned on again right after. A regular expression allowlist in `mirqab.trial` refuses any other
+  text before it is sent (`check_trial_write`):
+
+  ```sql
+  CREATE INDEX CONCURRENTLY "mirqab_trial_<8 hex>" ON "<schema>"."<table>" (<columns>) [INCLUDE (<columns>)] [WHERE <condition>]
+  DROP INDEX CONCURRENTLY IF EXISTS "<schema>"."mirqab_trial_<8 hex>"
+  CREATE STATISTICS "<schema>"."mirqab_trial_<8 hex>" (dependencies) ON "<column>", "<column>"[, …] FROM "<schema>"."<table>"
+  DROP STATISTICS IF EXISTS "<schema>"."mirqab_trial_<8 hex>"
+  ANALYZE "<schema>"."<table>"
+  ```
+
 - The `CREATE INDEX` accepts only the exact text Mirqab's candidate generator produces. Mirqab parses it, checks it is
   byte for byte what the generator would write for those parts, renames the index to `mirqab_trial_<8 hex
   characters>`, and rebuilds the statement with psycopg's SQL composition (identifiers and literals are quoted by
-  psycopg, nothing is pasted). Other DDL, several statements, a system schema, an expression index or a partial-index
-  condition with anything but columns, constants, `=`, `<>`, `IS [NOT] NULL/TRUE/FALSE`, `NOT` and `AND` is refused.
+  psycopg, nothing is pasted). Other DDL, several statements, a system schema, an expression index, an `INCLUDE`
+  list with anything but distinct plain columns that are not key columns, or a partial-index condition with
+  anything but columns, constants, `=`, `<>`, `IS [NOT] NULL/TRUE/FALSE`, `NOT` and `AND` is refused.
+- The `CREATE STATISTICS` likewise accepts only the exact text the statistics generator produces: one statement,
+  `(dependencies)` only, 2 to 8 distinct plain columns, a schema-qualified table outside the system schemas. It is
+  rebuilt with psycopg's SQL composition under a `mirqab_trial_<8 hex>` name in the table's schema.
+- `ANALYZE` names one table, the one the trial statistics object is on. It runs right after the object is created
+  and again right after it is dropped, so the planner statistics end as they were without it. `ANALYZE` changes
+  only planner statistics (`pg_statistic`), never table data.
 - `DROP` accepts only names that match `mirqab_trial_[0-9a-f]{8}`.
 - Every other statement on the trial connection passes the same guard as above. The statement under test is only
   ever run as a `SELECT` (an `UPDATE` or `DELETE` becomes `SELECT 1 FROM … WHERE …`), inside a `READ ONLY`
   transaction with `SET LOCAL statement_timeout`. Mirqab never executes a write statement there.
-- The index is dropped in a `finally` block, also when anything fails or times out (a failed concurrent build
-  leaves an invalid index; that is dropped too). A session starts by dropping any `mirqab_trial_…` index a crashed
-  run left behind, and holds an advisory lock so two Mirqab runs never test on the same database at once.
+- The index or statistics object is dropped in a `finally` block, also when anything fails or times out (a failed
+  concurrent build leaves an invalid index; that is dropped too). A session starts by dropping any `mirqab_trial_…`
+  index or statistics object a crashed run left behind, and holds an advisory lock so two Mirqab runs never test on
+  the same database at once. Closing the trial connection drops anything still tracked.
 - Before every session Mirqab checks that the trial database is not a standby and is not the reviewed database
   ([same-instance guard](staging-trial.md#same-instance-guard)).
 
-Building an index makes PostgreSQL refresh the table's size estimate in `pg_class`; Mirqab does not run `ANALYZE`
-or change anything else.
+The reviewed database's guard refuses every one of these statements: `CREATE`, `DROP` and `ANALYZE` are not
+`SELECT`, `WITH`, `EXPLAIN` or `SHOW`.
+
+Building an index makes PostgreSQL refresh the table's size estimate in `pg_class`. Apart from the `ANALYZE` around a
+statistics trial, Mirqab changes nothing else.
 
 ## Read-only check
 

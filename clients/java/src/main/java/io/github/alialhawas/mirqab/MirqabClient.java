@@ -235,9 +235,24 @@ public final class MirqabClient {
                 }
             }
         }
+        if (doc.path("hygiene") instanceof ObjectNode hygiene && !hygiene.has("usage_window")) {
+            hygiene.putNull("usage_window");
+        }
+        if (doc.path("trial") instanceof ObjectNode trial) {
+            for (String field : List.of("statistics_tested", "statistics")) {
+                if (!trial.has(field)) {
+                    trial.put(field, 0);
+                }
+            }
+        }
         for (JsonNode finding : doc.path("findings")) {
-            if (finding instanceof ObjectNode f && !f.has("hypothetical")) {
-                f.putNull("hypothetical");
+            if (finding instanceof ObjectNode f) {
+                if (!f.has("hypothetical")) {
+                    f.putNull("hypothetical");
+                }
+                if (!f.has("statistics")) {
+                    f.putNull("statistics");
+                }
             }
         }
         for (JsonNode followup : doc.path("followups")) {

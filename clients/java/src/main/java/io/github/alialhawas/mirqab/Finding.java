@@ -33,6 +33,8 @@ import java.util.List;
  * @param hypothetical what the reviewed database's planner did with {@link #candidateIndex()} as a hypothetical
  *     index, or {@code null} when the finding has no candidate
  * @param trial the staging trial result for {@link #candidateIndex()}, or {@code null} when not tried
+ * @param statistics a {@code CREATE STATISTICS} candidate for the driving scan's columns, or {@code null} (also in
+ *     documents of older engines)
  */
 public record Finding(
         int rank,
@@ -58,7 +60,8 @@ public record Finding(
         String statement,
         Explanation explained,
         Hypothetical hypothetical,
-        Trial trial) {
+        Trial trial,
+        Statistics statistics) {
 
     /** Copies the lists so they cannot be changed. */
     public Finding {

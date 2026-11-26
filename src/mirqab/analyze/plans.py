@@ -162,11 +162,18 @@ def index_names(node: PlanNode) -> list[str]:
 
 @dataclass
 class Condition:
+    """`value_equality_columns`: compared with `=` to a parameter, an expression or an outer column (not a constant).
+    `constant_terms`: the conjuncts a partial index can hold (a boolean column, NOT column, IS [NOT] NULL/TRUE/FALSE,
+    `=` or `<>` a constant), rendered for an index; `constant_columns` are their columns."""
     columns: list[str]
     equality_columns: list[str]
     simple: bool
     predicate_sql: str | None
     join_columns: list[str] = field(default_factory=list)
+    value_equality_columns: list[str] = field(default_factory=list)
+    range_columns: list[str] = field(default_factory=list)
+    constant_terms: list[str] = field(default_factory=list)
+    constant_columns: list[str] = field(default_factory=list)
 
 
 def _parse_condition(text: str):
@@ -261,13 +268,13 @@ def parse_condition(text: str | None, alias: str | None = None, relation: str | 
         cols = _regex_columns(_drop_outer_columns(text, own))
         return Condition(cols, [], False, None)
     columns: list[str] = []
-    for col in tree.find_all(exp.Column):
+    for col in tree.find_all(exp.Column, bfs=False):
         name = _column_name(col)
         if name and name not in columns and not _outer_column(col, own):
             columns.append(name)
     equality: list[str] = []
     joins: list[str] = []
-    for eq in tree.find_all(exp.EQ):
+    for eq in tree.find_all(exp.EQ, bfs=False):
         for side, other in ((eq.left, eq.right), (eq.right, eq.left)):
             name = _column_name(side)
             if not name or _outer_column(side, own):
@@ -284,7 +291,52 @@ def parse_condition(text: str | None, alias: str | None = None, relation: str | 
         rendered = [_clean_for_index(p).sql(dialect="postgres") for p in parts]
         predicate = " AND ".join(rendered)
         predicate = re.sub(r"^\((.*)\)$", r"\1", predicate) if len(parts) == 1 else predicate
-    return Condition(columns, equality, simple, predicate, joins)
+    cond = Condition(columns, equality, simple, predicate, joins)
+    for part in parts:
+        _classify_term(part, own, cond)
+    return cond
+
+
+def _add(items: list[str], name: str) -> None:
+    if name not in items:
+        items.append(name)
+
+
+def _own_column(node: exp.Expression, own: set[str]) -> str | None:
+    name = _column_name(node)
+    return name if name is not None and not _outer_column(node, own) else None
+
+
+_RANGE_TYPES = (exp.GT, exp.GTE, exp.LT, exp.LTE)
+
+
+def _classify_term(part: exp.Expression, own: set[str], cond: Condition) -> None:
+    node = part
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if _simple_predicate(node) and not any(_outer_column(c, own) for c in node.find_all(exp.Column)):
+        rendered = _clean_for_index(node).sql(dialect="postgres")
+        rendered = re.sub(r"^\((.*)\)$", r"\1", rendered) if _balanced(rendered[1:-1]) else rendered
+        _add(cond.constant_terms, rendered)
+        for col in node.find_all(exp.Column):
+            if (name := _column_name(col)) is not None:
+                _add(cond.constant_columns, name)
+        return
+    if isinstance(node, exp.EQ):
+        for side, other in ((node.left, node.right), (node.right, node.left)):
+            name = _own_column(side, own)
+            if name is not None and (_outer_column(other, own) or (_column_name(other) is None
+                                                                   and not _is_constant(other))):
+                _add(cond.value_equality_columns, name)
+        return
+    if isinstance(node, _RANGE_TYPES):
+        for side, other in ((node.left, node.right), (node.right, node.left)):
+            name = _own_column(side, own)
+            if name is not None and _own_column(other, own) is None:
+                _add(cond.range_columns, name)
+                return
+    if isinstance(node, exp.Between) and (name := _own_column(node.this, own)) is not None:
+        _add(cond.range_columns, name)
 
 
 _QUALIFIED = re.compile(r'(?<![\w"])("(?:[^"]|"")+"|[A-Za-z_]\w*)\.(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)')
@@ -330,7 +382,49 @@ def ordered_columns(*conds: Condition) -> list[str]:
     return out
 
 
-def candidate_index_sql(table: str, columns: list[str], predicate: str | None = None) -> str:
+@dataclass
+class CandidateShape:
+    """Key columns (equality, then at most one range column), the partial-index condition, and the range column."""
+    columns: list[str]
+    predicate: str | None
+    range_column: str | None = None
+    predicate_columns: list[str] = field(default_factory=list)
+
+
+def candidate_shape(*conds: Condition, extra_terms: tuple[str, ...] = ()) -> CandidateShape | None:
+    """Equality columns first, then at most one range column, never a column the conditions do not constrain. Every
+    constant condition becomes the partial-index condition instead of a key column. `extra_terms` are constant
+    conditions known to hold for the statement (the partial condition of the index the plan already uses)."""
+    terms: list[str] = []
+    predicate_columns: list[str] = []
+    for cond in conds:
+        for term in cond.constant_terms:
+            _add(terms, term)
+        for name in cond.constant_columns:
+            _add(predicate_columns, name)
+    for text in extra_terms:
+        extra = parse_condition(text)
+        for term in extra.constant_terms:
+            _add(terms, term)
+        for name in extra.constant_columns:
+            _add(predicate_columns, name)
+    columns: list[str] = []
+    for cond in conds:
+        for name in cond.value_equality_columns:
+            _add(columns, name)
+    range_column = next((name for cond in conds for name in cond.range_columns if name not in columns), None)
+    if range_column is not None:
+        columns.append(range_column)
+    if not columns:
+        columns = list(predicate_columns)
+    if not columns:
+        return None
+    predicate = " AND ".join(sorted(terms)) if terms else None
+    return CandidateShape(columns, predicate, range_column, predicate_columns)
+
+
+def candidate_index_sql(table: str, columns: list[str], predicate: str | None = None,
+                        include: list[str] | None = None) -> str:
     base = table.rsplit(".", 1)[-1]
     suffix = "partial" if predicate else "idx"
     name = "_".join([base, *columns, suffix])
@@ -339,9 +433,25 @@ def candidate_index_sql(table: str, columns: list[str], predicate: str | None = 
     qualified = ".".join(_quote_ident(p) for p in table.split("."))
     cols = ", ".join(_quote_ident(c) for c in columns)
     sql = f"CREATE INDEX CONCURRENTLY {_quote_ident(name)} ON {qualified} ({cols})"
+    if include:
+        sql += f" INCLUDE ({', '.join(_quote_ident(c) for c in include)})"
     if predicate:
         sql += f" WHERE {predicate}"
     return sql + ";"
+
+
+def _always_quote(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def statistics_name(table: str, columns: list[str]) -> str:
+    return "_".join([table, *columns, "stats"])[:63]
+
+
+def candidate_statistics_sql(schema: str, table: str, columns: list[str]) -> str:
+    cols = ", ".join(_always_quote(c) for c in columns)
+    return (f"CREATE STATISTICS {_always_quote(statistics_name(table, columns))} (dependencies) ON {cols} "
+            f"FROM {_always_quote(schema)}.{_always_quote(table)};")
 
 
 def subtree_roots(root: PlanNode) -> list[PlanNode]:

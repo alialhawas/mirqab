@@ -6,12 +6,14 @@ import java.util.List;
 /**
  * Index clean-up suggestions. Sizes are in bytes and scan counts come from {@code pg_stat_user_indexes}.
  *
+ * @param usageWindow how long the index usage counters cover, or {@code null} (older engines)
  * @param unused indexes that are rarely or never scanned
  * @param duplicates indexes another index already covers
  * @param invalid indexes left invalid, usually by a failed {@code CREATE INDEX CONCURRENTLY}
  * @param fkMissing foreign keys without an index on their columns
  */
 public record Hygiene(
+        UsageWindow usageWindow,
         List<UnusedIndex> unused,
         List<DuplicateIndex> duplicates,
         List<InvalidIndex> invalid,

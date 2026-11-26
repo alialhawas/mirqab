@@ -85,6 +85,124 @@ public sealed record Finding
 
     /// <summary>The staging trial result for <see cref="CandidateIndex"/>, or <c>null</c> when it was not tried.</summary>
     public required Trial? Trial { get; init; }
+
+    /// <summary>
+    /// A <c>CREATE STATISTICS</c> candidate for the columns of the finding's driving scan, or <c>null</c> (also in
+    /// documents of older engines).
+    /// </summary>
+    public Statistics? Statistics { get; init; }
+}
+
+/// <summary>
+/// Extended statistics (dependencies) for two or more columns the driving scan compares with <c>=</c>. No write cost;
+/// <c>ANALYZE</c> of the table takes a little longer; other plans on the table may change.
+/// </summary>
+public sealed record Statistics
+{
+    /// <summary>The proposed <c>CREATE STATISTICS</c> statement.</summary>
+    public required string Sql { get; init; }
+
+    /// <summary>The table's schema.</summary>
+    public required string Schema { get; init; }
+
+    /// <summary>The table name.</summary>
+    public required string Table { get; init; }
+
+    /// <summary>The columns, in the order of the statement's conditions.</summary>
+    public required IReadOnlyList<string> Columns { get; init; }
+
+    /// <summary>The production planner's estimated rows (per loop) for the driving scan.</summary>
+    public required double? EstimatedRows { get; init; }
+
+    /// <summary>Other reviewed statements on the table whose plans may change.</summary>
+    public required int OtherStatements { get; init; }
+
+    /// <summary>The staging trial result, or <c>null</c> when it was not tried.</summary>
+    public required StatisticsTrial? Trial { get; init; }
+}
+
+/// <summary>
+/// The statistics candidate measured on the trial database: the driving scan's estimated and actual rows per loop,
+/// and the statement's blocks and time per call, before and after the trial statistics object and <c>ANALYZE</c>.
+/// </summary>
+public sealed record StatisticsTrial
+{
+    /// <summary>The outcome.</summary>
+    public required StatisticsTrialStatus Status { get; init; }
+
+    /// <summary>The result sentence the reports show.</summary>
+    public required string Sentence { get; init; }
+
+    /// <summary>Why the candidate could not be tested, or <c>null</c>.</summary>
+    public required string? Reason { get; init; }
+
+    /// <summary>The planner's estimated rows without the statistics.</summary>
+    public required double? EstimateBefore { get; init; }
+
+    /// <summary>The planner's estimated rows with the statistics.</summary>
+    public required double? EstimateAfter { get; init; }
+
+    /// <summary>Actual rows per loop without the statistics.</summary>
+    public required double? ActualBefore { get; init; }
+
+    /// <summary>Actual rows per loop with the statistics.</summary>
+    public required double? ActualAfter { get; init; }
+
+    /// <summary>Whether the plan changed, or <c>null</c> when not measured.</summary>
+    public required bool? PlanChanged { get; init; }
+
+    /// <summary>Blocks per call without the statistics.</summary>
+    public required double? BlocksBefore { get; init; }
+
+    /// <summary>Blocks per call with the statistics.</summary>
+    public required double? BlocksAfter { get; init; }
+
+    /// <summary>Milliseconds per call without the statistics.</summary>
+    public required double? MsBefore { get; init; }
+
+    /// <summary>Milliseconds per call with the statistics.</summary>
+    public required double? MsAfter { get; init; }
+
+    /// <summary><c>true</c> when the measurement without the statistics hit the statement timeout.</summary>
+    public required bool TimedOutBefore { get; init; }
+
+    /// <summary><c>true</c> when the measurement with the statistics hit the statement timeout.</summary>
+    public required bool TimedOutAfter { get; init; }
+
+    /// <summary>Rows in the table on the trial database.</summary>
+    public required long? TrialRows { get; init; }
+
+    /// <summary>Rows in the table in production.</summary>
+    public required long? ProductionRows { get; init; }
+
+    /// <summary>Parameter numbers (<c>$n</c>) for which no sample value was found.</summary>
+    public required IReadOnlyList<int> MissingSamples { get; init; }
+}
+
+/// <summary>The outcome of testing a statistics candidate.</summary>
+[JsonConverter(typeof(StatisticsTrialStatusConverter))]
+public enum StatisticsTrialStatus
+{
+    /// <summary>A value this version of the library does not know (a newer engine may add statuses).</summary>
+    Unknown = 0,
+
+    /// <summary>The plan changes and blocks per call fall by at least half (<c>confirmed</c>).</summary>
+    Confirmed,
+
+    /// <summary>The plan changes but the gain is small or absent (<c>small_gain</c>).</summary>
+    SmallGain,
+
+    /// <summary>The trial database misestimates the scan and the planner still keeps its plan (<c>plan_unchanged</c>).</summary>
+    PlanUnchanged,
+
+    /// <summary>
+    /// The plan is unchanged and the trial database already estimates the scan well, so the trial cannot show whether
+    /// the statistics help (<c>not_reproduced</c>).
+    /// </summary>
+    NotReproduced,
+
+    /// <summary>The candidate could not be tested (<c>untested</c>).</summary>
+    Untested,
 }
 
 /// <summary>The LLM's plain-language explanation of a finding.</summary>

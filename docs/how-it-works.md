@@ -116,6 +116,21 @@ If a drop never reaches it, the hypothetical index stays in that pooled session 
 affects only a plain `EXPLAIN` run in that one session (a query, or `EXPLAIN ANALYZE`, ignores it), and Mirqab
 stops asking for the rest of that review, because its later plans could pick it up.
 
+## How long the index usage counts cover
+
+Index scan counts (`pg_stat_user_indexes`) have their own window, separate from the statement period. Index hygiene
+starts by saying how long they cover, and the JSON has it as `hygiene.usage_window`:
+
+- `reset`: since `pg_stat_database.stats_reset` for the reviewed database, when it is set: "Index usage counts
+  cover 12 days, since the statistics reset on 2026-11-15 08:00 UTC." When that is less than `unused_index_days`
+  (30 by default), the sentence adds that the unused list is provisional.
+- `lower_bound`: never reset (`stats_reset` is NULL), on PostgreSQL 16 or later: at least since the oldest recorded
+  `last_idx_scan`, for example "Index usage counts cover at least 67 days (since 2026-09-21, the oldest recorded
+  index scan; the statistics were never reset)."
+- `unknown`: neither is known.
+
+`pg_stat_statements_info.stats_reset` resets only the statement counters and does not bound this window.
+
 ## Drop candidates with the index hidden
 
 Duplicate and unused indexes are drop candidates, but a scan count cannot say which statements would slow down
@@ -183,6 +198,51 @@ Each finding has one diagnosis:
 | `heavy_read` | ≥ 1,000 blocks per call and no pattern matched; run `EXPLAIN (ANALYZE, BUFFERS)` yourself |
 | `review_manually` | listed for its share of time only |
 
+### Candidate indexes
+
+A candidate index is built from the plan's own conditions on the scanned table:
+
+- **Key columns**: the columns compared with `=` to a parameter, an expression or another table's column, in the
+  order the conditions appear, then at most one range column (`<`, `<=`, `>`, `>=`, `BETWEEN`). Nothing else: a
+  column after a range column cannot narrow an index scan.
+- **Partial-index condition**: every whitelisted constant condition from the Index Cond and the Filter (for example
+  `status = 'open'` or `NOT "IsLocal"`), plus the condition of the partial index the plan used, which the query
+  implies. The conditions are sorted and joined with `AND`, so the same set always gives the same text.
+- **`INCLUDE`**: for a `SELECT`, the table's other columns the statement uses, when there are at most 4, all of
+  known type, and none wide or variable-length (`text`, `bytea`, `json`, arrays, `varchar` over 128). The statement
+  can then be answered by an index-only scan.
+
+When the plan used an index whose column order stops a range condition from narrowing the scan, the explanation says
+so, for example "The range on CreatedAt cannot narrow the scan because BuyerId comes before it in
+IX_ShipmentEvents_InboundLookup, and the statement has no condition on BuyerId."
+
+### Statistics candidates
+
+The planner multiplies the selectivity of each `=` condition as if the columns were independent. When one column
+determines another (a channel belongs to one workspace), its row estimate is far too low and it picks a plan meant
+for a few rows. For an `index_then_filter` finding, or the outer scan of a `join_then_filter` finding, whose scan
+compares two or more columns of one table with `=`, Mirqab reads `pg_statistic_ext` and, when no extended statistics
+with `dependencies` or `ndistinct` cover those columns, suggests:
+
+```sql
+CREATE STATISTICS "Sales_StoreId_RegionId_UserId_stats" (dependencies) ON "StoreId", "RegionId", "UserId" FROM "public"."Sales";
+```
+
+The explanation gives the planner's estimated rows. Mirqab cannot see the real count on production; the
+[staging trial](staging-trial.md#statistics-candidates) measures it. Consequences: no write cost, `ANALYZE` of the
+table takes a little longer, and the plans of other statements on that table may change.
+
+### Join filters that do not narrow
+
+For `join_then_filter`, Mirqab reads `pg_stats` (`n_distinct` and the most common value's frequency) for the
+columns the scans compare with `=`. When a filter column's most common value covers at least 30% of the table (or
+it has 3 or fewer distinct values), the explanation says so: "Status does not narrow the rows: its most common value
+covers 59% of SaleItems." When the outer scan has a selective `=` column (more than 100 distinct
+values), the option names it: "copy Sales.UserId onto SaleItems and index (StoreId, UserId, Status,
+CreatedAt DESC, Id DESC)". Without those statistics the explanation keeps the general advice.
+
+### Consequences
+
 Every candidate index comes with its consequences: the table's size and existing indexes, the
 other reviewed statements that write to the table (each call maintains one more index entry) and
 read it (their plans may change). The benefit is bounded by the statement's share of time.
@@ -238,7 +298,8 @@ stored before Mirqab kept index lists cannot show this, so the finding is `appli
 whether the index is new.
 
 "Equivalent" uses the same test as the [staging trial](staging-trial.md#an-equivalent-index-already-exists): btree,
-same key columns in the same order, no expressions, and the same partial-index condition. It is checked against the
+same key columns in the same order, no expressions, the same partial-index condition, and at least the candidate's
+`INCLUDE` columns (an index that includes more counts too). It is checked against the
 index list every review already collects, so no extra query runs. That list does not say which operator classes are
 the default, so Mirqab only rules out the `*_pattern_ops` classes.
 

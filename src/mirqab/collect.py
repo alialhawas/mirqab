@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import UTC, datetime
 
 from mirqab.analyze.params import ColumnTypes, substitute_params
@@ -7,6 +8,8 @@ from mirqab.analyze.sqltext import PLANNABLE_KINDS, analyze_sql, bare_name
 from mirqab.models import (
     GENERIC_PLAN,
     PLACEHOLDER_PLAN,
+    ColumnStat,
+    ExtendedStat,
     ForeignKeyInfo,
     IndexInfo,
     PlanResult,
@@ -101,6 +104,10 @@ SELECT i.indexrelid::bigint AS index_id,
           FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
           LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
          WHERE k.ord <= i.indnkeyatts) AS columns,
+       (SELECT json_agg(a.attname::text ORDER BY k.ord)::text
+          FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+          JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+         WHERE k.ord > i.indnkeyatts) AS include_columns,
        (SELECT json_agg(oc.opcname::text ORDER BY k.ord)::text
           FROM unnest(i.indclass::oid[]) WITH ORDINALITY AS k(opc, ord)
           JOIN pg_opclass oc ON oc.oid = k.opc) AS opclasses,
@@ -126,6 +133,33 @@ SELECT c.oid::bigint AS constraint_id,
  WHERE c.contype = 'f'
    AND n.nspname NOT IN ('pg_catalog', 'information_schema')
    AND n.nspname NOT LIKE 'pg\\_toast%'"""
+
+COLUMN_STATS_SQL = """/* mirqab:column_stats */
+SELECT s.schemaname AS schema,
+       s.tablename AS table_name,
+       s.attname AS column_name,
+       s.inherited,
+       s.null_frac::float8 AS null_frac,
+       s.n_distinct::float8 AS n_distinct,
+       (s.most_common_freqs)[1]::float8 AS top_freq
+  FROM pg_stats s
+ WHERE s.tablename IN ({tables})
+   AND s.attname IN ({columns})
+   AND s.schemaname NOT IN ('pg_catalog', 'information_schema')"""
+
+EXTENDED_STATS_SQL = """/* mirqab:extended_stats */
+SELECT n.nspname AS schema,
+       c.relname AS table_name,
+       s.stxname AS name,
+       s.stxkind::text AS kinds,
+       (SELECT json_agg(a.attname::text ORDER BY k.ord)::text
+          FROM unnest(s.stxkeys::int2[]) WITH ORDINALITY AS k(attnum, ord)
+          JOIN pg_attribute a ON a.attrelid = s.stxrelid AND a.attnum = k.attnum) AS columns
+  FROM pg_statistic_ext s
+  JOIN pg_class c ON c.oid = s.stxrelid
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE c.relname IN ({tables})
+   AND n.nspname NOT IN ('pg_catalog', 'information_schema')"""
 
 EXPLAIN_GENERIC = "EXPLAIN (GENERIC_PLAN, FORMAT JSON) "
 EXPLAIN_PLAIN = "EXPLAIN (FORMAT JSON) "
@@ -192,7 +226,7 @@ def server_info(source: Source) -> ServerInfo:
         version_num=int(v["version_num"]), version=str(v["version"]), database=str(v["database"]),
         reader=str(v["reader"]), has_pss=False, track_io_timing=to_bool(s["track_io_timing"]),
         can_read_all_stats=to_bool(s["can_read_all_stats"]), now=to_dt(s["now"]),
-        postmaster_start=to_dt(s.get("postmaster_start")),
+        postmaster_start=to_dt(s.get("postmaster_start")), db_stats_reset=to_dt(s.get("db_stats_reset")),
     )
     ext = source.query(EXTENSION_SQL)
     if ext:
@@ -277,7 +311,7 @@ def indexes(source: Source, info: ServerInfo) -> list[IndexInfo]:
         is_unique=to_bool(r["is_unique"]), is_primary=to_bool(r["is_primary"]), is_valid=to_bool(r["is_valid"]),
         backs_constraint=to_bool(r["backs_constraint"]), method=str(r["method"]),
         predicate=r.get("predicate") or None, columns=to_list(r["columns"]), opclasses=to_list(r["opclasses"]),
-        has_expressions=to_bool(r["has_expressions"]),
+        has_expressions=to_bool(r["has_expressions"]), include=to_list(r.get("include_columns")),
     ) for r in rows]
 
 
@@ -336,14 +370,49 @@ def columns(source: Source, table_names: list[str]) -> ColumnTypes:
     names = sorted({bare_name(t) for t in table_names if t})
     if not names:
         return {}
-    literal = ", ".join("'" + n.replace("'", "''") + "'" for n in names)
-    rows = query_all(source, COLUMNS_SQL.format(names=literal), "schema, table_name, position")
+    rows = query_all(source, COLUMNS_SQL.format(names=_literals(names)), "schema, table_name, position")
     types: ColumnTypes = {}
     for r in rows:
         key = (str(r["table_name"]), str(r["column_name"]))
         if r["schema"] == "public" or key not in types:
             types[key] = str(r["data_type"])
     return types
+
+
+def _literals(names) -> str:
+    return ", ".join("'" + n.replace("'", "''") + "'" for n in sorted(names))
+
+
+def column_stats(source: Source, wanted: dict[str, set[str]]) -> dict[tuple[str, str], ColumnStat]:
+    """pg_stats for the wanted columns, keyed by (table, column); `wanted` maps a table name to its column names.
+    A plain table's row is preferred over the inheritance-tree row of a parent."""
+    tables = {bare_name(t) for t in wanted if t}
+    columns = {c for cols in wanted.values() for c in cols}
+    if not tables or not columns:
+        return {}
+    rows = query_all(source, COLUMN_STATS_SQL.format(tables=_literals(tables), columns=_literals(columns)),
+                     "schema, table_name, column_name, inherited")
+    out: dict[tuple[str, str], ColumnStat] = {}
+    for r in sorted(rows, key=lambda r: (str(r["schema"]) != "public", to_bool(r.get("inherited")))):
+        key = (str(r["table_name"]), str(r["column_name"]))
+        if key in out or key[1] not in wanted.get(key[0], set()):
+            continue
+        out[key] = ColumnStat(str(r["schema"]), key[0], key[1], _optional(r.get("null_frac")),
+                              _optional(r.get("n_distinct")), _optional(r.get("top_freq")))
+    return out
+
+
+def extended_stats(source: Source, table_names: list[str]) -> list[ExtendedStat]:
+    names = {bare_name(t) for t in table_names if t}
+    if not names:
+        return []
+    rows = query_all(source, EXTENDED_STATS_SQL.format(tables=_literals(names)), "schema, table_name, name")
+    return [ExtendedStat(str(r["schema"]), str(r["table_name"]), str(r["name"]), to_list(r["columns"]),
+                         re.findall(r"[a-z]", str(r.get("kinds") or ""))) for r in rows]
+
+
+def _optional(value) -> float | None:
+    return None if value in (None, "") else float(value)
 
 
 def _explain(source: Source, body: str) -> PlanResult:

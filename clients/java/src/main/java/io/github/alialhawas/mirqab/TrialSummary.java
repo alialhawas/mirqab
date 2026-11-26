@@ -10,6 +10,8 @@ import java.util.List;
  * @param role the role used on the trial database, or {@code null}
  * @param tested the number of candidate indexes that were tested
  * @param candidates the number of findings with a candidate index
+ * @param statisticsTested the number of statistics candidates that were tested (0 in documents of older engines)
+ * @param statistics the number of findings with a statistics candidate (0 in documents of older engines)
  * @param reason why the trial did not run, or {@code null} when it ran
  * @param warnings problems noticed on the trial database
  */
@@ -19,6 +21,8 @@ public record TrialSummary(
         String role,
         int tested,
         int candidates,
+        int statisticsTested,
+        int statistics,
         String reason,
         List<String> warnings) {
 

@@ -31,7 +31,7 @@ def test_fixtures_are_up_to_date():
             f"{path} is out of date; run `uv run python tests/client_fixtures.py` and review the diff")
 
 
-@pytest.mark.parametrize("name", ["review.json", "review-stopped.json"])
+@pytest.mark.parametrize("name", ["review.json", "review-stopped.json", "review-statistics.json"])
 def test_fixtures_validate_and_carry_no_secrets_or_sample_values(name):
     text = (FIXTURES / name).read_text()
     VALIDATOR.validate(json.loads(text))

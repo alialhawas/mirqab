@@ -63,6 +63,7 @@
         "called very often (83,000 calls/day)"
       ],
       "candidate_index": "CREATE INDEX CONCURRENTLY \"UserPresenceSessions_ConnectionId_partial\" ON \"UserPresenceSessions\" (\"ConnectionId\") WHERE \"DisconnectedAt\" IS NULL;",
+      "statistics": null,
       "plan_note": "generic plan",
       "statement": "UPDATE \"UserPresenceSessions\" AS u SET \"EndReason\" = $1, \"DisconnectedAt\" = $2 WHERE u.\"ConnectionId\" = $3 AND u.\"DisconnectedAt\" IS NULL",
       "explained": {
@@ -125,7 +126,8 @@
         "disk-bound: 62% of its time is reading from disk",
         "reads 25,000 blocks per call"
       ],
-      "candidate_index": "CREATE INDEX CONCURRENTLY orders_customer_id_status_idx ON orders (customer_id, status);",
+      "candidate_index": "CREATE INDEX CONCURRENTLY orders_customer_id_partial ON orders (customer_id) WHERE status = 'open';",
+      "statistics": null,
       "plan_note": "generic plan",
       "statement": "SELECT * FROM orders WHERE customer_id = $1 AND status = 'open'",
       "explained": {
@@ -186,6 +188,7 @@
       "disk_share": 0.05,
       "flags": [],
       "candidate_index": null,
+      "statistics": null,
       "plan_note": "generic plan",
       "statement": "-- GetCurrentUser\nSELECT * FROM \"Users\" AS u WHERE u.\"Id\" = $1 LIMIT 1",
       "explained": null,
@@ -215,6 +218,7 @@
       "disk_share": 0.05,
       "flags": [],
       "candidate_index": null,
+      "statistics": null,
       "plan_note": "generic plan",
       "statement": "/* route='%2Fapi%2Forders',controller='orders',action='index' */ SELECT o.id, (SELECT count(*) FROM order_items i WHERE i.order_id = o.id), (SELECT sum(i.price) FROM order_items i WHERE i.order_id = o.id), (SELECT max(i.price) FROM order_items i WHERE i.order_id = o.id) FROM orders o WHERE o.customer_id = $1",
       "explained": null,
@@ -243,6 +247,7 @@
       "disk_share": 0.05,
       "flags": [],
       "candidate_index": null,
+      "statistics": null,
       "plan_note": "plan not available: permission denied for table ledger_entries",
       "statement": "SELECT tenant_id, sum(amount) FROM ledger_entries WHERE created_at > $1 GROUP BY tenant_id",
       "explained": null,
@@ -271,6 +276,7 @@
       "disk_share": 0.05,
       "flags": [],
       "candidate_index": null,
+      "statistics": null,
       "plan_note": "generic plan",
       "statement": "UPDATE \"Stages\" SET \"LastModificationTime\" = $1 WHERE \"Id\" = $2",
       "explained": null,
@@ -437,6 +443,12 @@
     }
   ],
   "hygiene": {
+    "usage_window": {
+      "kind": "lower_bound",
+      "since": "2026-08-24T08:00:00Z",
+      "days": 90.0,
+      "sentence": "Index usage counts cover at least 90 days (since 2026-08-24, the oldest recorded index scan; the statistics were never reset)."
+    },
     "unused": [
       {
         "index": "orders_legacy_ref_idx",
@@ -554,6 +566,8 @@
     "role": "mirqab_trial",
     "tested": 2,
     "candidates": 2,
+    "statistics_tested": 0,
+    "statistics": 0,
     "reason": null,
     "warnings": []
   },

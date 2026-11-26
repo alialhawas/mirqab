@@ -46,7 +46,8 @@ public class ParseTests
         Assert.Equal(126750, finding.Calls);
         Assert.Equal(0.62, finding.DiskShare);
         Assert.Equal(2, finding.Flags.Count);
-        Assert.Equal("CREATE INDEX CONCURRENTLY orders_customer_id_status_idx ON orders (customer_id, status);", finding.CandidateIndex);
+        Assert.Equal("CREATE INDEX CONCURRENTLY orders_customer_id_partial ON orders (customer_id) WHERE status = 'open';", finding.CandidateIndex);
+        Assert.Null(finding.Statistics);
         Assert.Equal("Statement 2 reads orders.", finding.Explained?.WhatItDoes);
 
         var trial = Assert.IsType<Trial>(finding.Trial);
@@ -517,5 +518,85 @@ public class ParseTests
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(json));
 
         Assert.Equal("تحديث الجلسات", MirqabClient.Parse(stream).Findings[0].Label);
+    }
+
+    [Fact]
+    public void Parses_statistics_candidate_and_its_trial()
+    {
+        var review = MirqabClient.Parse(Fixtures.Read(Fixtures.Statistics));
+        var statistics = Assert.IsType<Statistics>(review.Findings[0].Statistics);
+
+        Assert.Equal("CREATE STATISTICS \"Calls_WorkspaceId_ChannelId_UserId_stats\" (dependencies) ON \"WorkspaceId\", \"ChannelId\", \"UserId\" FROM \"public\".\"Calls\";", statistics.Sql);
+        Assert.Equal("public", statistics.Schema);
+        Assert.Equal("Calls", statistics.Table);
+        Assert.Equal(["WorkspaceId", "ChannelId", "UserId"], statistics.Columns);
+        Assert.Equal(2.0, statistics.EstimatedRows);
+        Assert.Equal(0, statistics.OtherStatements);
+
+        var trial = Assert.IsType<StatisticsTrial>(statistics.Trial);
+        Assert.Equal(StatisticsTrialStatus.Confirmed, trial.Status);
+        Assert.Null(trial.Reason);
+        Assert.Equal(2.0, trial.EstimateBefore);
+        Assert.Equal(1650.0, trial.EstimateAfter);
+        Assert.Equal(1800.0, trial.ActualAfter);
+        Assert.True(trial.PlanChanged);
+        Assert.Equal(24000.0, trial.BlocksBefore);
+        Assert.Equal(2900.0, trial.BlocksAfter);
+        Assert.Equal(41.0, trial.MsAfter);
+        Assert.False(trial.TimedOutAfter);
+        Assert.Equal(900_000, trial.TrialRows);
+        Assert.Equal(9_000_000, trial.ProductionRows);
+        Assert.Empty(trial.MissingSamples);
+
+        Assert.Equal(StatisticsTrialStatus.PlanUnchanged, review.Findings[1].Statistics?.Trial?.Status);
+        Assert.Contains(" INCLUDE (\"ContactId\", \"ProviderId\") WHERE ", review.Findings[1].CandidateIndex);
+        Assert.Equal(2, review.Trial?.Statistics);
+        Assert.Equal(2, review.Trial?.StatisticsTested);
+    }
+
+    [Fact]
+    public void Parses_the_index_usage_window()
+    {
+        var reset = MirqabClient.Parse(Fixtures.Read(Fixtures.Statistics)).Hygiene.UsageWindow;
+        Assert.NotNull(reset);
+        Assert.Equal(UsageWindowKind.SinceReset, reset.Kind);
+        Assert.Equal(new DateTimeOffset(2026, 9, 16, 6, 0, 0, TimeSpan.Zero), reset.Since);
+        Assert.Equal(67.0, reset.Days);
+        Assert.StartsWith("Index usage counts cover 67 days", reset.Sentence);
+
+        var bound = MirqabClient.Parse(Fixtures.Read(Fixtures.Review)).Hygiene.UsageWindow;
+        Assert.Equal(UsageWindowKind.LowerBound, bound?.Kind);
+    }
+
+    [Fact]
+    public void Documents_without_statistics_fields_and_unknown_statuses_still_parse()
+    {
+        var older = Fixtures.Modified(Fixtures.Statistics, root =>
+        {
+            foreach (var finding in root["findings"]!.AsArray())
+            {
+                finding!.AsObject().Remove("statistics");
+            }
+            root["hygiene"]!.AsObject().Remove("usage_window");
+            root["trial"]!.AsObject().Remove("statistics");
+            root["trial"]!.AsObject().Remove("statistics_tested");
+        });
+        var review = MirqabClient.Parse(older);
+        Assert.Null(review.Findings[0].Statistics);
+        Assert.Null(review.Hygiene.UsageWindow);
+        Assert.Equal(0, review.Trial?.Statistics);
+
+        var newer = Fixtures.Modified(Fixtures.Statistics, root =>
+        {
+            root["findings"]![0]!["statistics"]!["trial"]!["status"] = "something_new";
+            root["hygiene"]!["usage_window"]!["kind"] = "something_new";
+        });
+        review = MirqabClient.Parse(newer);
+        Assert.Equal(StatisticsTrialStatus.Unknown, review.Findings[0].Statistics?.Trial?.Status);
+
+        var notReproduced = Fixtures.Modified(Fixtures.Statistics, root =>
+            root["findings"]![1]!["statistics"]!["trial"]!["status"] = "not_reproduced");
+        Assert.Equal(StatisticsTrialStatus.NotReproduced, MirqabClient.Parse(notReproduced).Findings[1].Statistics?.Trial?.Status);
+        Assert.Equal(UsageWindowKind.Unknown, review.Hygiene.UsageWindow?.Kind);
     }
 }

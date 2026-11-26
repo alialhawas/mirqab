@@ -20,7 +20,7 @@ from mirqab.state import StateStore
 
 PRESENCE = 'CREATE INDEX CONCURRENTLY "UserPresenceSessions_ConnectionId_partial" ON "UserPresenceSessions" ' \
            '("ConnectionId") WHERE "DisconnectedAt" IS NULL;'
-ORDERS = "CREATE INDEX CONCURRENTLY orders_customer_id_status_idx ON orders (customer_id, status);"
+ORDERS = "CREATE INDEX CONCURRENTLY orders_customer_id_partial ON orders (customer_id) WHERE status = 'open';"
 SIZE = 120 * 2**20
 
 
@@ -292,7 +292,7 @@ REFUSED_HYPOPG = [
     "SELECT * FROM hypopg_list_indexes",
     BUILT[0].replace(ORDERS, "CREATE INDEX ON orders (customer_id)"),
     BUILT[0].replace(ORDERS, ORDERS.replace(";", "; DROP TABLE orders;")),
-    BUILT[0].replace(ORDERS, ORDERS.replace("orders_customer_id_status_idx", "evil")),
+    BUILT[0].replace(ORDERS, ORDERS.replace("orders_customer_id_partial", "evil")),
     BUILT[0].replace(ORDERS, "SELECT 1"),
     BUILT[0] + "; SELECT public.hypopg_reset()",
     BUILT[0] + " UNION SELECT 1, 2, 'x'",

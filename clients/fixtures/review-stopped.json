@@ -23,6 +23,7 @@
   "previous_reading": null,
   "followups": [],
   "hygiene": {
+    "usage_window": null,
     "unused": [],
     "duplicates": [],
     "invalid": [],

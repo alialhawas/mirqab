@@ -6,6 +6,7 @@ internal static class Fixtures
 {
     public const string Review = "review.json";
     public const string Stopped = "review-stopped.json";
+    public const string Statistics = "review-statistics.json";
 
     public static string PathOf(string name) => Path.Combine(AppContext.BaseDirectory, "fixtures", name);
 

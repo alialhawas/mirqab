@@ -3,6 +3,9 @@ from datetime import datetime, timedelta
 
 from mirqab.config import ReviewSettings
 from mirqab.models import (
+    USAGE_LOWER_BOUND,
+    USAGE_SINCE_RESET,
+    USAGE_UNKNOWN,
     DuplicateIndex,
     ForeignKeyInfo,
     Hygiene,
@@ -10,11 +13,25 @@ from mirqab.models import (
     MissingFkIndex,
     TableInfo,
     UnusedIndex,
+    UsageWindow,
     VacuumStatus,
 )
 
 UNUSED_CAUTION = ("A low scan count means rarely read, not never read: search the application code for "
                   "queries on this column before dropping. Usage on a read replica is not counted here.")
+
+
+def usage_window(indexes: list[IndexInfo], db_stats_reset: datetime | None, now: datetime,
+                 has_last_idx_scan: bool) -> UsageWindow:
+    """How long pg_stat_user_indexes has counted: since the database's statistics reset, or (16+, never reset) at
+    least since the oldest recorded last_idx_scan. pg_stat_statements has its own reset and does not bound this."""
+    if db_stats_reset is not None:
+        return UsageWindow(USAGE_SINCE_RESET, db_stats_reset, max(0.0, (now - db_stats_reset).total_seconds() / 86400))
+    scans = [ix.last_idx_scan for ix in indexes if ix.last_idx_scan is not None] if has_last_idx_scan else []
+    if scans:
+        oldest = min(scans)
+        return UsageWindow(USAGE_LOWER_BOUND, oldest, max(0.0, (now - oldest).total_seconds() / 86400))
+    return UsageWindow(USAGE_UNKNOWN)
 
 
 def covers(index: IndexInfo, columns: list[str]) -> bool:
@@ -119,10 +136,13 @@ def vacuum_status(tables: list[TableInfo], settings: ReviewSettings) -> list[Vac
 
 def build_hygiene(indexes: list[IndexInfo], tables: list[TableInfo], fks: list[ForeignKeyInfo],
                   settings: ReviewSettings, now: datetime, has_last_idx_scan: bool,
-                  referenced_tables: list[TableInfo]) -> Hygiene:
+                  referenced_tables: list[TableInfo], db_stats_reset: datetime | None = None) -> Hygiene:
     mark_fk_covering(indexes, fks)
     by_id = {t.relid: t for t in tables}
+    window = usage_window(indexes, db_stats_reset, now, has_last_idx_scan)
+    window.required_days = settings.unused_index_days
     return Hygiene(
+        usage_window=window,
         unused=unused_indexes(indexes, by_id, settings, now, has_last_idx_scan),
         duplicates=duplicate_indexes(indexes),
         invalid=invalid_indexes(indexes),

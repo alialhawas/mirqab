@@ -52,7 +52,7 @@ class ReviewParsingTest {
         assertEquals(new Thresholds(1000, 1.0), review.thresholds());
 
         assertEquals(new LlmInfo("fixture-model", "Two statements take most of the database time."), review.llm());
-        assertEquals(new TrialSummary("staging", "staging.internal:5432", "mirqab_trial", 2, 2, null, List.of()),
+        assertEquals(new TrialSummary("staging", "staging.internal:5432", "mirqab_trial", 2, 2, 0, 0, null, List.of()),
                 review.trial());
         assertEquals(new SlackDelivery(true, 11, null), review.slack());
         assertEquals(new Hypopg("1.4.5", "1.4.5", true, null, null), review.hypopg());
@@ -77,8 +77,9 @@ class ReviewParsingTest {
         assertEquals(1.0, finding.rowsPerCall());
         assertEquals(0.62, finding.diskShare());
         assertEquals(2, finding.flags().size());
-        assertEquals("CREATE INDEX CONCURRENTLY orders_customer_id_status_idx ON orders (customer_id, status);",
+        assertEquals("CREATE INDEX CONCURRENTLY orders_customer_id_partial ON orders (customer_id) WHERE status = 'open';",
                 finding.candidateIndex());
+        assertNull(finding.statistics());
         assertEquals("generic plan", finding.planNote());
         assertEquals("SELECT * FROM orders WHERE customer_id = $1 AND status = 'open'", finding.statement());
         assertEquals("It reads 25,000 blocks per call.", finding.explained().whySlow());
@@ -541,5 +542,73 @@ class ReviewParsingTest {
 
         assertTrue(review.findings().isEmpty());
         assertInstanceOf(List.class, review.findings());
+    }
+
+    @Test
+    void readsAStatisticsCandidateAndItsTrial() {
+        Review review = MirqabClient.parse(Fixtures.text("review-statistics.json"));
+        Statistics statistics = review.findings().get(0).statistics();
+
+        assertEquals("CREATE STATISTICS \"Calls_WorkspaceId_ChannelId_UserId_stats\" (dependencies) ON \"WorkspaceId\", "
+                + "\"ChannelId\", \"UserId\" FROM \"public\".\"Calls\";", statistics.sql());
+        assertEquals("Calls", statistics.table());
+        assertEquals(List.of("WorkspaceId", "ChannelId", "UserId"), statistics.columns());
+        assertEquals(2.0, statistics.estimatedRows());
+        assertEquals(0, statistics.otherStatements());
+        StatisticsTrial trial = statistics.trial();
+        assertEquals(StatisticsTrialStatus.CONFIRMED, trial.status());
+        assertNull(trial.reason());
+        assertEquals(2.0, trial.estimateBefore());
+        assertEquals(1650.0, trial.estimateAfter());
+        assertEquals(1800.0, trial.actualAfter());
+        assertEquals(Boolean.TRUE, trial.planChanged());
+        assertEquals(24000.0, trial.blocksBefore());
+        assertEquals(2900.0, trial.blocksAfter());
+        assertEquals(900_000L, trial.trialRows());
+        assertEquals(List.of(), trial.missingSamples());
+        assertEquals(StatisticsTrialStatus.PLAN_UNCHANGED, review.findings().get(1).statistics().trial().status());
+        assertTrue(review.findings().get(1).candidateIndex().contains(" INCLUDE (\"ContactId\", \"ProviderId\") WHERE "));
+        assertEquals(2, review.trial().statistics());
+        assertEquals(2, review.trial().statisticsTested());
+    }
+
+    @Test
+    void readsTheIndexUsageWindow() {
+        UsageWindow reset = MirqabClient.parse(Fixtures.text("review-statistics.json")).hygiene().usageWindow();
+        assertEquals(UsageWindowKind.SINCE_RESET, reset.kind());
+        assertEquals(Instant.parse("2026-09-16T06:00:00Z"), reset.since());
+        assertEquals(67.0, reset.days());
+        assertTrue(reset.sentence().startsWith("Index usage counts cover 67 days"));
+        assertEquals(UsageWindowKind.LOWER_BOUND, review().hygiene().usageWindow().kind());
+    }
+
+    @Test
+    void readsDocumentsWithoutTheStatisticsFieldsAndUnknownValues() {
+        ObjectNode older = Fixtures.tree("review-statistics.json");
+        for (JsonNode finding : older.get("findings")) {
+            ((ObjectNode) finding).remove("statistics");
+        }
+        ((ObjectNode) older.get("hygiene")).remove("usage_window");
+        ((ObjectNode) older.get("trial")).remove(List.of("statistics", "statistics_tested"));
+
+        Review review = MirqabClient.parse(older.toString());
+
+        assertNull(review.findings().get(0).statistics());
+        assertNull(review.hygiene().usageWindow());
+        assertEquals(0, review.trial().statistics());
+
+        ObjectNode newer = Fixtures.tree("review-statistics.json");
+        ((ObjectNode) newer.get("findings").get(0).get("statistics").get("trial")).put("status", "something_new");
+        ((ObjectNode) newer.get("hygiene").get("usage_window")).put("kind", "something_new");
+
+        review = MirqabClient.parse(newer.toString());
+
+        assertEquals(StatisticsTrialStatus.UNKNOWN, review.findings().get(0).statistics().trial().status());
+
+        ObjectNode notReproduced = Fixtures.tree("review-statistics.json");
+        ((ObjectNode) notReproduced.get("findings").get(1).get("statistics").get("trial")).put("status", "not_reproduced");
+        assertEquals(StatisticsTrialStatus.NOT_REPRODUCED,
+                MirqabClient.parse(notReproduced.toString()).findings().get(1).statistics().trial().status());
+        assertEquals(UsageWindowKind.UNKNOWN, review.hygiene().usageWindow().kind());
     }
 }

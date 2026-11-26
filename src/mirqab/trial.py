@@ -1,7 +1,9 @@
-"""Staging trial: test a candidate index on a separately configured database that is not production.
+"""Staging trial: test a candidate index or statistics object on a separately configured database that is not
+production.
 
-The reviewed database is never written to. The trial database receives only one temporary index at a time,
-created by `TrialDatabase.create_trial_index` and dropped again by `TrialDatabase.drop_trial_index`.
+The reviewed database is never written to. The trial database receives only one temporary index or extended
+statistics object at a time, created by `TrialDatabase.create_trial_index` / `create_trial_statistics` and dropped
+again by `drop_trial_index` / `drop_trial_statistics`, plus an ANALYZE of the table a statistics object is on.
 """
 
 import json
@@ -19,13 +21,27 @@ from psycopg.rows import dict_row
 from sqlglot import exp
 
 from mirqab import collect, fmt
-from mirqab.analyze.indexmatch import normalize_predicate, same_shape, split_candidate
+from mirqab.analyze.indexmatch import normalize_predicate, same_shape, split_candidate, split_statistics
 from mirqab.analyze.indexmatch import unwrap as _unwrap
-from mirqab.analyze.params import ParamUse, apply_values, param_uses, substitute_params
-from mirqab.analyze.plans import build_tree, index_names, rewrite_as_select
+from mirqab.analyze.params import ParamUse, apply_values, equality_uses, param_uses, substitute_params
+from mirqab.analyze.plans import (
+    SCAN_TYPES,
+    PlanNode,
+    build_tree,
+    index_conditions,
+    index_names,
+    parse_condition,
+    plan_shape,
+    rewrite_as_select,
+)
 from mirqab.analyze.sqltext import analyze_sql, bare_name, first_keyword
 from mirqab.config import Config, TrialSettings, redact
 from mirqab.models import (
+    STATS_CONFIRMED,
+    STATS_NOT_REPRODUCED,
+    STATS_PLAN_UNCHANGED,
+    STATS_SMALL_GAIN,
+    STATS_UNTESTED,
     TRIAL_ALREADY_PRESENT,
     TRIAL_CHEAP_LIMIT,
     TRIAL_CONFIRMED,
@@ -36,6 +52,7 @@ from mirqab.models import (
     Measurement,
     PlanSummary,
     Review,
+    StatisticsTrial,
     TrialResult,
     TrialSummary,
 )
@@ -99,6 +116,14 @@ SELECT s.schemaname AS schema,
    AND s.schemaname NOT IN ('pg_catalog', 'information_schema')
  ORDER BY s.inherited"""
 
+JOINT_SAMPLE_SQL = """/* mirqab:trial_joint_sample */
+SELECT {values}, count(*) AS n
+  FROM (SELECT {columns} FROM {table} WHERE {conditions} LIMIT {limit}) s
+ GROUP BY {groups}
+ ORDER BY n DESC
+ LIMIT 1"""
+JOINT_SAMPLE_ROWS = 5000
+
 EXISTING_SQL = """/* mirqab:trial_existing */
 SELECT ic.relname AS name,
        am.amname AS method,
@@ -108,6 +133,10 @@ SELECT ic.relname AS name,
           FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
           LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
          WHERE k.ord <= i.indnkeyatts) AS columns,
+       (SELECT json_agg(a.attname::text ORDER BY k.ord)::text
+          FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+          JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+         WHERE k.ord > i.indnkeyatts) AS include_columns,
        (SELECT bool_and(oc.opcdefault)
           FROM unnest(i.indclass::oid[]) WITH ORDINALITY AS k(opc, ord)
           JOIN pg_opclass oc ON oc.oid = k.opc
@@ -145,12 +174,22 @@ SELECT pg_relation_size(c.oid)::bigint AS bytes
   JOIN pg_namespace n ON n.oid = c.relnamespace
  WHERE c.relkind = 'i' AND c.relname = {name}"""
 
+STATISTICS_LEFTOVERS_SQL = """/* mirqab:trial_statistics_leftovers */
+SELECT n.nspname AS schema, s.stxname AS name
+  FROM pg_statistic_ext s
+  JOIN pg_namespace n ON n.oid = s.stxnamespace
+ WHERE s.stxname ~ '^mirqab_trial_[0-9a-f]{8}$'"""
+
 LOCK_SQL = "SELECT pg_try_advisory_lock(hashtext('mirqab_trial')) AS locked"
 
+_Q = r'"(?:[^"]|"")+"'
 _WRITE_SHAPES = (
-    re.compile(r'CREATE INDEX CONCURRENTLY "mirqab_trial_[0-9a-f]{8}" ON "(?:[^"]|"")+"\."(?:[^"]|"")+" \(.+',
-               re.DOTALL),
-    re.compile(r'DROP INDEX CONCURRENTLY IF EXISTS "(?:[^"]|"")+"\."mirqab_trial_[0-9a-f]{8}"'),
+    re.compile(rf'CREATE INDEX CONCURRENTLY "mirqab_trial_[0-9a-f]{{8}}" ON {_Q}\.{_Q} \(.+', re.DOTALL),
+    re.compile(rf'DROP INDEX CONCURRENTLY IF EXISTS {_Q}\."mirqab_trial_[0-9a-f]{{8}}"'),
+    re.compile(rf'CREATE STATISTICS {_Q}\."mirqab_trial_[0-9a-f]{{8}}" \(dependencies\) ON {_Q}(?:, {_Q}){{1,7}} '
+               rf'FROM {_Q}\.{_Q}'),
+    re.compile(rf'DROP STATISTICS IF EXISTS {_Q}\."mirqab_trial_[0-9a-f]{{8}}"'),
+    re.compile(rf"ANALYZE {_Q}\.{_Q}"),
 )
 
 
@@ -197,6 +236,7 @@ class Candidate:
     predicate: sql.Composable | None = None
     predicate_columns: list[str] = field(default_factory=list)
     predicate_text: str | None = None
+    include: list[str] = field(default_factory=list)
 
     @property
     def table_text(self) -> str:
@@ -213,6 +253,9 @@ class Candidate:
         create = sql.SQL("CREATE INDEX CONCURRENTLY {name} ON {table} ({columns})").format(
             name=sql.Identifier(name), table=sql.Identifier(schema, self.table),
             columns=sql.SQL(", ").join(sql.Identifier(c) for c in self.columns))
+        if self.include:
+            create = sql.Composed([create, sql.SQL(" INCLUDE ({})").format(
+                sql.SQL(", ").join(sql.Identifier(c) for c in self.include))])
         if self.predicate is None:
             return create
         return sql.Composed([create, sql.SQL(" WHERE "), self.predicate])
@@ -223,7 +266,7 @@ def parse_candidate(candidate_sql: str) -> Candidate:
     parts = split_candidate(candidate_sql)
     if parts.schema is not None and (parts.schema in _SYSTEM_SCHEMAS or parts.schema.startswith("pg_")):
         raise UnsafeQueryError(f"refusing an index on system schema {parts.schema}")
-    candidate = Candidate(parts.schema, parts.table, parts.columns)
+    candidate = Candidate(parts.schema, parts.table, parts.columns, include=list(parts.include))
     if parts.predicate:
         candidate.predicate, candidate.predicate_columns = _compose_predicate(parts.predicate)
         candidate.predicate_text = parts.predicate
@@ -321,9 +364,43 @@ def equivalent_index(rows: list[dict], candidate: Candidate) -> str | None:
         if row.get("default_opclasses") is not None and not collect.to_bool(row["default_opclasses"]):
             continue
         if same_shape(str(row["method"]), collect.to_bool(row["has_expressions"]), collect.to_list(row["columns"]),
-                      row.get("predicate"), candidate.columns, wanted):
+                      row.get("predicate"), candidate.columns, wanted, collect.to_list(row.get("include_columns")),
+                      candidate.include):
             return str(row["name"])
     return None
+
+
+# --- a statistics candidate: rebuilt from its parsed parts -----------------------------------------------------
+
+
+@dataclass
+class StatisticsCandidateParts:
+    schema: str
+    table: str
+    columns: list[str]
+
+    @property
+    def regclass_text(self) -> str:
+        return ".".join('"' + p.replace('"', '""') + '"' for p in (self.schema, self.table))
+
+    @property
+    def table_text(self) -> str:
+        return self.table if self.schema == "public" else f"{self.schema}.{self.table}"
+
+    def statement(self, name: str, schema: str) -> sql.Composed:
+        if not _TRIAL_NAME.fullmatch(name):
+            raise UnsafeQueryError(f"refusing to create statistics named {name}")
+        return sql.SQL("CREATE STATISTICS {name} (dependencies) ON {columns} FROM {table}").format(
+            name=sql.Identifier(schema, name), columns=sql.SQL(", ").join(sql.Identifier(c) for c in self.columns),
+            table=sql.Identifier(schema, self.table))
+
+
+def parse_statistics(candidate_sql: str) -> StatisticsCandidateParts:
+    """Accept only the exact text `candidate_statistics_sql` produces; anything else is refused."""
+    parts = split_statistics(candidate_sql)
+    if parts.schema in _SYSTEM_SCHEMAS or parts.schema.startswith("pg_"):
+        raise UnsafeQueryError(f"refusing statistics on system schema {parts.schema}")
+    return StatisticsCandidateParts(parts.schema, parts.table, parts.columns)
 
 
 # --- the trial connection ---------------------------------------------------------------------------------
@@ -362,6 +439,7 @@ class TrialDatabase:
         self.settings = settings
         self.host = host
         self._created: set[str] = set()
+        self._created_statistics: dict[tuple[str, str], tuple[str, str]] = {}
 
     @classmethod
     def connect(cls, dsn: str, settings: TrialSettings, connect_timeout: int = 15) -> "TrialDatabase":
@@ -395,6 +473,12 @@ class TrialDatabase:
         text = self.render(statement)
         check_read_only(text)
         return self._execute(text)
+
+    def sample(self, statement: str | sql.Composable) -> list[dict]:
+        """A read-only query in a READ ONLY transaction with the trial's statement timeout."""
+        text = self.render(statement)
+        check_read_only(text)
+        return self._execute_read_only(text, self.settings.statement_timeout_ms)
 
     def explain(self, select_sql: str, analyze: bool = False, *, generic: bool = False) -> dict:
         _require_select(select_sql)
@@ -446,11 +530,57 @@ class TrialDatabase:
         rows = self.query(sql.SQL(INDEX_SIZE_SQL).format(name=sql.Literal(name)))
         return int(rows[0]["bytes"]) if rows else None
 
+    def create_trial_statistics(self, candidate_sql: str) -> tuple[str, str]:
+        """Create the candidate as `mirqab_trial_<8 hex>` in its table's schema and ANALYZE the table. Returns
+        (schema, name)."""
+        candidate = parse_statistics(candidate_sql)
+        rows = self.query(sql.SQL(TABLE_SQL).format(name=sql.Literal(candidate.regclass_text)))
+        if not rows or rows[0]["relkind"] not in ("r", "p"):
+            raise UnsafeQueryError(f"refusing statistics on {candidate.table_text}: it is not a table here")
+        schema = str(rows[0]["schema"])
+        if schema in _SYSTEM_SCHEMAS or schema.startswith("pg_"):
+            raise UnsafeQueryError(f"refusing statistics on system schema {schema}")
+        name = TRIAL_PREFIX + secrets.token_hex(4)
+        table = (schema, candidate.table)
+        self._created_statistics[(schema, name)] = table
+        try:
+            self._write(candidate.statement(name, schema))
+            self._analyze(*table)
+        except BaseException:
+            self._drop_statistics_quietly(schema, name)
+            raise
+        return schema, name
+
+    def drop_trial_statistics(self, schema: str, name: str, table: tuple[str, str] | None = None) -> None:
+        """Drop a trial statistics object; with `table`, ANALYZE that table again afterwards."""
+        if not _TRIAL_NAME.fullmatch(name or ""):
+            raise UnsafeQueryError(f"refusing to drop {name}: not Mirqab trial statistics")
+        self._write(sql.SQL("DROP STATISTICS IF EXISTS {}").format(sql.Identifier(schema, name)))
+        self._created_statistics.pop((schema, name), None)
+        if table is not None:
+            self._analyze(*table)
+
+    def leftover_statistics(self) -> list[tuple[str, str]]:
+        return [(str(r["schema"]), str(r["name"])) for r in self.query(STATISTICS_LEFTOVERS_SQL)
+                if _TRIAL_NAME.fullmatch(str(r["name"]))]
+
+    def _analyze(self, schema: str, table: str) -> None:
+        self._write(sql.SQL("ANALYZE {}").format(sql.Identifier(schema, table)))
+
     def close(self) -> None:
         for name in list(self._created):
             self._drop_quietly(name)
+        for schema, name in list(self._created_statistics):
+            self._drop_statistics_quietly(schema, name)
         if self._conn is not None:
             self._conn.close()
+
+    def _drop_statistics_quietly(self, schema: str, name: str) -> None:
+        table = self._created_statistics.get((schema, name))
+        try:
+            self.drop_trial_statistics(schema, name, table)
+        except Exception:
+            pass
 
     def _drop_quietly(self, name: str) -> None:
         try:
@@ -460,8 +590,7 @@ class TrialDatabase:
 
     def _write(self, statement: sql.Composable) -> None:
         text = self.render(statement)
-        if not any(shape.fullmatch(text) for shape in _WRITE_SHAPES):
-            raise UnsafeQueryError("refusing to send a statement that is not a trial index")
+        check_trial_write(text)
         self._execute("SET default_transaction_read_only = off")
         try:
             self._set_timeout(self.settings.build_timeout_s * 1000)
@@ -499,6 +628,13 @@ class TrialDatabase:
             raise TrialTimeout(_message(exc), type(exc).__name__) from None
         except psycopg.Error as exc:
             raise TrialError(_message(exc), type(exc).__name__) from None
+
+
+def check_trial_write(text: str) -> None:
+    """The only statements the trial connection may send with writes allowed: a trial index or statistics object,
+    created or dropped, and ANALYZE of one table."""
+    if not any(shape.fullmatch(text) for shape in _WRITE_SHAPES):
+        raise UnsafeQueryError("refusing to send a statement that is not a trial index or trial statistics")
 
 
 def open_trial(dsn: str, settings: TrialSettings) -> TrialDatabase:
@@ -637,13 +773,28 @@ class Samples:
     from_histogram: bool = False
     sampled: int = 0
     unanalyzed: list[str] = field(default_factory=list)
+    joint: list[tuple[str, list[str]]] = field(default_factory=list)
+    joint_values: int = 0
+    unjoined: list[tuple[str, list[str]]] = field(default_factory=list)
 
     def describe(self) -> str:
         if not self.sampled:
             return ""
-        if self.from_histogram:
-            return "the most common values and histogram bounds on the trial database"
-        return "the most common values on the trial database"
+        parts = [f"the most common combination of {_and(cols)} in sampled rows of {table}"
+                 for table, cols in self.joint]
+        if self.sampled > self.joint_values:
+            parts.append("the most common values and histogram bounds on the trial database" if self.from_histogram
+                         else "the most common values on the trial database")
+        text = " and ".join(parts)
+        if self.joint and not self.sampled > self.joint_values:
+            text += " on the trial database"
+        for table, cols in self.unjoined:
+            text += f"; no sampled row of {table} has {_and(cols)} all set, so they were chosen one by one"
+        return text
+
+
+def _and(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + f" and {items[-1]}"
 
 
 def _column_stats(db: TrialDatabase, tables: list[str], schema: str) -> dict[tuple[str, str], dict]:
@@ -664,7 +815,10 @@ def sample_values(db: TrialDatabase, select_sql: str, types: dict, rows_per_call
     tables = sorted({u.table for u in uses.values() if u is not None and u.column and u.table})
     stats = _column_stats(db, tables, schema)
     samples = Samples()
+    _joint_samples(db, select_sql, types, stats, schema, samples)
     for n, use in uses.items():
+        if n in samples.values:
+            continue
         value = _sample(db, use, stats, samples)
         if value is None:
             samples.missing.append(n)
@@ -674,6 +828,59 @@ def sample_values(db: TrialDatabase, select_sql: str, types: dict, rows_per_call
                            - {table for table, _ in stats})
     samples.unanalyzed = _never_analyzed(db, without_stats)
     return samples
+
+
+def _joint_samples(db: TrialDatabase, select_sql: str, types: dict, stats: dict, schema: str,
+                   samples: Samples) -> None:
+    """Values for the `=` parameters of two or more columns of one table, taken together from the most common
+    combination in a bounded sample of that table's rows, so related columns get a pair that exists. Tables with
+    the most such columns go first; a parameter already chosen for another table keeps its value."""
+    groups: dict[str, dict[str, tuple[int, ParamUse]]] = {}
+    for n, use in equality_uses(select_sql, types):
+        if not use.column_type or not _TYPE.fullmatch(use.column_type):
+            continue
+        columns = groups.setdefault(use.table, {})
+        if use.column not in columns and all(n != m for m, _ in columns.values()):
+            columns[use.column] = (n, use)
+    for table, columns in sorted(groups.items(), key=lambda item: -len(item[1])):
+        if len(columns) < 2:
+            continue
+        free = [(c, n, u) for c, (n, u) in columns.items() if n not in samples.values]
+        if not free:
+            continue
+        fixed = [(c, n, u) for c, (n, u) in columns.items() if n in samples.values]
+        row = stats.get((table, next(iter(columns))))
+        row_schema = str(row["schema"]) if row is not None else schema
+        found = _joint_row(db, row_schema, table, free, fixed, samples)
+        if found is None:
+            samples.unjoined.append((table, list(columns)))
+            continue
+        for i, (_, n, use) in enumerate(free):
+            samples.values[n] = db.render(sql.SQL("CAST({} AS {})").format(sql.Literal(str(found[f"v{i}"])),
+                                                                          sql.SQL(use.column_type)))
+            samples.sampled += 1
+            samples.joint_values += 1
+        samples.joint.append((table, list(columns)))
+
+
+def _joint_row(db: TrialDatabase, schema: str, table: str, free: list, fixed: list, samples: Samples) -> dict | None:
+    conditions = [sql.SQL("{} IS NOT NULL").format(sql.Identifier(c)) for c, _, _ in free]
+    conditions += [sql.SQL("{} = {}").format(sql.Identifier(c), sql.SQL(samples.values[n])) for c, n, _ in fixed]
+    statement = sql.SQL(JOINT_SAMPLE_SQL).format(
+        values=sql.SQL(", ").join(sql.SQL("s.{}::text AS {}").format(sql.Identifier(c), sql.Identifier(f"v{i}"))
+                                  for i, (c, _, _) in enumerate(free)),
+        columns=sql.SQL(", ").join(sql.Identifier(c) for c, _, _ in free),
+        table=sql.Identifier(schema, table),
+        conditions=sql.SQL(" AND ").join(conditions),
+        limit=sql.Literal(JOINT_SAMPLE_ROWS),
+        groups=sql.SQL(", ").join(sql.Literal(i + 1) for i in range(len(free))))
+    try:
+        rows = db.sample(statement)
+    except (TrialError, SourceError):
+        return None
+    if not rows or any(rows[0].get(f"v{i}") is None for i in range(len(free))):
+        return None
+    return rows[0]
 
 
 def _never_analyzed(db: TrialDatabase, tables: list[str]) -> list[str]:
@@ -733,19 +940,25 @@ def _top_blocks(plan: dict) -> float:
 
 
 def measure(db: TrialDatabase, select_sql: str, runs: int, watched: str | None = None) -> tuple[Measurement, bool]:
+    measurement, outputs = measure_plans(db, select_sql, runs)
+    used = bool(outputs) and watched is not None and watched in index_names(build_tree(outputs[-1]["Plan"]))
+    return measurement, used
+
+
+def measure_plans(db: TrialDatabase, select_sql: str, runs: int) -> tuple[Measurement, list[dict]]:
+    """Median blocks and time of `runs` EXPLAIN (ANALYZE, BUFFERS) after one warm-up, and their plans."""
     runs = max(1, runs)
     try:
         db.explain(select_sql, analyze=True)
         outputs = [db.explain(select_sql, analyze=True) for _ in range(runs)]
     except TrialTimeout:
-        return Measurement(runs=runs, timed_out=True), False
+        return Measurement(runs=runs, timed_out=True), []
     except TrialError as exc:
         raise TrialError(f"the statement failed on the trial database with the sample values "
                          f"({exc.condition or 'error'})") from None
     blocks = [_top_blocks(o["Plan"]) for o in outputs]
     times = [float(o.get("Execution Time") or 0.0) for o in outputs]
-    used = watched is not None and watched in index_names(build_tree(outputs[-1]["Plan"]))
-    return Measurement(statistics.median(blocks), statistics.median(times), runs), used
+    return Measurement(statistics.median(blocks), statistics.median(times), runs), outputs
 
 
 def halved(before: float, after: float) -> bool:
@@ -788,7 +1001,8 @@ def trial_finding(db: TrialDatabase, f: Finding, check: TrialCheck) -> TrialResu
         return result
     table = rows[0]
     columns = collect.to_list(table["columns"])
-    missing = list(dict.fromkeys(c for c in candidate.columns + candidate.predicate_columns if c not in columns))
+    missing = list(dict.fromkeys(c for c in candidate.columns + candidate.include + candidate.predicate_columns
+                                 if c not in columns))
     if missing:
         verb = "does" if len(missing) == 1 else "do"
         result.reason = (f"{'column' if len(missing) == 1 else 'columns'} {', '.join(missing)} of "
@@ -851,18 +1065,147 @@ def trial_finding(db: TrialDatabase, f: Finding, check: TrialCheck) -> TrialResu
     return result
 
 
+def driving_node(root: PlanNode, table: str, columns: list[str]) -> PlanNode | None:
+    """The scan of `table` whose own `=` conditions cover the most of `columns` (the first such scan on a tie)."""
+    best, best_score = None, -1
+    for node in root.walk():
+        if node.relation != table or node.type not in SCAN_TYPES:
+            continue
+        alias = node.data.get("Alias")
+        texts = index_conditions(node) + ([node.data["Filter"]] if node.data.get("Filter") else [])
+        found = {c for text in texts for c in parse_condition(text, alias, node.relation).equality_columns}
+        score = len(found & set(columns))
+        if score > best_score:
+            best, best_score = node, score
+    return best
+
+
+def _rows_of(output: dict, table: str, columns: list[str]) -> tuple[float | None, float | None]:
+    """(estimated, actual) rows per loop of the driving scan in an EXPLAIN (ANALYZE) output."""
+    node = driving_node(build_tree(output["Plan"]), table, columns)
+    if node is None:
+        return None, None
+    estimate, actual = node.data.get("Plan Rows"), node.data.get("Actual Rows")
+    return (None if estimate is None else float(estimate)), (None if actual is None else float(actual))
+
+
+MISESTIMATE_FACTOR = 2.0
+FEW_ROWS = 10.0
+
+
+def underestimated(estimate: float | None, actual: float | None) -> bool:
+    """The estimate is more than a factor of 2 below the actual rows per loop, and they are not both 10 rows or fewer.
+    Dependency statistics correct underestimates; an overestimate (often a LIMIT stopping the scan early) is not the
+    problem they solve."""
+    if estimate is None or actual is None:
+        return True
+    if estimate <= FEW_ROWS and actual <= FEW_ROWS:
+        return False
+    return estimate * MISESTIMATE_FACTOR < actual
+
+
+def classify_statistics(t: StatisticsTrial) -> str:
+    before, after = t.measured_before, t.measured_after
+    if not t.plan_changed:
+        if not underestimated(t.estimate_before, t.actual_before):
+            return STATS_NOT_REPRODUCED
+        return STATS_PLAN_UNCHANGED
+    if before is not None and before.timed_out and after is not None and after.blocks is not None:
+        return STATS_CONFIRMED
+    if before is not None and after is not None and before.blocks is not None and after.blocks is not None \
+            and halved(before.blocks, after.blocks):
+        return STATS_CONFIRMED
+    return STATS_SMALL_GAIN
+
+
+def trial_statistics(db: TrialDatabase, f: Finding, check: TrialCheck) -> StatisticsTrial:
+    """Measure the statement, create the statistics candidate and ANALYZE, measure again, then always drop the
+    statistics and ANALYZE once more."""
+    result = StatisticsTrial(STATS_UNTESTED, database=check.database)
+    try:
+        candidate = parse_statistics(f.statistics.sql if f.statistics else "")
+    except UnsafeQueryError as exc:
+        result.reason = str(exc)
+        return result
+    result.production_rows = production_rows(f, candidate.table)
+    rows = db.query(sql.SQL(TABLE_SQL).format(name=sql.Literal(candidate.regclass_text)))
+    if not rows or rows[0]["relkind"] not in ("r", "p"):
+        result.reason = f"table {candidate.table_text} does not exist on the trial database"
+        return result
+    table = rows[0]
+    columns = collect.to_list(table["columns"])
+    missing = [c for c in candidate.columns if c not in columns]
+    if missing:
+        verb = "does" if len(missing) == 1 else "do"
+        result.reason = (f"{'column' if len(missing) == 1 else 'columns'} {', '.join(missing)} of "
+                         f"{candidate.table_text} {verb} not exist on the trial database")
+        return result
+    reltuples = float(table["reltuples"] or 0)
+    result.trial_rows = reltuples if reltuples >= 0 else None
+    if not collect.to_bool(table["owns"]):
+        result.reason = f"role {check.role} does not own {candidate.table_text} on the trial database"
+        return result
+    if not collect.to_bool(table["schema_create"]):
+        result.reason = f"role {check.role} has no CREATE privilege on schema {table['schema']} of the trial database"
+        return result
+    for ext in collect.extended_stats(db, [candidate.table]):
+        if ext.schema == str(table["schema"]) and set(candidate.columns) <= set(ext.columns) \
+                and {"d", "f"} & set(ext.kinds) and not _TRIAL_NAME.fullmatch(ext.name):
+            result.reason = f"the trial database already has extended statistics {ext.name} on these columns"
+            return result
+    select, why = select_form(f.statement.query)
+    if select is None:
+        result.reason = why
+        return result
+    types = collect.columns(db, analyze_sql(select).tables)
+    samples = sample_values(db, select, types, f.statement.rows_per_call, str(table["schema"]))
+    result.sample_values = samples.describe()
+    result.missing_samples = samples.missing
+    if samples.missing:
+        names = ", ".join(f"${n}" for n in samples.missing)
+        result.reason = (f"no sample value for {names} in the trial database's statistics, so the estimate cannot be "
+                         "compared with the actual rows")
+        return result
+    measured_sql = apply_values(select, samples.values)
+    result.measured_before, before = measure_plans(db, measured_sql, db.settings.runs)
+    created = None
+    try:
+        created = db.create_trial_statistics(f.statistics.sql)
+        result.measured_after, after = measure_plans(db, measured_sql, db.settings.runs)
+    finally:
+        if created is not None:
+            db.drop_trial_statistics(*created, (created[0], candidate.table))
+    if before:
+        result.estimate_before, result.actual_before = _rows_of(before[-1], candidate.table, candidate.columns)
+        result.plan_before = plan_shape(build_tree(before[-1]["Plan"]))
+    if after:
+        result.estimate_after, result.actual_after = _rows_of(after[-1], candidate.table, candidate.columns)
+        result.plan_after = plan_shape(build_tree(after[-1]["Plan"]))
+    if before and after:
+        result.plan_changed = result.plan_before != result.plan_after
+    elif result.measured_before.timed_out != result.measured_after.timed_out:
+        result.plan_changed = True
+    result.status = classify_statistics(result)
+    return result
+
+
 def _untested(f: Finding, reason: str, database: str = "") -> None:
-    if f.trial is None:
+    if f.candidate_index and f.trial is None:
         f.trial = TrialResult(TRIAL_UNTESTED, reason=reason, database=database)
+    if f.statistics is not None and f.statistics.trial is None:
+        f.statistics.trial = StatisticsTrial(STATS_UNTESTED, reason=reason, database=database)
 
 
 def run_trials(review: Review, cfg: Config, source: Source) -> TrialSummary:
-    """Test each finding's candidate index on the trial database, one at a time. Never raises."""
-    candidates = [f for f in review.findings if f.candidate_index]
-    summary = TrialSummary(host=describe_host(cfg.trial_dsn), candidates=len(candidates))
+    """Test each finding's candidate index and statistics candidate on the trial database, one at a time. Never
+    raises."""
+    candidates = [f for f in review.findings if f.candidate_index or f.statistics is not None]
+    summary = TrialSummary(host=describe_host(cfg.trial_dsn),
+                           candidates=sum(1 for f in candidates if f.candidate_index),
+                           statistics=sum(1 for f in candidates if f.statistics is not None))
     review.trial = summary
     if not candidates:
-        summary.reason = "no finding has a candidate index"
+        summary.reason = "no finding has a candidate index or statistics candidate"
         return summary
     hidden = cfg.secrets()
     try:
@@ -886,14 +1229,29 @@ def run_trials(review: Review, cfg: Config, source: Source) -> TrialSummary:
             if leftovers:
                 summary.warnings.append(f"Dropped {fmt.plural(len(leftovers), 'trial index', 'trial indexes')} "
                                         "left by an earlier run.")
+            stale = db.leftover_statistics()
+            for schema, name in stale:
+                db.drop_trial_statistics(schema, name)
+            if stale:
+                summary.warnings.append(f"Dropped {fmt.plural(len(stale), 'trial statistics object')} left by an "
+                                        "earlier run.")
             for f in candidates:
-                try:
-                    f.trial = trial_finding(db, f, check)
-                except Exception as exc:
-                    f.trial = TrialResult(TRIAL_UNTESTED, reason=redact(str(exc) or type(exc).__name__, hidden),
-                                          database=check.database)
-                if f.trial.tested:
-                    summary.tested += 1
+                if f.candidate_index:
+                    try:
+                        f.trial = trial_finding(db, f, check)
+                    except Exception as exc:
+                        f.trial = TrialResult(TRIAL_UNTESTED, reason=redact(str(exc) or type(exc).__name__, hidden),
+                                              database=check.database)
+                    if f.trial.tested:
+                        summary.tested += 1
+                if f.statistics is not None:
+                    try:
+                        f.statistics.trial = trial_statistics(db, f, check)
+                    except Exception as exc:
+                        f.statistics.trial = StatisticsTrial(STATS_UNTESTED, database=check.database,
+                                                             reason=redact(str(exc) or type(exc).__name__, hidden))
+                    if f.statistics.trial.tested:
+                        summary.statistics_tested += 1
     except Exception as exc:
         summary.reason = redact(str(exc) or type(exc).__name__, hidden)
     finally:

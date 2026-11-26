@@ -97,6 +97,12 @@ hidden in Mirqab's session: a `HideCheckStatus` (`SAFE_TO_DROP`, `KEEP`, `NOT_US
 `nodeAfter()`, `costBefore()`, `costAfter()`, `reason()`). A document without `hypopg.suggestion` or `hide_check`
 gives `null`.
 
+`Finding.statistics()` is a `CREATE STATISTICS` candidate (`sql()`, `schema()`, `table()`, `columns()`,
+`estimatedRows()`, `otherStatements()`) with its staging `trial()` (a `StatisticsTrialStatus`, estimates and actual
+rows before and after, `planChanged()`, blocks and time). `Hygiene.usageWindow()` says how long the index usage counts
+cover (`UsageWindowKind`). Documents of older engines give `null` for both and 0 for `TrialSummary.statistics()` and
+`statisticsTested()`.
+
 A document from an older 0.4.x engine that does not write these fields still parses: `followups()` is empty,
 `hypopg()` and `Finding.hypothetical()` are `null`, and a follow-up without `notes`, `read_ms_saved_per_day` or
 `write_ms_added_per_day` gets an empty list or `null`.

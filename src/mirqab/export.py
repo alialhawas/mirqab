@@ -18,10 +18,12 @@ from mirqab.models import (
     PerCall,
     Period,
     Review,
+    StatisticsCandidate,
     TrialResult,
     TrialSummary,
+    UsageWindow,
 )
-from mirqab.report_markdown import trial_result_sentence
+from mirqab.report_markdown import statistics_result_sentence, trial_result_sentence, usage_window_text
 
 SCHEMA_VERSION = 1
 
@@ -73,6 +75,43 @@ def _trial(t: TrialResult | None) -> dict | None:
         "missing_samples": list(t.missing_samples),
         "unanalyzed_tables": list(t.unanalyzed_tables),
     }
+
+
+def _statistics(c: StatisticsCandidate | None) -> dict | None:
+    if c is None:
+        return None
+    t = c.trial
+    trial = None
+    if t is not None:
+        before, after = t.measured_before, t.measured_after
+        trial = {
+            "status": t.status,
+            "sentence": statistics_result_sentence(c, t),
+            "reason": t.reason or None,
+            "estimate_before": _num(t.estimate_before),
+            "estimate_after": _num(t.estimate_after),
+            "actual_before": _num(t.actual_before),
+            "actual_after": _num(t.actual_after),
+            "plan_changed": t.plan_changed,
+            "blocks_before": _num(before.blocks) if before else None,
+            "blocks_after": _num(after.blocks) if after else None,
+            "ms_before": _num(before.ms) if before and before.blocks is not None else None,
+            "ms_after": _num(after.ms) if after and after.blocks is not None else None,
+            "timed_out_before": bool(before and before.timed_out),
+            "timed_out_after": bool(after and after.timed_out),
+            "trial_rows": _int(t.trial_rows),
+            "production_rows": _int(t.production_rows),
+            "missing_samples": list(t.missing_samples),
+        }
+    return {"sql": c.sql, "schema": c.schema, "table": c.table, "columns": list(c.columns),
+            "estimated_rows": _num(c.estimated_rows), "other_statements": c.readers, "trial": trial}
+
+
+def _usage_window(w: UsageWindow | None) -> dict | None:
+    if w is None:
+        return None
+    return {"kind": w.kind, "since": _iso(w.since), "days": _num(w.days),
+            "sentence": usage_window_text(w, w.required_days)}
 
 
 def _hypothetical(h: HypotheticalResult | None) -> dict | None:
@@ -130,6 +169,7 @@ def _finding(f: Finding, review: Review) -> dict:
         "disk_share": _num(disk, 4),
         "flags": list(f.flags),
         "candidate_index": f.candidate_index,
+        "statistics": _statistics(f.statistics),
         "plan_note": f.plan_note,
         "statement": s.query,
         "explained": _explained(review.llm, f.rank),
@@ -146,6 +186,7 @@ def _inactive(s: InactiveStatement) -> dict:
 
 def _hygiene(h: Hygiene) -> dict:
     return {
+        "usage_window": _usage_window(h.usage_window),
         "unused": [{"index": u.index.name, "table": u.index.table_name, "schema": u.index.schema,
                     "bytes": u.index.bytes, "scans": u.index.idx_scan, "last_scan": _iso(u.index.last_idx_scan),
                     "table_writes": u.table_writes, "hide_check": _hide_check(u.hide_check)} for u in h.unused],
@@ -197,7 +238,8 @@ def _trial_summary(t: TrialSummary | None) -> dict | None:
     if t is None:
         return None
     return {"database": t.database or None, "host": t.host or None, "role": t.role or None, "tested": t.tested,
-            "candidates": t.candidates, "reason": t.reason or None, "warnings": list(t.warnings)}
+            "candidates": t.candidates, "statistics_tested": t.statistics_tested, "statistics": t.statistics,
+            "reason": t.reason or None, "warnings": list(t.warnings)}
 
 
 def review_to_dict(review: Review) -> dict[str, Any]:

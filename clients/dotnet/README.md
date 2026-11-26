@@ -103,6 +103,11 @@ session: a `HideCheckStatus` (`SafeToDrop`, `Keep`, `NotUsed`, `Untested`, `NotR
 `Statements` (each with `QueryId`, `RolName`, `Label`, `Outcome`, `UsesAfter`, `NodeAfter`, `CostBefore`,
 `CostAfter`, `Reason`). A document without `hypopg.suggestion` or `hide_check` gives `null`.
 
+`Finding.Statistics` is a `CREATE STATISTICS` candidate (`Sql`, `Schema`, `Table`, `Columns`, `EstimatedRows`,
+`OtherStatements`) with its staging `Trial` (`StatisticsTrialStatus`, estimates and actual rows before and after,
+`PlanChanged`, blocks and time). `Hygiene.UsageWindow` says how long the index usage counts cover. Documents of
+older engines give `null` for both and 0 for `TrialSummary.Statistics` and `StatisticsTested`.
+
 A document from an older 0.4.x engine that does not write these fields still parses: `Followups` is empty,
 `Hypopg` and `Finding.Hypothetical` are `null`, and a follow-up without `notes`, `read_ms_saved_per_day` or
 `write_ms_added_per_day` gets an empty list or `null`.

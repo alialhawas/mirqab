@@ -1,7 +1,7 @@
 # Staging trial
 
-When Mirqab suggests a candidate index, it can test it on a staging database you connect during set-up, and report
-whether the index works there and how much it changes the statement. This is the one place Mirqab writes; the
+When Mirqab suggests a candidate index or a statistics candidate, it can test it on a staging database you connect
+during set-up, and report whether it works there and how much it changes the statement. This is the one place Mirqab writes; the
 limits on what it writes are in [The one place Mirqab writes](read-only.md#the-one-place-mirqab-writes-the-optional-trial-database).
 
 ## What it shows
@@ -93,8 +93,8 @@ GRANT app_owner TO mirqab_trial;                 -- the role that owns the appli
 GRANT CREATE ON SCHEMA public TO mirqab_trial;   -- only if app_owner does not have it already
 ```
 
-This role can change the staging data. Mirqab does not use that ability beyond the trial index, but use a database
-you could restore, never production.
+This role can change the staging data. Mirqab does not use that ability beyond the trial index, the trial statistics
+object and `ANALYZE` of its table, but use a database you could restore, never production.
 
 ## Flags
 
@@ -109,6 +109,39 @@ you could restore, never production.
 
 `init --yes` without either flag keeps whatever is configured. If `init --yes --trial` finds a problem, it saves the
 rest of the set-up, prints the problem and exits with status 1.
+
+## Statistics candidates
+
+A [statistics candidate](how-it-works.md#statistics-candidates) is tested on the same connection, after the
+finding's candidate index (if any), one at a time:
+
+1. The statement runs as `EXPLAIN (ANALYZE, BUFFERS)` with sample values (one warm-up, then the median of `runs`
+   runs). Mirqab records the driving scan's estimated rows (`Plan Rows`) and actual rows per loop.
+2. `CREATE STATISTICS "<schema>"."mirqab_trial_<8 hex>" (dependencies) ON … FROM "<schema>"."<table>"`, then
+   `ANALYZE "<schema>"."<table>"`.
+3. The statement is measured again the same way.
+4. Always, in a `finally` block: `DROP STATISTICS IF EXISTS` and `ANALYZE` of the table again, so its planner
+   statistics end as they were without the object.
+
+A session starts by dropping any `mirqab_trial_…` statistics object a crashed run left behind. The role needs to own
+the table, the same check as for an index. The result:
+
+| Status | Meaning |
+|---|---|
+| `confirmed` | the plan changes and blocks per call fall by at least half (or the statement no longer times out) |
+| `small_gain` | the plan changes, but blocks per call fall by less than half, stay the same or rise |
+| `plan_unchanged` | the trial database misestimates the driving scan (at least 2× off the actual rows per loop) and the planner still keeps the same plan |
+| `not_reproduced` | the plan is unchanged and, before the statistics, the trial database did not underestimate the driving scan by more than 2× (or estimate and actual were both 10 rows or fewer). Dependency statistics correct underestimates; an overestimate, often a `LIMIT` stopping the scan early, is not what they fix. Staging does not show the misestimate, so the trial cannot show whether the statistics help; the sentence gives production's estimate. This is common when the staging table is much smaller than production |
+| `untested` | the reason says why: no sample values, the table or a column is missing, the role does not own the table, the trial database already has extended statistics on those columns |
+
+The report shows the estimate before and after against the actual rows, whether the plan changed, and blocks and
+time per call.
+
+When a statement compares two or more columns of one table with `=`, their sample values come together from one row:
+the most common combination among the first 5,000 rows where all of them are set, read in a `READ ONLY` transaction
+with the trial's statement timeout. A parameter used on two tables keeps one value; the second table's combination
+is chosen with it fixed. When no such row exists, the values are chosen one column at a time and the sample
+description says so.
 
 ## Same-instance guard
 

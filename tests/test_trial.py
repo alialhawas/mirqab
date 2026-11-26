@@ -264,7 +264,8 @@ def test_sample_values_for_each_comparison_kind():
         8: "12",
         9: "0",
     }
-    assert s.describe() == "the most common values and histogram bounds on the trial database"
+    assert s.describe() == ("the most common values and histogram bounds on the trial database; no sampled row of "
+                            "orders has customer_id and status all set, so they were chosen one by one")
 
 
 def test_reversed_comparison_and_between_use_the_matching_bound():

@@ -53,7 +53,8 @@ The Slack summary; each finding's detail follows in the thread.
   `EXPLAIN`, write nothing, and are undone right after. Mirqab never installs or updates hypopg; when it is missing,
   the report suggests it.
 - The one opt-in exception is the staging trial: on a separately configured, non-production database, Mirqab
-  creates and drops temporary `mirqab_trial_…` indexes to test its candidates.
+  creates and drops temporary `mirqab_trial_…` indexes and extended statistics objects to test its candidates, and
+  runs `ANALYZE` on a table before and after a statistics test.
 
 Full detail: [Read-only guarantee](https://github.com/alialhawas/mirqab/blob/dev/docs/read-only.md).
 

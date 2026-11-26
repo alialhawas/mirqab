@@ -96,6 +96,7 @@ class ServerInfo:
     stats_reset_source: str = ""
     now: datetime | None = None
     postmaster_start: datetime | None = None
+    db_stats_reset: datetime | None = None
 
     @property
     def supports_generic_plan(self) -> bool:
@@ -166,6 +167,34 @@ class IndexInfo:
     opclasses: list[str]
     has_expressions: bool
     covers_fk: bool = False
+    include: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ColumnStat:
+    """pg_stats for one column: `n_distinct` as PostgreSQL stores it (negative: a fraction of the rows)."""
+    schema: str
+    table: str
+    column: str
+    null_frac: float | None = None
+    n_distinct: float | None = None
+    top_freq: float | None = None
+
+    def distinct(self, reltuples: float | None = None) -> float | None:
+        if self.n_distinct is None or self.n_distinct == 0:
+            return None
+        if self.n_distinct > 0:
+            return self.n_distinct
+        return -self.n_distinct * reltuples if reltuples else None
+
+
+@dataclass
+class ExtendedStat:
+    schema: str
+    table: str
+    name: str
+    columns: list[str]
+    kinds: list[str]
 
 
 @dataclass
@@ -234,6 +263,12 @@ TRIAL_UNTESTED = "untested"
 TRIAL_ALREADY_PRESENT = "already_present"
 TRIAL_STATUSES = (TRIAL_CONFIRMED, TRIAL_SMALL_GAIN, TRIAL_NOT_USED, TRIAL_ALREADY_PRESENT, TRIAL_UNTESTED)
 TRIAL_CHEAP_LIMIT = 10.0
+STATS_CONFIRMED = "confirmed"
+STATS_SMALL_GAIN = "small_gain"
+STATS_PLAN_UNCHANGED = "plan_unchanged"
+STATS_NOT_REPRODUCED = "not_reproduced"
+STATS_UNTESTED = "untested"
+STATS_STATUSES = (STATS_CONFIRMED, STATS_SMALL_GAIN, STATS_PLAN_UNCHANGED, STATS_NOT_REPRODUCED, STATS_UNTESTED)
 
 
 @dataclass
@@ -282,12 +317,56 @@ class TrialResult:
 
 
 @dataclass
+class StatisticsTrial:
+    """A statistics candidate measured on the trial database: the driving scan's estimated and actual rows, and the
+    statement's blocks and time, before and after the trial statistics object existed."""
+    status: str
+    reason: str = ""
+    database: str = ""
+    estimate_before: float | None = None
+    estimate_after: float | None = None
+    actual_before: float | None = None
+    actual_after: float | None = None
+    plan_changed: bool | None = None
+    plan_before: list[str] = field(default_factory=list)
+    plan_after: list[str] = field(default_factory=list)
+    measured_before: Measurement | None = None
+    measured_after: Measurement | None = None
+    sample_values: str = ""
+    missing_samples: list[int] = field(default_factory=list)
+    trial_rows: float | None = None
+    production_rows: float | None = None
+
+    @property
+    def tested(self) -> bool:
+        return self.status != STATS_UNTESTED
+
+
+@dataclass
+class StatisticsCandidate:
+    """CREATE STATISTICS for columns the planner treats as independent on a finding's driving scan."""
+    schema: str
+    table: str
+    columns: list[str]
+    sql: str
+    estimated_rows: float | None = None
+    readers: int = 0
+    trial: StatisticsTrial | None = None
+
+    @property
+    def qualified(self) -> str:
+        return self.table if self.schema == "public" else f"{self.schema}.{self.table}"
+
+
+@dataclass
 class TrialSummary:
     database: str = ""
     host: str = ""
     role: str = ""
     candidates: int = 0
     tested: int = 0
+    statistics: int = 0
+    statistics_tested: int = 0
     reason: str = ""
     warnings: list[str] = field(default_factory=list)
 
@@ -378,6 +457,7 @@ class Finding:
     table_facts: list[TableFact] = field(default_factory=list)
     hypothetical: HypotheticalResult | None = None
     trial: TrialResult | None = None
+    statistics: StatisticsCandidate | None = None
 
     @property
     def label(self) -> str:
@@ -424,8 +504,24 @@ class VacuumStatus:
     reason: str
 
 
+USAGE_SINCE_RESET = "reset"
+USAGE_LOWER_BOUND = "lower_bound"
+USAGE_UNKNOWN = "unknown"
+
+
+@dataclass
+class UsageWindow:
+    """How long the index usage counters (pg_stat_user_indexes) cover. `reset`: since pg_stat_database.stats_reset;
+    `lower_bound`: at least since the oldest last_idx_scan (PostgreSQL 16+); `unknown`: neither is known."""
+    kind: str
+    since: datetime | None = None
+    days: float | None = None
+    required_days: int | None = None
+
+
 @dataclass
 class Hygiene:
+    usage_window: UsageWindow | None = None
     unused: list[UnusedIndex] = field(default_factory=list)
     duplicates: list[DuplicateIndex] = field(default_factory=list)
     invalid: list[IndexInfo] = field(default_factory=list)
@@ -535,6 +631,7 @@ class StoredIndex:
     predicate: str
     has_expressions: bool
     opclasses: list[str]
+    include: list[str] = field(default_factory=list)
 
 
 @dataclass

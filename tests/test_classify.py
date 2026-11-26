@@ -108,8 +108,8 @@ def test_seq_scan_on_big_table_with_filter():
     s = stmt(ORDERS_SEQ, 9_000, 140.0, 25_000)
     d = run(ORDERS_SEQ, s, plan("orders_seq_scan.json"))
     assert d.code == "seq_scan_big_table"
-    assert d.candidate_index == ("CREATE INDEX CONCURRENTLY orders_customer_id_status_idx "
-                                 "ON orders (customer_id, status);")
+    assert d.candidate_index == ("CREATE INDEX CONCURRENTLY orders_customer_id_partial "
+                                 "ON orders (customer_id) WHERE status = 'open';")
 
 
 def test_seq_scan_on_small_table_is_not_flagged():
@@ -283,8 +283,8 @@ def test_seq_scan_candidate_skips_outer_references():
     s = stmt(ORDERS_SEQ, 9_000, 140.0, 25_000)
     d = run(ORDERS_SEQ, s, PlanResult(plan=data))
     assert d.code == "seq_scan_big_table"
-    assert d.candidate_index == ("CREATE INDEX CONCURRENTLY orders_customer_id_status_idx "
-                                 "ON orders (customer_id, status);")
+    assert d.candidate_index == ("CREATE INDEX CONCURRENTLY orders_customer_id_partial "
+                                 "ON orders (customer_id) WHERE status = 'open';")
 
 
 def test_to_list_accepts_json_text_and_lists():

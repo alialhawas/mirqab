@@ -28,12 +28,18 @@ from mirqab.models import (
     RESULT_WORSE,
     SEQ_SCAN,
     SLOWER,
+    STATS_CONFIRMED,
+    STATS_NOT_REPRODUCED,
+    STATS_PLAN_UNCHANGED,
+    STATS_SMALL_GAIN,
     TRIAL_ALREADY_PRESENT,
     TRIAL_CHEAP_LIMIT,
     TRIAL_CONFIRMED,
     TRIAL_NOT_USED,
     TRIAL_SMALL_GAIN,
     UNPROVEN_SESSION,
+    USAGE_LOWER_BOUND,
+    USAGE_SINCE_RESET,
     Consequences,
     Finding,
     Followup,
@@ -45,8 +51,11 @@ from mirqab.models import (
     Measurement,
     PlanSummary,
     Review,
+    StatisticsCandidate,
+    StatisticsTrial,
     TrialResult,
     TrialSummary,
+    UsageWindow,
 )
 from mirqab.sqllex import split_comments
 
@@ -248,8 +257,120 @@ def suggestion_lines(summary: HypopgSummary | None) -> list[str]:
 
 def summary_reason(f: Finding) -> str:
     """The finding's sentence in the summaries, with the production planner's and the trial's clauses."""
-    clauses = [hypothetical_clause(f.hypothetical), trial_clause(f.trial) if f.trial is not None else ""]
+    clauses = [hypothetical_clause(f.hypothetical), trial_clause(f.trial) if f.trial is not None else "",
+               statistics_clause(f.statistics)]
     return " ".join([f.reason, *(c for c in clauses if c)])
+
+
+STATISTICS_LABEL = "Suggested statistics"
+STATISTICS_CLAUSES = {STATS_CONFIRMED: "confirmed", STATS_SMALL_GAIN: "plan changes, small gain",
+                      STATS_PLAN_UNCHANGED: "plan unchanged",
+                      STATS_NOT_REPRODUCED: "staging does not show the misestimate"}
+
+
+def statistics_clause(c: StatisticsCandidate | None) -> str:
+    if c is None or c.trial is None:
+        return ""
+    return f"Statistics trial: {STATISTICS_CLAUSES.get(c.trial.status, 'could not test')}."
+
+
+def statistics_consequences(c: StatisticsCandidate) -> str:
+    others = ""
+    if c.readers:
+        others = f" ({fmt.plural(c.readers, 'other reviewed statement uses', 'other reviewed statements use')} it)"
+    return (f"No write cost: extended statistics are not maintained on writes. ANALYZE of {c.qualified} takes a "
+            f"little longer. The plans of other statements on {c.qualified} may change{others}.")
+
+
+def _rows_text(value: float | None) -> str:
+    return "?" if value is None else fmt.num(value)
+
+
+def estimate_text(c: StatisticsCandidate, t: StatisticsTrial) -> str:
+    if t.estimate_before is None and t.estimate_after is None:
+        return ""
+    actual = t.actual_after if t.actual_after is not None else t.actual_before
+    text = (f"the planner's estimate for {c.table} moves from {_rows_text(t.estimate_before)} to "
+            f"{fmt.count(t.estimate_after, 'row') if t.estimate_after is not None else '?'}")
+    return text + (f" (actual {fmt.count(actual, 'row')} per loop)" if actual is not None else "")
+
+
+def statistics_result_sentence(c: StatisticsCandidate, t: StatisticsTrial) -> str:
+    if not t.tested:
+        return _ends(f"Could not test: {t.reason or 'unknown reason'}")
+    before, after = t.measured_before, t.measured_after
+    estimate = estimate_text(c, t)
+    tail = f"; {estimate}." if estimate else "."
+    if t.status == STATS_NOT_REPRODUCED:
+        production = (f"; production estimates {fmt.count(c.estimated_rows, 'row')}"
+                      if c.estimated_rows is not None else "")
+        return (f"Staging does not underestimate this scan ({_rows_text(t.estimate_before)} estimated, "
+                f"{_rows_text(t.actual_before)} actual rows per loop), so the trial cannot show whether the "
+                f"statistics help{production}.")
+    if t.status == STATS_PLAN_UNCHANGED:
+        return f"The planner keeps the same plan{tail}"
+    if after is not None and after.timed_out:
+        return f"With the statistics the plan changes and the statement ran past the time limit{tail}"
+    if before is not None and before.timed_out:
+        blocks = fmt.count(after.blocks, "block per call", "blocks per call") if after and after.blocks is not None \
+            else "fewer blocks"
+        return f"Without the statistics the statement ran past the time limit; with them it reads {blocks}{tail}"
+    b, a = (before.blocks if before else None), (after.blocks if after else None)
+    if b is None or a is None:
+        return f"With the statistics the plan changes{tail}"
+    pair = f"{fmt.num(b)} to {fmt.num(a)}"
+    change = {"cheap": f"the statement is already cheap on the trial database ({pair} blocks per call)",
+              "halved": f"blocks per call fall from {pair}",
+              "fell": f"blocks per call fall by less than half ({pair})",
+              "same": f"blocks per call are unchanged ({fmt.num(b)})",
+              "rose": f"blocks per call rise from {pair}"}[movement(b, a)]
+    joiner = "and" if t.status == STATS_CONFIRMED else "but"
+    return f"With the statistics the plan changes, {joiner} {change}{tail}"
+
+
+def statistics_trial_bullets(c: StatisticsCandidate, t: StatisticsTrial) -> list[tuple[str, str]]:
+    out = [("Result", statistics_result_sentence(c, t))]
+    if not t.tested:
+        return out
+    if estimate := estimate_text(c, t):
+        out.append(("Estimate", f"{estimate[0].upper()}{estimate[1:]}"))
+    if t.plan_changed is not None:
+        out.append(("Plan", f"changed; before: {' → '.join(t.plan_before)}; after: {' → '.join(t.plan_after)}"
+                    if t.plan_changed else f"unchanged: {' → '.join(t.plan_after or t.plan_before)}"))
+    before, after = t.measured_before, t.measured_after
+    if before is not None and after is not None and before.blocks is not None and after.blocks is not None:
+        runs = f"median of {fmt.plural(after.runs or before.runs, 'run')}" + (
+            f" with {t.sample_values}" if t.sample_values else "")
+        out.append(("Measured", f"{fmt.change(before.blocks, after.blocks, 'block per call', 'blocks per call')} · "
+                                f"{fmt.ms(before.ms)} → {fmt.ms(after.ms)} · {runs}"))
+    if t.trial_rows is not None and t.production_rows and t.trial_rows < SMALL_TRIAL_RATIO * t.production_rows:
+        rows = fmt.rows(t.trial_rows)
+        out.append(("", f"The trial table has {rows} {'row' if rows == '1' else 'rows'}; production has "
+                        f"~{fmt.rows(t.production_rows)}. This shows how the estimate and the plan change, not how "
+                        "much time production saves."))
+    return out
+
+
+def statistics_trial_title(t: StatisticsTrial) -> str:
+    return f"Statistics tested on {t.database}" if t.database else "Statistics tested on the trial database"
+
+
+def usage_window_text(w: UsageWindow | None, required_days: int | None = None) -> str:
+    """How long the index usage counters cover; empty when the window was not computed."""
+    if w is None:
+        return ""
+    if w.kind == USAGE_SINCE_RESET:
+        text = (f"Index usage counts cover {fmt.duration(w.days or 0)}, since the statistics reset on "
+                f"{fmt.when(w.since)}.")
+        if required_days and (w.days or 0) < required_days:
+            text += (f" That is less than the {required_days} days Mirqab wants before calling an index unused, so "
+                     "treat the unused list as provisional.")
+        return text
+    if w.kind == USAGE_LOWER_BOUND:
+        return (f"Index usage counts cover at least {fmt.duration(w.days or 0)} (since {fmt.day(w.since)}, the oldest "
+                "recorded index scan; the statistics were never reset).")
+    return ("How long the index usage counts cover is not known: the statistics were never reset and no index has a "
+            "recorded last scan.")
 
 
 def trial_title(t: TrialResult) -> str:
@@ -430,8 +551,14 @@ def trial_summary_text(summary: TrialSummary) -> str:
         where += f" as {summary.role}"
     if summary.reason:
         return f"Did not run: {summary.reason}" + (f" ({where})" if where else "")
-    word = "candidate index" if summary.candidates == 1 else "candidate indexes"
-    return f"{where} · {summary.tested} of {summary.candidates} {word} tested"
+    parts = []
+    if summary.candidates or not summary.statistics:
+        word = "candidate index" if summary.candidates == 1 else "candidate indexes"
+        parts.append(f"{summary.tested} of {summary.candidates} {word} tested")
+    if summary.statistics:
+        word = "statistics candidate" if summary.statistics == 1 else "statistics candidates"
+        parts.append(f"{summary.statistics_tested} of {summary.statistics} {word} tested")
+    return " · ".join([where, *parts])
 
 
 FOLLOWUP_TITLES = {FOLLOWUP_APPLIED: "index applied", FOLLOWUP_DECLINED: "declined",
@@ -654,6 +781,14 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
             out += [f"{trial_title(f.trial)}:", ""]
             out += [f"- {label}: {text}" if label else f"- {text}" for label, text in trial_bullets(f.trial)]
             out.append("")
+        if (c := f.statistics) is not None:
+            out += [f"{STATISTICS_LABEL} ({CANDIDATE_LABEL}):", "", "```sql", c.sql, "```", "",
+                    f"Consequences: {statistics_consequences(c)}", ""]
+            if c.trial is not None:
+                out += [f"{statistics_trial_title(c.trial)}:", ""]
+                out += [f"- {label}: {text}" if label else f"- {text}"
+                        for label, text in statistics_trial_bullets(c, c.trial)]
+                out.append("")
         if f.consequences:
             out += ["Consequences:", ""] + [f"- {line}" if not line.startswith("  ") else line
                                             for line in consequences_lines(f.consequences)] + [""]
@@ -749,6 +884,8 @@ def scans_text(ix) -> str:
 def _hygiene(review: Review) -> list[str]:
     h = review.hygiene
     out = ["## Index hygiene", ""]
+    if window := usage_window_text(h.usage_window, h.usage_window.required_days if h.usage_window else None):
+        out += [window, ""]
     ran = hide_checks_ran(h)
     out += [f"### Unused indexes ({len(h.unused)}, {fmt.size(h.unused_bytes)})", ""]
     if h.unused:

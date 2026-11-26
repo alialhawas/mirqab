@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from mirqab import fmt
+from mirqab import hypothetical as H
 from mirqab.analyze.indexes import UNUSED_CAUTION
 from mirqab.analyze.statements import SLOW_STATEMENT_MS
 from mirqab.followups import FOLLOWUP_MIN_DAYS, REVERT_PR_NOTE, judge
@@ -11,6 +12,10 @@ from mirqab.models import (
     FOLLOWUP_IN_PROGRESS,
     FOLLOWUP_OPEN,
     FOLLOWUP_STOPPED,
+    HIDE_KEEP,
+    HIDE_NOT_RUN,
+    HIDE_NOT_USED,
+    HIDE_SAFE,
     HYPO_NOT_RUN,
     HYPO_WOULD_NOT_USE,
     HYPO_WOULD_USE,
@@ -21,6 +26,8 @@ from mirqab.models import (
     RESULT_NO_CLEAR_CHANGE,
     RESULT_TOO_EARLY,
     RESULT_WORSE,
+    SEQ_SCAN,
+    SLOWER,
     TRIAL_ALREADY_PRESENT,
     TRIAL_CHEAP_LIMIT,
     TRIAL_CONFIRMED,
@@ -30,6 +37,10 @@ from mirqab.models import (
     Consequences,
     Finding,
     Followup,
+    HiddenStatement,
+    HideCheck,
+    Hygiene,
+    HypopgSummary,
     HypotheticalResult,
     Measurement,
     PlanSummary,
@@ -153,6 +164,86 @@ def hypothetical_clause(h: HypotheticalResult | None) -> str:
     if h is None or h.status not in (HYPO_WOULD_USE, HYPO_WOULD_NOT_USE):
         return ""
     return "Planner: would use it." if h.status == HYPO_WOULD_USE else "Planner: would not use it."
+
+
+HIDE_LABEL = "Planner without it"
+HIDE_SHORT = {HIDE_SAFE: "safe to drop", HIDE_KEEP: "keep", HIDE_NOT_USED: "not used by the busiest statements"}
+
+
+def _cost(value: float | None) -> str:
+    if value is None:
+        return "?"
+    return f"{value:,.1f}" if value < 1000 else fmt.num(value)
+
+
+def _cost_pair(s: HiddenStatement) -> str:
+    return f"{_cost(s.cost_before)} → {_cost(s.cost_after)}"
+
+
+def _target(s: HiddenStatement) -> str:
+    return s.uses_after or s.node_after or "another plan"
+
+
+def _ratio(s: HiddenStatement) -> float:
+    return (s.cost_after or 0.0) / s.cost_before if s.cost_before else 0.0
+
+
+def _switches(statements: list[HiddenStatement], table: str) -> str:
+    if len(statements) == 1:
+        s = statements[0]
+        return f"{s.label} switches to {_target(s)}, cost {_cost_pair(s)}"
+    targets = list(dict.fromkeys(_target(s) for s in statements))
+    worst = max(statements, key=_ratio)
+    return (f"{len(statements)} statements on {table} switch to {', '.join(targets)}, largest cost change "
+            f"{_cost_pair(worst)}")
+
+
+def _keep(statements: list[HiddenStatement]) -> str:
+    slower = [s for s in statements if s.outcome in (SEQ_SCAN, SLOWER)]
+    s = slower[0]
+    if s.outcome == SEQ_SCAN:
+        text = f"{s.label} falls back to a Seq Scan, cost {_cost_pair(s)}"
+    else:
+        text = f"{s.label} switches to {_target(s)} but its cost rises {_cost_pair(s)}"
+    if len(slower) > 1:
+        text += f"; {fmt.plural(len(slower) - 1, 'more statement')} also slow down"
+    return text
+
+
+def hide_check_text(c: HideCheck | None, table: str) -> str:
+    """What the production planner does without a drop candidate; empty when the check did not run."""
+    if c is None or c.status == HIDE_NOT_RUN:
+        return ""
+    if c.status == HIDE_SAFE:
+        return f"safe to drop: {_switches(c.statements, table)}"
+    if c.status == HIDE_KEEP:
+        return f"keep: {_keep(c.statements)}"
+    if c.status == HIDE_NOT_USED:
+        return c.reason or "not used by the busiest statements"
+    return f"could not check: {c.reason or 'unknown reason'}"
+
+
+def hide_short(c: HideCheck | None) -> str:
+    if c is None or c.status == HIDE_NOT_RUN:
+        return ""
+    return HIDE_SHORT.get(c.status, "could not check")
+
+
+def hide_checks_ran(h: Hygiene) -> bool:
+    return any(hide_short(e.hide_check) for e in [*h.unused, *h.duplicates])
+
+
+def hide_counts(h: Hygiene) -> tuple[int, int]:
+    """(safe to drop, checked) over the distinct drop candidates whose hide check ran."""
+    checks = {e.redundant.index_id if hasattr(e, "redundant") else e.index.index_id: e.hide_check
+              for e in [*h.duplicates, *h.unused] if hide_short(e.hide_check)}
+    return sum(1 for c in checks.values() if c.status == HIDE_SAFE), len(checks)
+
+
+def suggestion_lines(summary: HypopgSummary | None) -> list[str]:
+    if summary is None or not summary.suggestion:
+        return []
+    return [f"## {H.suggestion_title(summary)}", "", summary.suggestion]
 
 
 def summary_reason(f: Finding) -> str:
@@ -532,6 +623,8 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
     out.append("")
     for f in review.findings:
         out.append(f"{f.rank}. **{f.label}** — {fmt.pct(f.share_pct)} of database time — {summary_reason(f)}")
+    if suggestion := suggestion_lines(review.hypopg):
+        out += ["", *suggestion]
     out += _followups(review)
     if review.inactive:
         out += ["", "## No longer running", "", inactive_intro(review), ""]
@@ -636,6 +729,10 @@ def _other_users(review: Review) -> list[str]:
     return out
 
 
+def _cell(text: str) -> str:
+    return text.replace("|", "\\|") if text else "—"
+
+
 def last_scan(ix) -> str:
     if ix.last_idx_scan:
         return fmt.day(ix.last_idx_scan)
@@ -652,22 +749,31 @@ def scans_text(ix) -> str:
 def _hygiene(review: Review) -> list[str]:
     h = review.hygiene
     out = ["## Index hygiene", ""]
+    ran = hide_checks_ran(h)
     out += [f"### Unused indexes ({len(h.unused)}, {fmt.size(h.unused_bytes)})", ""]
     if h.unused:
-        out += [f"> {UNUSED_CAUTION}", "", "| Index | Table | Size | Scans | Last scan | Table writes |",
-                "|---|---|---|---|---|---|"]
+        header, rule = "| Index | Table | Size | Scans | Last scan | Table writes |", "|---|---|---|---|---|---|"
+        if ran:
+            header, rule = f"{header} {HIDE_LABEL} |", f"{rule}---|"
+        out += [f"> {UNUSED_CAUTION}", "", header, rule]
         for u in h.unused:
             ix = u.index
-            out.append(f"| `{ix.name}` | {ix.table_name} | {fmt.size(ix.bytes)} | {ix.idx_scan:,} | "
-                       f"{last_scan(ix)} | {u.table_writes:,} |")
+            row = (f"| `{ix.name}` | {ix.table_name} | {fmt.size(ix.bytes)} | {ix.idx_scan:,} | "
+                   f"{last_scan(ix)} | {u.table_writes:,} |")
+            if ran:
+                row += f" {_cell(hide_check_text(u.hide_check, ix.table_name))} |"
+            out.append(row)
     else:
         out.append("None.")
     out += ["", f"### Duplicate indexes ({len(h.duplicates)})", ""]
     if h.duplicates:
         for d in h.duplicates:
-            out.append(f"- `{d.redundant.name}` ({fmt.size(d.redundant.bytes)}) is covered by "
-                       f"`{d.covered_by.name}` on {d.redundant.table_name}: `{d.redundant.definition}` vs "
-                       f"`{d.covered_by.definition}`")
+            line = (f"- `{d.redundant.name}` ({fmt.size(d.redundant.bytes)}) is covered by "
+                    f"`{d.covered_by.name}` on {d.redundant.table_name}: `{d.redundant.definition}` vs "
+                    f"`{d.covered_by.definition}`")
+            if text := hide_check_text(d.hide_check, d.redundant.table_name):
+                line += f". {HIDE_LABEL}: {text}."
+            out.append(line)
     else:
         out.append("None.")
     out += ["", f"### Invalid indexes ({len(h.invalid)})", ""]

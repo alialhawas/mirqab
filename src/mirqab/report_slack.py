@@ -2,6 +2,7 @@ import re
 from dataclasses import dataclass, field
 
 from mirqab import fmt
+from mirqab import hypothetical as H
 from mirqab.analyze.indexes import UNUSED_CAUTION
 from mirqab.analyze.statements import FIRST_RUN_NOTE
 from mirqab.models import (
@@ -26,6 +27,9 @@ from mirqab.report_markdown import (
     followup_intro,
     followup_label,
     followup_sentence,
+    hide_check_text,
+    hide_checks_ran,
+    hide_counts,
     hypothetical_line,
     hypothetical_sentence,
     inactive_intro,
@@ -58,6 +62,7 @@ SUMMARY_TARGET = 1100
 FOLLOWUP_PRIORITY = (FOLLOWUP_IN_PROGRESS, FOLLOWUP_DECLINED, FOLLOWUP_OPEN, FOLLOWUP_STOPPED)
 MORE_IN_THREAD = " more in the thread."
 MORE_BELOW = " more below."
+DETAILS_BELOW = " Details below."
 
 
 def esc(text: str) -> str:
@@ -101,7 +106,7 @@ class SlackReport:
 
     def webhook_message(self, report_path: str | None) -> str:
         footer = f"\n\n_Full report: {esc(report_path)}_" if report_path else ""
-        summary = self.summary.replace(MORE_IN_THREAD, MORE_BELOW)
+        summary = self.summary.replace(MORE_IN_THREAD, MORE_BELOW).replace(H.DETAILS_IN_THREAD, DETAILS_BELOW)
         if not self.details:
             return truncate(summary, SLACK_LIMIT - len(footer)) + footer
         body = "".join("\n\n" + d for d in self.details)
@@ -145,6 +150,8 @@ def render_summary(review: Review) -> str:
         tail.append(f"Not ranked: {fmt.plural(len(review.inactive), 'statement')} that stopped running since "
                     "the last reading.")
     tail.append(index_line(review))
+    if review.hypopg is not None and review.hypopg.suggestion:
+        tail.append(esc(H.slack_suggestion(review.hypopg)))
     if review.followups:
         used = len("\n".join(lines + tail)) + len(THREAD_POINTER) + 2
         lines += ["", *followup_summary(review, SUMMARY_TARGET - used)]
@@ -215,7 +222,13 @@ def index_line(review: Review) -> str:
         parts.append(f"{len(h.invalid)} invalid")
     if h.fk_missing:
         parts.append(fmt.plural(len(h.fk_missing), "foreign key without an index", "foreign keys without an index"))
-    return "Indexes: " + " · ".join(parts) + "." if parts else "Indexes: nothing to report."
+    if not parts:
+        return "Indexes: nothing to report."
+    text = "Indexes: " + " · ".join(parts) + "."
+    safe, checked = hide_counts(h)
+    if checked:
+        text += f" Production planner: {safe} of {fmt.plural(checked, 'drop candidate')} safe to drop."
+    return text
 
 
 def render_report_details(review: Review) -> str:
@@ -233,6 +246,8 @@ def render_report_details(review: Review) -> str:
         lines += ["", "*Period*", *(f"• {esc(capital(n))}" for n in period + about_period)]
     if other_notes:
         lines += ["", "*Notes*", *(f"• {esc(capital(n))}" for n in other_notes)]
+    if review.hypopg is not None and review.hypopg.suggestion:
+        lines += ["", f"*{H.suggestion_title(review.hypopg)}*", esc(review.hypopg.suggestion)]
     if review.llm and review.llm.overview:
         lines += ["", "*Overview*", esc(review.llm.overview)]
     roles = ", ".join(review.app_roles) or "none"
@@ -337,24 +352,36 @@ def consequence_bullets(c: Consequences) -> list[str]:
     return lines
 
 
+HIDE_INTRO = ("Planner without it: the production planner's plan for the busiest statements on the table with the "
+              "index hidden in Mirqab's session (plain EXPLAIN only).")
+
+
+def _hide_suffix(text: str) -> str:
+    return f" · planner without it: {esc(text)}" if text else ""
+
+
 def render_hygiene(review: Review) -> str | None:
     h = review.hygiene
     if not (h.unused or h.duplicates or h.invalid or h.fk_missing):
         return None
     lines = ["*Index clean-up*"]
+    if hide_checks_ran(h):
+        lines.append(italic(HIDE_INTRO))
     if h.unused:
         lines += ["", f"*Unused indexes ({len(h.unused)}, {fmt.size(h.unused_bytes)})*"]
         for u in h.unused[:HYGIENE_LIMIT]:
             ix = u.index
             lines.append(f"• {code(esc(ix.name))} on {esc(ix.table_name)} · {fmt.size(ix.bytes)} · "
-                         f"{scans_text(ix)} · table writes {u.table_writes:,}")
+                         f"{scans_text(ix)} · table writes {u.table_writes:,}"
+                         + _hide_suffix(hide_check_text(u.hide_check, ix.table_name)))
         lines += _more(len(h.unused), HYGIENE_LIMIT)
         lines.append(italic(esc(UNUSED_CAUTION)))
     if h.duplicates:
         size = sum({d.redundant.index_id: d.redundant.bytes for d in h.duplicates}.values())
         lines += ["", f"*Duplicate indexes ({len(h.duplicates)}, {fmt.size(size)})*"]
         lines += [f"• {code(esc(d.redundant.name))} is covered by {code(esc(d.covered_by.name))} · "
-                  f"{fmt.size(d.redundant.bytes)}" for d in h.duplicates[:HYGIENE_LIMIT]]
+                  f"{fmt.size(d.redundant.bytes)}" + _hide_suffix(hide_check_text(d.hide_check, d.redundant.table_name))
+                  for d in h.duplicates[:HYGIENE_LIMIT]]
         lines += _more(len(h.duplicates), HYGIENE_LIMIT)
     if h.invalid:
         size = sum(ix.bytes for ix in h.invalid)

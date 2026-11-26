@@ -213,7 +213,38 @@
         "installed_version": {"$ref": "#/$defs/nullableString"},
         "available_version": {"$ref": "#/$defs/nullableString"},
         "used": {"type": "boolean", "description": "True when at least one candidate index was created as a hypothetical index."},
-        "note": {"$ref": "#/$defs/nullableString", "description": "Why it was not used, when it was not."}
+        "note": {"$ref": "#/$defs/nullableString", "description": "Why it was not used, when it was not."},
+        "suggestion": {"$ref": "#/$defs/nullableString", "description": "When hypopg is missing (or older than 1.4.0) and hypothetical indexes are not turned off: what installing (or updating) it would check in this review and the exact statement an administrator runs. Absent in documents of earlier engines."}
+      }
+    },
+    "hideCheck": {
+      "type": "object",
+      "description": "What the reviewed database's planner does without a drop candidate, hidden with hypopg_hide_index in Mirqab's own session for plain EXPLAIN only. Absent in documents of earlier engines; null when it was not considered.",
+      "additionalProperties": false,
+      "required": ["status", "reason", "statements"],
+      "properties": {
+        "status": {"enum": ["safe_to_drop", "keep", "not_used", "untested", "not_run"], "description": "safe_to_drop: every busiest statement that used it switches to another plan without its cost more than doubling; keep: one falls back to a Seq Scan or its cost more than doubles; not_used: none of the busiest statements on the table use it."},
+        "reason": {"$ref": "#/$defs/nullableString", "description": "Why it is not_used, untested or not_run."},
+        "statements": {
+          "type": "array",
+          "description": "The statements whose plan used the index, planned again while it was hidden.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["queryid", "rolname", "label", "outcome", "uses_after", "node_after", "cost_before", "cost_after", "reason"],
+            "properties": {
+              "queryid": {"type": "string"},
+              "rolname": {"type": "string"},
+              "label": {"type": "string"},
+              "outcome": {"enum": ["switches", "slower", "seq_scan", "unproven", "untested"], "description": "unproven: the plan still used the index, so it ran in another database session than the hide (Metabase)."},
+              "uses_after": {"$ref": "#/$defs/nullableString", "description": "The index the plan uses instead, if any."},
+              "node_after": {"$ref": "#/$defs/nullableString", "description": "The plan node that reads the table instead."},
+              "cost_before": {"$ref": "#/$defs/nullableNumber"},
+              "cost_after": {"$ref": "#/$defs/nullableNumber"},
+              "reason": {"$ref": "#/$defs/nullableString"}
+            }
+          }
+        }
       }
     },
     "trial": {
@@ -336,7 +367,8 @@
               "bytes": {"type": "integer"},
               "scans": {"type": "integer"},
               "last_scan": {"$ref": "#/$defs/nullableTimestamp"},
-              "table_writes": {"type": "integer"}
+              "table_writes": {"type": "integer"},
+              "hide_check": {"oneOf": [{"$ref": "#/$defs/hideCheck"}, {"type": "null"}]}
             }
           }
         },
@@ -352,7 +384,8 @@
               "schema": {"type": "string"},
               "bytes": {"type": "integer"},
               "scans": {"type": "integer"},
-              "covered_by": {"type": "string"}
+              "covered_by": {"type": "string"},
+              "hide_check": {"oneOf": [{"$ref": "#/$defs/hideCheck"}, {"type": "null"}]}
             }
           }
         },

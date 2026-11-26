@@ -75,3 +75,17 @@ internal sealed class HypotheticalStatusConverter : StringEnumConverter<Hypothet
 
     protected override IReadOnlyDictionary<string, HypotheticalStatus> Values => Map;
 }
+
+internal sealed class HideCheckStatusConverter : StringEnumConverter<HideCheckStatus>
+{
+    private static readonly Dictionary<string, HideCheckStatus> Map = new()
+    {
+        ["safe_to_drop"] = HideCheckStatus.SafeToDrop,
+        ["keep"] = HideCheckStatus.Keep,
+        ["not_used"] = HideCheckStatus.NotUsed,
+        ["untested"] = HideCheckStatus.Untested,
+        ["not_run"] = HideCheckStatus.NotRun,
+    };
+
+    protected override IReadOnlyDictionary<string, HideCheckStatus> Values => Map;
+}

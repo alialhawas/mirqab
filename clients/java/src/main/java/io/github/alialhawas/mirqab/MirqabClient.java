@@ -225,6 +225,15 @@ public final class MirqabClient {
         }
         if (!doc.has("hypopg")) {
             doc.putNull("hypopg");
+        } else if (doc.get("hypopg") instanceof ObjectNode hypopg && !hypopg.has("suggestion")) {
+            hypopg.putNull("suggestion");
+        }
+        for (String group : List.of("unused", "duplicates")) {
+            for (JsonNode entry : doc.path("hygiene").path(group)) {
+                if (entry instanceof ObjectNode e && !e.has("hide_check")) {
+                    e.putNull("hide_check");
+                }
+            }
         }
         for (JsonNode finding : doc.path("findings")) {
             if (finding instanceof ObjectNode f && !f.has("hypothetical")) {

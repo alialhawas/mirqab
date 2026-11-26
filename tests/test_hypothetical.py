@@ -53,7 +53,9 @@ def test_installed_hypopg_is_used_and_noted_nowhere():
     assert not any("hypopg" in n for n in review.notes)
     summary = H.HypopgSummary(installed_version="1.4.5", available_version="1.4.5", schema="ext")
     assert H.check_text(summary, "shop", True) == (
-        "hypopg 1.4.5 installed (schema ext); each candidate index is checked with the production planner")
+        "hypopg 1.4.5 installed (schema ext); each candidate index and drop candidate is checked with the production "
+        "planner")
+    assert review.hypopg.suggestion == ""
     assert H.check_text(summary, "shop", False) == (
         'hypopg 1.4.5 installed (schema ext); hypothetical indexes are turned off ([review] hypothetical_indexes '
         '= "off").')
@@ -63,17 +65,21 @@ def test_available_but_not_installed_asks_an_administrator():
     review, source = review_with(FakeHypopg(), row=hypopg_row(available="1.4.5"))
     note = ("hypopg 1.4.5 is available on shop but not installed. Ask an administrator to run CREATE EXTENSION "
             "hypopg; Mirqab never installs it.")
-    assert review.hypopg.note == note and note in review.notes and not review.hypopg.used
+    assert review.hypopg.note == note and not review.hypopg.used
+    assert not any("hypopg" in n for n in review.notes)
+    assert review.hypopg.suggestion.endswith("Mirqab never installs or updates it.")
     assert {f.hypothetical.status for f in by_table(review).values()} == {"not_run"}
     assert {f.hypothetical.reason for f in by_table(review).values()} == {"hypopg is not installed"}
     assert hypopg_statements(source) == []
-    assert H.check_text(review.hypopg, "shop", True) == note
+    assert H.check_text(review.hypopg, "shop", True) == ("not installed (hypopg 1.4.5 is available on shop); see the "
+                                                         "suggestion below")
 
 
 def test_unavailable_names_who_installs_the_package():
     review, source = review_with(FakeHypopg(), row=hypopg_row())
     note = "hypopg is not available on shop; the server package must be installed by whoever runs the server."
-    assert review.hypopg.note == note and note in review.notes
+    assert review.hypopg.note == note and note not in review.notes
+    assert "install the hypopg package for PostgreSQL 17" in review.hypopg.suggestion
     assert review.hypopg.installed_version is None and review.hypopg.available_version is None
     assert hypopg_statements(source) == []
 
@@ -134,6 +140,9 @@ def test_would_use_and_would_not_use_with_costs_and_size():
         "END AS bytes",
         'SELECT pg_backend_pid() AS pid, CASE WHEN pg_backend_pid() = 4242 THEN "public".hypopg_drop_index(13631) '
         "END AS dropped",
+        'SELECT pg_backend_pid() AS pid, "public".hypopg_hide_index(13) AS hidden',
+        'SELECT pg_backend_pid() AS pid, CASE WHEN pg_backend_pid() = 4242 THEN "public".hypopg_unhide_index(13) '
+        "END AS unhidden",
     ]
     explains = [q for q in source.queries if q.startswith("EXPLAIN")]
     assert all("ANALYZE" not in q for q in explains)
@@ -395,11 +404,13 @@ def test_json_carries_the_result_and_the_summary():
     orders = next(f for f in doc["findings"] if f["tables"] == ["orders"] and f["candidate_index"])
     assert orders["hypothetical"] == {"status": "would_use", "reason": None, "cost_before": 61230.77,
                                       "cost_after": 8.4, "index_bytes": SIZE, "plan_node": "Bitmap Index Scan"}
-    assert doc["hypopg"] == {"installed_version": "1.4.5", "available_version": "1.4.5", "used": True, "note": None}
+    assert doc["hypopg"] == {"installed_version": "1.4.5", "available_version": "1.4.5", "used": True, "note": None,
+                             "suggestion": None}
     assert all(f["hypothetical"] is None for f in doc["findings"] if f["candidate_index"] is None)
     review, _ = review_with(FakeHypopg(), row=hypopg_row())
     doc = json.loads(export.dumps(export.review_to_dict(review)))
     assert doc["hypopg"]["used"] is False and doc["hypopg"]["note"].startswith("hypopg is not available on shop")
+    assert doc["hypopg"]["suggestion"].startswith("Mirqab would ask the production planner")
     assert {f["hypothetical"]["status"] for f in doc["findings"] if f["hypothetical"]} == {"not_run"}
 
 
@@ -461,4 +472,7 @@ def test_check_shows_the_hypopg_row(env, monkeypatch):
     result = CliRunner(env={"COLUMNS": "400"}).invoke(cli.app, ["check", "--config", str(config), "--state",
                                                                 str(tmp / "s.db")])
     assert result.exit_code == 0, result.output
-    assert "Ask an administrator to run CREATE EXTENSION hypopg; Mirqab never installs it." in result.output
+    assert "not installed (hypopg 1.4.5 is available on shop); see the suggestion below" in result.output
+    assert "Suggested: install hypopg" in result.output
+    assert "An administrator runs once on shop: `CREATE EXTENSION hypopg;` (hypopg 1.4.5 is available" in result.output
+    assert "Mirqab never installs or updates it." in result.output

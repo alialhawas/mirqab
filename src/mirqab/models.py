@@ -317,6 +317,44 @@ class HypopgSummary:
     schema: str | None = None
     used: bool = False
     note: str = ""
+    suggestion: str = ""
+    checked: bool = True
+    enabled: bool = True
+
+
+HIDE_SAFE = "safe_to_drop"
+HIDE_KEEP = "keep"
+HIDE_NOT_USED = "not_used"
+HIDE_UNTESTED = "untested"
+HIDE_NOT_RUN = "not_run"
+HIDE_STATUSES = (HIDE_SAFE, HIDE_KEEP, HIDE_NOT_USED, HIDE_UNTESTED, HIDE_NOT_RUN)
+SWITCHES = "switches"
+SLOWER = "slower"
+SEQ_SCAN = "seq_scan"
+UNPROVEN = "unproven"
+NOT_PLANNED = "untested"
+
+
+@dataclass
+class HiddenStatement:
+    """One statement planned again while a drop candidate was hidden from the planner."""
+    queryid: str
+    rolname: str
+    label: str
+    outcome: str
+    uses_after: str | None = None
+    node_after: str | None = None
+    cost_before: float | None = None
+    cost_after: float | None = None
+    reason: str = ""
+
+
+@dataclass
+class HideCheck:
+    """What the production planner does without a drop candidate, hidden with hypopg_hide_index."""
+    status: str
+    reason: str = ""
+    statements: list[HiddenStatement] = field(default_factory=list)
 
 
 @dataclass
@@ -363,12 +401,14 @@ class RoleSummary:
 class UnusedIndex:
     index: IndexInfo
     table_writes: int
+    hide_check: HideCheck | None = None
 
 
 @dataclass
 class DuplicateIndex:
     redundant: IndexInfo
     covered_by: IndexInfo
+    hide_check: HideCheck | None = None
 
 
 @dataclass

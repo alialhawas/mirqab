@@ -121,7 +121,7 @@ def check(config: ConfigOpt = None, state: StateOpt = None) -> None:
         except SourceError as exc:
             _fail(str(exc), cfg)
         access = _assess(source, cfg)
-        hypo_text = _hypothetical_status(cfg, source, info.database)
+        hypo_text, hypo_suggestion = _hypothetical_status(cfg, source, info)
         trial_text, trial_warnings = _trial_status(cfg, source)
     store = _store(state)
     snapshots = len(store.list(source_key(source, info)))
@@ -130,6 +130,7 @@ def check(config: ConfigOpt = None, state: StateOpt = None) -> None:
     table.add_row("Hypothetical indexes", hypo_text)
     table.add_row("Staging trial", trial_text)
     console.print(table)
+    _print_suggestion(hypo_suggestion)
     for warning in trial_warnings:
         err.print(f"[yellow]warning:[/yellow] {escape(warning)}", soft_wrap=True)
     if not access.ok:
@@ -187,12 +188,23 @@ def _check_table(source: Source, info, hidden: int | None, cfg: Config | None, s
     return table
 
 
-def _hypothetical_status(cfg: Config, source: Source, database: str) -> str:
+def _hypothetical_status(cfg: Config, source: Source, info) -> tuple[str, str]:
+    """The `mirqab check` row and the suggestion to install (or update) hypopg, if any."""
+    enabled = cfg.review.hypothetical_enabled()
     try:
         summary = hypo_mod.detect(source)
     except SourceError as exc:
-        return f"[yellow]could not check whether hypopg is installed[/yellow]: {escape(str(exc))}"
-    return escape(hypo_mod.check_text(summary, database, cfg.review.hypothetical_enabled()))
+        return f"[yellow]could not check whether hypopg is installed[/yellow]: {escape(str(exc))}", ""
+    summary.enabled = enabled
+    text = hypo_mod.suggestion(summary, info.database, hypo_mod.server_major(info.version_num))
+    block = f"{hypo_mod.suggestion_title(summary)}\n\n{text}" if text else ""
+    return escape(hypo_mod.check_text(summary, info.database, enabled)), block
+
+
+def _print_suggestion(block: str) -> None:
+    if block:
+        console.print()
+        console.print(escape(block), soft_wrap=True)
 
 
 def _inspect_trial(dsn: str, cfg: Config, source: Source) -> trial_mod.TrialCheck:
@@ -595,10 +607,12 @@ def init(
         except SourceError as exc:
             _fail(str(exc), cfg)
         access = _assess(source, cfg)
+        _, hypo_suggestion = _hypothetical_status(cfg, source, info)
     console.print(_check_table(source, info, hidden, None, None, access))
     if not access.ok:
         _print_guidance(access, cfg)
         _fail("refusing to continue: Mirqab needs access that cannot change data. No config was written.", cfg)
+    _print_suggestion(hypo_suggestion)
     if not info.has_pss:
         console.print("[yellow]pg_stat_statements is not installed; reviews will explain how to enable it."
                       "[/yellow]")

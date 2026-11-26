@@ -35,9 +35,11 @@ public record Hygiene(
      * @param scans the number of index scans
      * @param lastScan the last scan, or {@code null} when never scanned or not tracked (PostgreSQL before 16)
      * @param tableWrites rows inserted, updated and deleted on the table, each of which maintains the index
+     * @param hideCheck what the production planner does with the index hidden, or {@code null} (older engines)
      */
     public record UnusedIndex(
-            String index, String table, String schema, long bytes, long scans, Instant lastScan, long tableWrites) {
+            String index, String table, String schema, long bytes, long scans, Instant lastScan, long tableWrites,
+            HideCheck hideCheck) {
     }
 
     /**
@@ -49,8 +51,10 @@ public record Hygiene(
      * @param bytes the redundant index's size
      * @param scans the number of scans of the redundant index
      * @param coveredBy the index that covers it
+     * @param hideCheck what the production planner does with the index hidden, or {@code null} (older engines)
      */
-    public record DuplicateIndex(String index, String table, String schema, long bytes, long scans, String coveredBy) {
+    public record DuplicateIndex(
+            String index, String table, String schema, long bytes, long scans, String coveredBy, HideCheck hideCheck) {
     }
 
     /**

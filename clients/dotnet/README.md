@@ -96,7 +96,12 @@ when Mirqab suggests dropping an applied index again. Unknown values become
 hypopg hypothetical index (`null` when the finding has no candidate): a `HypotheticalStatus` (`WouldUse`,
 `WouldNotUse`, `Untested`, `NotRun`, or `Unknown`), `Reason`, the estimated `CostBefore` and `CostAfter`,
 `IndexBytes` and `PlanNode`. `review.Hypopg` holds the installed and available hypopg versions, whether the review
-`Used` it, and a `Note` when it did not.
+`Used` it, a `Note` when it did not, and a `Suggestion` when hypopg is missing or older than 1.4.0.
+
+`UnusedIndex.HideCheck` and `DuplicateIndex.HideCheck` say what the planner does with the index hidden in Mirqab's
+session: a `HideCheckStatus` (`SafeToDrop`, `Keep`, `NotUsed`, `Untested`, `NotRun`, or `Unknown`), `Reason` and
+`Statements` (each with `QueryId`, `RolName`, `Label`, `Outcome`, `UsesAfter`, `NodeAfter`, `CostBefore`,
+`CostAfter`, `Reason`). A document without `hypopg.suggestion` or `hide_check` gives `null`.
 
 A document from an older 0.4.x engine that does not write these fields still parses: `Followups` is empty,
 `Hypopg` and `Finding.Hypothetical` are `null`, and a follow-up without `notes`, `read_ms_saved_per_day` or

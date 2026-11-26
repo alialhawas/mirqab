@@ -8,6 +8,8 @@ package io.github.alialhawas.mirqab;
  * @param used {@code true} when at least one candidate index was created as a hypothetical index
  * @param note why hypopg was not used (not installed, not available, turned off, or the check failed), or
  *     {@code null}
+ * @param suggestion when hypopg is missing or older than 1.4.0 and not turned off: what installing (or updating) it
+ *     would check and the statement an administrator runs; {@code null} otherwise and from older engines
  */
-public record Hypopg(String installedVersion, String availableVersion, boolean used, String note) {
+public record Hypopg(String installedVersion, String availableVersion, boolean used, String note, String suggestion) {
 }

@@ -9,6 +9,7 @@ import pytest
 from test_integration import Server, docker_available, free_port
 
 from mirqab import export
+from mirqab import hypothetical as H
 from mirqab.config import Config, ReviewSettings
 from mirqab.pipeline import build_review
 from mirqab.readonly import assess, reader_role_sql
@@ -36,7 +37,29 @@ SETUP = [
          FROM generate_series(0, 499999) AS i""",
     "GRANT SELECT ON orders TO app",
     "VACUUM ANALYZE orders",
+    """CREATE TABLE contacts (
+           id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+           workspace_id integer NOT NULL,
+           name text NOT NULL)""",
+    "INSERT INTO contacts (workspace_id, name) SELECT i % 300, 'contact ' || i FROM generate_series(0, 299999) AS i",
+    "CREATE INDEX contacts_workspace_id_idx ON contacts (workspace_id)",
+    "CREATE INDEX contacts_workspace_id_name_idx ON contacts (workspace_id, name)",
+    """CREATE TABLE ledger (
+           id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+           code integer NOT NULL,
+           memo text NOT NULL)""",
+    "INSERT INTO ledger (code, memo) SELECT i, repeat('m', 40) FROM generate_series(0, 299999) AS i",
+    "CREATE INDEX ledger_code_idx ON ledger (code)",
+    "GRANT SELECT ON contacts, ledger TO app",
+    "VACUUM ANALYZE contacts",
+    "VACUUM ANALYZE ledger",
+    "CREATE TABLE probe (id integer NOT NULL, code integer NOT NULL, memo text NOT NULL)",
+    "INSERT INTO probe SELECT i, i, repeat('p', 40) FROM generate_series(0, 199999) AS i",
+    "CREATE INDEX probe_code_idx ON probe (code)",
+    "VACUUM ANALYZE probe",
 ]
+CONTACTS = "SELECT id, name FROM contacts WHERE workspace_id = %s"
+LEDGER = "SELECT memo FROM ledger WHERE code = %s"
 
 
 class RecordingSource(PostgresSource):
@@ -85,6 +108,10 @@ def hypopg_postgres():
         with psycopg.connect(f"postgresql://app:app@127.0.0.1:{port}/postgres", autocommit=True) as app:
             for k in range(1200):
                 app.execute(QUERY, (k % 50000,))
+                app.execute(CONTACTS, (k % 300,))
+                app.execute(LEDGER, (k,))
+        with psycopg.connect(admin, autocommit=True) as conn:
+            conn.execute("SELECT pg_stat_reset()")
         yield Server(port)
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
@@ -116,5 +143,74 @@ def test_hypopg_would_use_the_candidate_through_the_read_only_reader(hypopg_post
     assert sum("hypopg_create_index(" in q for q in sent) == sum("hypopg_drop_index(" in q for q in sent)
     markdown = render_markdown(review)
     assert "Production planner (hypothetical index): would use it, estimated cost " in markdown
+    schema = json.loads((ROOT / "docs" / "review.schema.json").read_text())
+    jsonschema.Draft202012Validator(schema).validate(export.review_to_dict(review))
+
+
+def idx_scans(conn, name: str) -> int:
+    conn.execute("SELECT pg_stat_force_next_flush()")
+    return conn.execute("SELECT idx_scan FROM pg_stat_user_indexes WHERE indexrelname = %s", (name,)).fetchone()[0]
+
+
+def plan_text(conn, sql: str) -> str:
+    return "\n".join(r[0] for r in conn.execute(sql).fetchall())
+
+
+def test_a_hidden_index_is_hidden_from_plain_explain_only(hypopg_postgres):
+    """hypopg 1.4.5 applies the hidden list in its planner hook only while a plain EXPLAIN runs in that session."""
+    import psycopg
+
+    with psycopg.connect(hypopg_postgres.dsn("mirqab_reader", "guide-pw"), autocommit=True) as conn, \
+            psycopg.connect(hypopg_postgres.dsn("postgres", "pw"), autocommit=True) as other:
+        oid = conn.execute("SELECT 'probe_code_idx'::regclass::oid").fetchone()[0]
+        pid, hidden = conn.execute(H.hide_sql("public", oid)).fetchone()
+        assert hidden is True
+        try:
+            assert "probe_code_idx" not in plan_text(conn, "EXPLAIN SELECT memo FROM probe WHERE code = 7")
+            assert "probe_code_idx" not in plan_text(conn, "EXPLAIN (GENERIC_PLAN) SELECT memo FROM probe "
+                                                            "WHERE code = $1")
+            assert "probe_code_idx" in plan_text(other, "EXPLAIN SELECT memo FROM probe WHERE code = 7")
+            before = idx_scans(conn, "probe_code_idx")
+            assert "Index Scan using probe_code_idx" in plan_text(
+                conn, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT memo FROM probe WHERE code = 7")
+            assert conn.execute("SELECT memo FROM probe WHERE code = 8").fetchall()
+            after = idx_scans(conn, "probe_code_idx")
+            print(f"\nidx_scan of the hidden index in the hiding session: {before} -> {after}")
+            assert after == before + 2
+            assert conn.execute("SELECT count(*) FROM hypopg_hidden_indexes").fetchone()[0] == 1
+            assert other.execute("SELECT count(*) FROM hypopg_hidden_indexes").fetchone()[0] == 0
+        finally:
+            assert conn.execute(H.unhide_sql("public", pid, oid)).fetchone() == (pid, True)
+        assert "probe_code_idx" in plan_text(conn, "EXPLAIN SELECT memo FROM probe WHERE code = 7")
+
+
+def test_the_hide_check_confirms_a_duplicate_and_keeps_an_index_a_statement_needs(hypopg_postgres, tmp_path):
+    dsn = hypopg_postgres.dsn("mirqab_reader", "guide-pw")
+    cfg = Config(source_type="postgres", postgres_dsn=dsn,
+                 review=ReviewSettings(app_roles=["app"], unused_index_min_mb=0))
+    with RecordingSource(dsn) as source:
+        review = build_review(source, cfg, StateStore(tmp_path / "state.db"))
+        assert source.query("SELECT count(*) AS n FROM hypopg_hidden_indexes")[0]["n"] == 0
+        sent = source.sent
+
+    duplicate = next(d for d in review.hygiene.duplicates if d.redundant.name == "contacts_workspace_id_idx")
+    unused = next(u for u in review.hygiene.unused if u.index.name == "ledger_code_idx")
+    print(f"\n{duplicate.hide_check}\n{unused.hide_check}")
+    print("\n".join(q for q in sent if "hide_index(" in q))
+    assert duplicate.covered_by.name == "contacts_workspace_id_name_idx"
+    assert duplicate.hide_check.status == "safe_to_drop"
+    [contacts] = duplicate.hide_check.statements
+    assert contacts.outcome == "switches" and contacts.uses_after == "contacts_workspace_id_name_idx"
+    assert unused.hide_check.status == "keep"
+    [ledger] = unused.hide_check.statements
+    assert ledger.outcome == "seq_scan" and ledger.cost_after > 2 * ledger.cost_before
+    hides = [q for q in sent if "hypopg_hide_index(" in q]
+    assert len(hides) == sum("hypopg_unhide_index(" in q for q in sent) >= 2
+    assert not any("unhide_all" in q or "hypopg_reset" in q or "ANALYZE" in q.upper().split("(", 1)[0]
+                   for q in sent)
+    assert not any(n.startswith("Mirqab could not unhide") for n in review.notes)
+    markdown = render_markdown(review)
+    assert "Planner without it: safe to drop: SELECT on contacts switches to contacts_workspace_id_name_idx" in markdown
+    assert "keep: SELECT on ledger falls back to a Seq Scan" in markdown
     schema = json.loads((ROOT / "docs" / "review.schema.json").read_text())
     jsonschema.Draft202012Validator(schema).validate(export.review_to_dict(review))

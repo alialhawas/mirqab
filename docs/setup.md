@@ -8,8 +8,10 @@
   are used on 16+/17 when present.
 - `track_io_timing = on` is recommended; without it the report says "disk time not tracked".
 - Optional: the [hypopg](https://github.com/HypoPG/hypopg) extension (1.4+) in the reviewed database, so the
-  production planner is asked about each candidate index ([Hypothetical indexes](how-it-works.md#hypothetical-indexes)).
-  Mirqab never installs it. The server package (for example `postgresql-17-hypopg`) is installed by whoever runs the
+  production planner is asked about each candidate index ([Hypothetical indexes](how-it-works.md#hypothetical-indexes))
+  and each duplicate and unused index ([Drop candidates](how-it-works.md#drop-candidates-with-the-index-hidden)).
+  Mirqab never installs or updates it; when it is missing, the report, `mirqab check` and `mirqab init` say what it
+  would check and how to install it. The server package (for example `postgresql-17-hypopg`) is installed by whoever runs the
   server, then an administrator runs `CREATE EXTENSION hypopg;` in the reviewed database. `shared_preload_libraries`
   and a restart are not needed. The reader role needs nothing extra.
 - Python 3.11+.
@@ -111,16 +113,18 @@ Secrets are masked in all output.
 | `unused_index_min_mb` | 10 | smallest index reported as unused |
 | `unused_index_days` | 30 | on 16+, an index not scanned for this long counts as unused |
 | `big_table_rows` | 100000 | "big table" threshold for plan rules |
-| `hypothetical_indexes` | `"auto"` | `"auto"` asks the production planner about each candidate index when hypopg is installed; `"off"` never does. `mirqab run --no-hypothetical` turns it off for one run |
+| `hypothetical_indexes` | `"auto"` | `"auto"` asks the production planner about each candidate index and drop candidate when hypopg is installed; `"off"` never does and suggests nothing. `mirqab run --no-hypothetical` turns it off for one run |
 
-`mirqab check` shows a "Hypothetical indexes" row: "hypopg 1.4.5 installed (schema public); each candidate index is
-checked with the production planner", that it is turned off, or why it cannot be used:
+`mirqab check` shows a "Hypothetical indexes" row: "hypopg 1.4.5 installed (schema public); each candidate index and
+drop candidate is checked with the production planner", that it is turned off, or why it cannot be used:
 
-- "hypopg 1.4.5 is available on shop but not installed. Ask an administrator to run CREATE EXTENSION hypopg; Mirqab
-  never installs it."
-- "hypopg is not available on shop; the server package must be installed by whoever runs the server."
+- "not installed (hypopg 1.4.5 is available on shop); see the suggestion below"
+- "not available on shop; see the suggestion below"
+- "hypopg 1.3.1 installed (schema public); each candidate index is checked with the production planner; checking
+  drop candidates needs 1.4.0 or later (see the suggestion below)"
 
-The review's notes carry the same sentence.
+The suggestion below the table is the one the report shows after its Summary
+([Hypothetical indexes](how-it-works.md#hypothetical-indexes)); `mirqab init` prints it after the database step.
 
 ## LLM (`[llm]` in the config)
 

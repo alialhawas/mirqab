@@ -65,4 +65,10 @@ public sealed record Hypopg
 
     /// <summary>Why hypopg was not used (not installed, not available, turned off, or the check failed), or <c>null</c>.</summary>
     public required string? Note { get; init; }
+
+    /// <summary>
+    /// When hypopg is missing or older than 1.4.0 and not turned off: what installing (or updating) it would check and
+    /// the statement an administrator runs; <c>null</c> otherwise and in documents from older engines.
+    /// </summary>
+    public string? Suggestion { get; init; }
 }

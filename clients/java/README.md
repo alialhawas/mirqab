@@ -89,7 +89,13 @@ values map to `UNKNOWN`.
 hypopg hypothetical index (`null` when the finding has no candidate): a `HypotheticalStatus` (`WOULD_USE`,
 `WOULD_NOT_USE`, `UNTESTED`, `NOT_RUN`, or `UNKNOWN`), `reason()`, the estimated `costBefore()` and `costAfter()`,
 `indexBytes()` and `planNode()`. `Review.hypopg()` holds the installed and available hypopg versions, whether the
-review `used()` it, and a `note()` when it did not.
+review `used()` it, a `note()` when it did not, and a `suggestion()` when hypopg is missing or older than 1.4.0.
+
+`Hygiene.UnusedIndex.hideCheck()` and `Hygiene.DuplicateIndex.hideCheck()` say what the planner does with the index
+hidden in Mirqab's session: a `HideCheckStatus` (`SAFE_TO_DROP`, `KEEP`, `NOT_USED`, `UNTESTED`, `NOT_RUN`, or
+`UNKNOWN`), `reason()` and `statements()` (each with `queryid()`, `rolname()`, `label()`, `outcome()`, `usesAfter()`,
+`nodeAfter()`, `costBefore()`, `costAfter()`, `reason()`). A document without `hypopg.suggestion` or `hide_check`
+gives `null`.
 
 A document from an older 0.4.x engine that does not write these fields still parses: `followups()` is empty,
 `hypopg()` and `Finding.hypothetical()` are `null`, and a follow-up without `notes`, `read_ms_saved_per_day` or

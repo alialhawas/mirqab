@@ -42,6 +42,9 @@ public sealed record UnusedIndex
 
     /// <summary>Writes to the table, each of which maintains this index.</summary>
     public required long TableWrites { get; init; }
+
+    /// <summary>What the production planner does with the index hidden, or <c>null</c> (older engines).</summary>
+    public HideCheck? HideCheck { get; init; }
 }
 
 /// <summary>An index another index already covers.</summary>
@@ -64,6 +67,9 @@ public sealed record DuplicateIndex
 
     /// <summary>The index that covers it.</summary>
     public required string CoveredBy { get; init; }
+
+    /// <summary>What the production planner does with the index hidden, or <c>null</c> (older engines).</summary>
+    public HideCheck? HideCheck { get; init; }
 }
 
 /// <summary>An invalid index.</summary>

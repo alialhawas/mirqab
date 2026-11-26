@@ -1,8 +1,10 @@
 """Ask the reviewed database's own planner about each candidate index, with hypopg's hypothetical indexes.
 
 A hypothetical index lives only in the memory of the database session that created it, and only a plain EXPLAIN
-(without ANALYZE) in that session plans with it. Mirqab never installs hypopg. Besides the review's own EXPLAIN, the
-only hypopg statements it sends are the three built here, and `Source.query_hypothetical` refuses anything else.
+(without ANALYZE) in that session plans with it. An index hidden with hypopg_hide_index is likewise left out only of
+plain EXPLAIN in that session; real queries still use it. Mirqab never installs or updates hypopg. Besides the review's
+own EXPLAIN, the only hypopg statements it sends are the five built here, and `Source.query_hypothetical` refuses
+anything else.
 """
 
 import re
@@ -42,6 +44,9 @@ LINGERING = ("the hypothetical index of an earlier finding could not be dropped,
              "Mirqab stopped asking")
 OFF_CONFIG = 'Hypothetical indexes are turned off ([review] hypothetical_indexes = "off").'
 OFF_RUN = "Hypothetical indexes are turned off for this run."
+NOT_CHECKED = "could not check whether hypopg is installed"
+TURNED_OFF = "turned off"
+NOT_INSTALLED = "hypopg is not installed"
 
 _SCHEMA = r'"(?:[^"]|"")+"'
 _NUMBER = r"[1-9][0-9]{0,9}"
@@ -52,19 +57,22 @@ _SHAPES = {
                        rf"THEN {_SCHEMA}\.hypopg_relation_size\({_NUMBER}\) END AS bytes"),
     "drop": re.compile(rf"SELECT pg_backend_pid\(\) AS pid, CASE WHEN pg_backend_pid\(\) = {_NUMBER} "
                        rf"THEN {_SCHEMA}\.hypopg_drop_index\({_NUMBER}\) END AS dropped"),
+    "hide": re.compile(rf"SELECT pg_backend_pid\(\) AS pid, {_SCHEMA}\.hypopg_hide_index\({_NUMBER}\) AS hidden"),
+    "unhide": re.compile(rf"SELECT pg_backend_pid\(\) AS pid, CASE WHEN pg_backend_pid\(\) = {_NUMBER} "
+                         rf"THEN {_SCHEMA}\.hypopg_unhide_index\({_NUMBER}\) END AS unhidden"),
 }
-_HYPOTHETICAL_NAME = re.compile(r"<\d+>")
+HYPOTHETICAL_NAME = re.compile(r"<\d+>")
 
 
 # --- the only hypopg statements Mirqab sends ------------------------------------------------------------------
 
 
 def check_statement(sql: str) -> None:
-    """Accept exactly the three statements built below, with a candidate Mirqab generated; refuse anything else."""
+    """Accept exactly the five statements built below, with a candidate Mirqab generated; refuse anything else."""
     if m := _SHAPES["create"].fullmatch(sql):
         parse_candidate(m.group("candidate"))
         return
-    if _SHAPES["size"].fullmatch(sql) or _SHAPES["drop"].fullmatch(sql):
+    if any(_SHAPES[key].fullmatch(sql) for key in ("size", "drop", "hide", "unhide")):
         return
     raise UnsafeQueryError("refusing a hypopg statement that Mirqab did not build")
 
@@ -94,6 +102,15 @@ def drop_sql(schema: str, pid: int, oid: int) -> str:
             f"THEN {ident(schema)}.hypopg_drop_index({_positive(oid)}) END AS dropped")
 
 
+def hide_sql(schema: str, oid: int) -> str:
+    return f"SELECT pg_backend_pid() AS pid, {ident(schema)}.hypopg_hide_index({_positive(oid)}) AS hidden"
+
+
+def unhide_sql(schema: str, pid: int, oid: int) -> str:
+    return (f"SELECT pg_backend_pid() AS pid, CASE WHEN pg_backend_pid() = {_positive(pid)} "
+            f"THEN {ident(schema)}.hypopg_unhide_index({_positive(oid)}) END AS unhidden")
+
+
 # --- detection --------------------------------------------------------------------------------------------------
 
 
@@ -116,14 +133,140 @@ def availability_note(summary: HypopgSummary, database: str) -> str:
             "server.")
 
 
+HIDE_VERSION = (1, 4, 0)
+HIDE_INDEX_LIMIT = 20
+INSTALL_TITLE = "Suggested: install hypopg"
+UPDATE_TITLE = "Suggested: update hypopg"
+SESSION_ONLY = ("Nothing is created or dropped: hypothetical indexes and hidden indexes exist only in Mirqab's own "
+                "session and only for plain EXPLAIN.")
+NEVER_INSTALLS = "Mirqab never installs or updates it."
+DETAILS_IN_THREAD = " Details in the thread."
+
+
+def version_tuple(version: str | None) -> tuple[int, ...]:
+    parts = [int(n) for n in re.findall(r"\d+", version or "")[:3]]
+    return tuple(parts + [0] * (3 - len(parts)))
+
+
+def can_hide(version: str | None) -> bool:
+    return bool(version) and version_tuple(version) >= HIDE_VERSION
+
+
+def server_major(version_num: int) -> str:
+    if version_num >= 100000:
+        return str(version_num // 10000)
+    return f"{version_num // 10000}.{version_num // 100 % 100}"
+
+
+def needs_suggestion(summary: HypopgSummary | None) -> bool:
+    return (summary is not None and summary.checked and summary.enabled
+            and not can_hide(summary.installed_version))
+
+
+def suggestion_title(summary: HypopgSummary) -> str:
+    return UPDATE_TITLE if summary.installed_version else INSTALL_TITLE
+
+
+def slack_suggestion(summary: HypopgSummary) -> str:
+    """The one line at the end of the Slack summary."""
+    if summary.installed_version:
+        return (f"{UPDATE_TITLE} so the next review can check drop-candidate indexes with the production planner."
+                f"{DETAILS_IN_THREAD}")
+    return (f"{INSTALL_TITLE} so the next review can check candidate and drop-candidate indexes with the production "
+            f"planner.{DETAILS_IN_THREAD}")
+
+
+def _candidate_part(candidates: int | None) -> str:
+    if candidates is None:
+        return "whether it would use each candidate index"
+    if not candidates:
+        return ""
+    return f"whether it would use the {candidates} candidate {'index' if candidates == 1 else 'indexes'} in this review"
+
+
+def _drop_part(duplicates: int | None, unused: int | None) -> str:
+    if duplicates is None or unused is None:
+        return ("whether duplicate and unused indexes can be dropped without slowing the statements that read "
+                "their tables")
+    groups = [f"{n} {word}" for n, word in ((duplicates, "duplicate"), (unused, "unused")) if n]
+    total = duplicates + unused
+    if not groups:
+        return ""
+    limit = f" (the {HIDE_INDEX_LIMIT} largest in each review)" if total > HIDE_INDEX_LIMIT else ""
+    noun, tables = ("index", "its table") if total == 1 else ("indexes", "their tables")
+    return (f"whether the {' and '.join(groups)} {noun}{limit} can be dropped without slowing the statements that "
+            f"read {tables}")
+
+
+def _unlock(summary: HypopgSummary, counts: tuple[int, int, int] | None) -> str:
+    candidates, duplicates, unused = counts if counts is not None else (None, None, None)
+    drop = _drop_part(duplicates, unused)
+    if summary.installed_version:
+        lead = (f"hypopg {summary.installed_version} is installed, but hiding an index needs hypopg 1.4.0 or later. "
+                "After an update, Mirqab would ask the production planner ")
+        return lead + (f"{drop}." if drop else "whether duplicate and unused indexes can be dropped; this review "
+                                                "has none.")
+    parts = [p for p in (_candidate_part(candidates), drop) if p]
+    if not parts:
+        return ("Mirqab would ask the production planner whether it would use each candidate index and whether "
+                "duplicate and unused indexes can be dropped; this review has neither.")
+    return "Mirqab would ask the production planner " + ", and ".join(parts) + "."
+
+
+def _action(summary: HypopgSummary, database: str, major: str) -> str:
+    available = summary.available_version
+    if summary.installed_version:
+        if can_hide(available) and version_tuple(available) > version_tuple(summary.installed_version):
+            return (f"An administrator runs once on {database}: `ALTER EXTENSION hypopg UPDATE;` (hypopg {available} "
+                    "is available on the server).")
+        return (f"The server has no newer hypopg: install the hypopg package (1.4.0 or later) for PostgreSQL {major}, "
+                "then run `ALTER EXTENSION hypopg UPDATE;`.")
+    if available:
+        text = (f"An administrator runs once on {database}: `CREATE EXTENSION hypopg;` (hypopg {available} is "
+                "available on the server). It adds functions only; it changes no table.")
+        if not can_hide(available):
+            text += f" hypopg {available} checks candidate indexes only; hiding an index needs 1.4.0 or later."
+        return text
+    return (f"hypopg is not available on this server: install the hypopg package for PostgreSQL {major} (on a "
+            "managed service, check its list of supported extensions), then run `CREATE EXTENSION hypopg;`.")
+
+
+def suggestion(summary: HypopgSummary, database: str, major: str,
+               counts: tuple[int, int, int] | None = None) -> str:
+    """What installing (or updating) hypopg would unlock and how; empty when nothing is to suggest. `counts` are this
+    review's candidate, duplicate and unused indexes; None words it for any review."""
+    if not needs_suggestion(summary):
+        return ""
+    return (f"{_unlock(summary, counts)} {SESSION_ONLY}\n\n"
+            f"{_action(summary, database, major)} {NEVER_INSTALLS}")
+
+
+def suggest(review: Review, info: ServerInfo) -> None:
+    summary = review.hypopg
+    if summary is None:
+        return
+    counts = (sum(1 for f in review.findings if f.candidate_index), len(review.hygiene.duplicates),
+              len(review.hygiene.unused))
+    summary.suggestion = suggestion(summary, review.database, server_major(info.version_num), counts)
+
+
 def check_text(summary: HypopgSummary, database: str, enabled: bool) -> str:
     """The `mirqab check` row."""
+    off = f"{OFF_CONFIG[0].lower()}{OFF_CONFIG[1:]}"
     if not summary.installed_version:
-        return availability_note(summary, database)
+        if not enabled:
+            return f"not installed; {off}"
+        if summary.available_version:
+            return (f"not installed (hypopg {summary.available_version} is available on {database}); see the "
+                    "suggestion below")
+        return f"not available on {database}; see the suggestion below"
     text = f"hypopg {summary.installed_version} installed (schema {summary.schema})"
     if not enabled:
-        return f"{text}; {OFF_CONFIG[0].lower()}{OFF_CONFIG[1:]}"
-    return f"{text}; each candidate index is checked with the production planner"
+        return f"{text}; {off}"
+    if not can_hide(summary.installed_version):
+        return (f"{text}; each candidate index is checked with the production planner; checking drop candidates "
+                "needs 1.4.0 or later (see the suggestion below)")
+    return f"{text}; each candidate index and drop candidate is checked with the production planner"
 
 
 # --- one finding ------------------------------------------------------------------------------------------------
@@ -186,7 +329,7 @@ def classify(plan: PlanResult, name: str, table: str, cost_before: float | None,
         return _untested(OTHER_SESSION)
     if not valid:
         return _untested("hypopg invalidated the hypothetical index while the plan was made (the table changed)")
-    if any(_HYPOTHETICAL_NAME.match(n) for n in names):
+    if any(HYPOTHETICAL_NAME.match(n) for n in names):
         return _untested("the plan used another hypothetical index of that database session")
     return HypotheticalResult(HYPO_WOULD_NOT_USE, reason="" if one_session else UNPROVEN_SESSION,
                               cost_before=cost_before, cost_after=cost_after, plan_node=_plan_node(root, name, table))
@@ -228,15 +371,15 @@ def run(review: Review, source: Source, info: ServerInfo, column_types: ColumnTy
     try:
         summary = detect(source)
     except SourceError as exc:
-        summary = HypopgSummary(note=f"Could not check whether hypopg is installed: {exc}")
+        summary = HypopgSummary(note=f"Could not check whether hypopg is installed: {exc}", checked=False)
         review.notes.append(summary.note)
-        reason = "could not check whether hypopg is installed"
+        reason = NOT_CHECKED
     else:
+        summary.enabled = enabled
         if not enabled:
-            summary.note, reason = off_note, "turned off"
+            summary.note, reason = off_note, TURNED_OFF
         elif not summary.installed_version:
-            summary.note, reason = availability_note(summary, review.database), "hypopg is not installed"
-            review.notes.append(summary.note)
+            summary.note, reason = availability_note(summary, review.database), NOT_INSTALLED
         else:
             reason = ""
     review.hypopg = summary

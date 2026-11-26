@@ -72,7 +72,12 @@ def test_full_fixture_covers_what_the_wrappers_test():
     assert hypothetical["would_use"]["cost_after"] == 8.4 and hypothetical["would_use"]["index_bytes"] == 120 * 2**20
     assert hypothetical["would_not_use"]["index_bytes"] is None and hypothetical["would_not_use"]["reason"] is None
     assert all(f["hypothetical"] is None for f in doc["findings"] if f["candidate_index"] is None)
-    assert doc["hypopg"] == {"installed_version": "1.4.5", "available_version": "1.4.5", "used": True, "note": None}
+    assert doc["hypopg"] == {"installed_version": "1.4.5", "available_version": "1.4.5", "used": True, "note": None,
+                             "suggestion": None}
+    duplicate = doc["hygiene"]["duplicates"][0]["hide_check"]
+    assert duplicate["status"] == "safe_to_drop" and duplicate["statements"][0]["uses_after"] == (
+        "IX_CheckoutSessions_UserId_ConnectedAt")
+    assert {u["hide_check"]["status"] for u in doc["hygiene"]["unused"]} == {"not_used"}
     stopped = json.loads((FIXTURES / "review-stopped.json").read_text())
     assert stopped["stopped"].startswith("pg_stat_statements is not installed")
     assert stopped["period"] is None and stopped["findings"] == [] and stopped["followups"] == []

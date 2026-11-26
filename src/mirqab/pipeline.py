@@ -1,6 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
-from mirqab import collect, fmt
+from mirqab import collect, fmt, hide_check
 from mirqab import followups as F
 from mirqab import hypothetical as H
 from mirqab.analyze import indexes as hygiene_rules
@@ -161,6 +161,9 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
           off_note=H.OFF_RUN if hypothetical is False else H.OFF_CONFIG)
     review.hygiene = hygiene_rules.build_hygiene(index_list, table_list, fk_list, settings,
                                                  review.generated_at, info.has_last_idx_scan, referenced)
+    active = [s for s in scope.statements if (s.rolname, s.queryid) not in scope.inactive]
+    hide_check.run(review, source, info, active, {t.relid: t for t in table_list}, indexes_by_table, column_types)
+    H.suggest(review, info)
     writes = F.write_statements(scope.statements, scope.inactive)
     indexes = F.stored_indexes(index_list)
     previous = pick_previous_review(store.reviews(snap.source_key), period.start, review.generated_at,

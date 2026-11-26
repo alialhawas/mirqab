@@ -445,7 +445,12 @@
         "bytes": 325058560,
         "scans": 0,
         "last_scan": null,
-        "table_writes": 2400000
+        "table_writes": 2400000,
+        "hide_check": {
+          "status": "not_used",
+          "reason": "not used by the busiest statements on orders",
+          "statements": []
+        }
       },
       {
         "index": "events_payload_idx",
@@ -454,7 +459,12 @@
         "bytes": 41943040,
         "scans": 3,
         "last_scan": "2026-08-24T08:00:00Z",
-        "table_writes": 12000000
+        "table_writes": 12000000,
+        "hide_check": {
+          "status": "not_used",
+          "reason": "no reviewed statement reads events",
+          "statements": []
+        }
       }
     ],
     "duplicates": [
@@ -464,7 +474,24 @@
         "schema": "public",
         "bytes": 83886080,
         "scans": 100,
-        "covered_by": "IX_CheckoutSessions_UserId_ConnectedAt"
+        "covered_by": "IX_CheckoutSessions_UserId_ConnectedAt",
+        "hide_check": {
+          "status": "safe_to_drop",
+          "reason": null,
+          "statements": [
+            {
+              "queryid": "108",
+              "rolname": "app",
+              "label": "SELECT on CheckoutSessions",
+              "outcome": "switches",
+              "uses_after": "IX_CheckoutSessions_UserId_ConnectedAt",
+              "node_after": "Index Scan",
+              "cost_before": 12.46,
+              "cost_after": 12.88,
+              "reason": null
+            }
+          ]
+        }
       }
     ],
     "invalid": [
@@ -514,7 +541,8 @@
     "installed_version": "1.4.5",
     "available_version": "1.4.5",
     "used": true,
-    "note": null
+    "note": null,
+    "suggestion": null
   },
   "llm": {
     "model": "fixture-model",

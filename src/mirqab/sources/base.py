@@ -17,7 +17,7 @@ ALLOWED_FIRST_KEYWORDS = {"SELECT", "WITH", "EXPLAIN", "SHOW"}
 _DATA_MODIFYING = re.compile(r"\b(INSERT|UPDATE|DELETE|MERGE|TRUNCATE|INTO|COPY)\b", re.IGNORECASE)
 _LOCKING = re.compile(r"\bFOR\s+(NO\s+KEY\s+UPDATE|UPDATE|KEY\s+SHARE|SHARE)\b", re.IGNORECASE)
 # Functions that change state even inside a read-only transaction. hypopg's functions change the session's
-# hypothetical indexes; Mirqab sends only the three statements `mirqab.hypothetical` builds, via
+# hypothetical and hidden indexes; Mirqab sends only the five statements `mirqab.hypothetical` builds, via
 # `Source.query_hypothetical`.
 _SIDE_EFFECT_FUNCTIONS = re.compile(
     r'(?<![\w$])"?(pg_stat_statements_reset|pg_stat_reset\w*|pg_terminate_backend|pg_cancel_backend|pg_reload_conf'
@@ -65,7 +65,7 @@ class Source(ABC):
         return self._execute(sql)
 
     def query_hypothetical(self, sql: str) -> list[dict]:
-        """Run one of the three hypopg statements `mirqab.hypothetical` builds; anything else is refused."""
+        """Run one of the five hypopg statements `mirqab.hypothetical` builds; anything else is refused."""
         from mirqab.hypothetical import check_statement
 
         check_statement(sql)

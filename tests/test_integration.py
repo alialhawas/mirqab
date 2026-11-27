@@ -140,6 +140,12 @@ def test_pipeline_against_real_postgres(postgres, tmp_path):
     assert finding.diagnosis == "index_then_filter", finding.explanation
     assert 'ON "CheckoutSessions" ("ConnectionId") WHERE "DisconnectedAt" IS NULL' in finding.candidate_index
     assert finding.consequences is not None
+    disconnected = finding.facts.column("CheckoutSessions", "DisconnectedAt")
+    assert disconnected is not None and 0 < disconnected.null_frac < 0.05 and disconnected.avg_width == 8
+    p = finding.index_projection
+    assert p is not None and p.basis == "production statistics only" and 0 < p.share_saved_pct <= finding.share_pct
+    assert p.rows_estimate_after < 10 and p.blocks_per_call_after < finding.statement.blocks_per_call
+    assert "Expected on production: saves ~" in markdown
     unused = [u.index.name for u in review.hygiene.unused]
     assert "IX_CheckoutSessions_DeviceInfo" in unused
     assert "IX_CheckoutSessions_ConnectionId" not in unused

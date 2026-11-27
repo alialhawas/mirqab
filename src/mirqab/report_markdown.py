@@ -2,6 +2,7 @@ from pathlib import Path
 
 from mirqab import fmt
 from mirqab import hypothetical as H
+from mirqab import projection as P
 from mirqab.analyze.indexes import UNUSED_CAUTION
 from mirqab.analyze.statements import SLOW_STATEMENT_MS
 from mirqab.followups import FOLLOWUP_MIN_DAYS, REVERT_PR_NOTE, judge
@@ -50,6 +51,8 @@ from mirqab.models import (
     HypotheticalResult,
     Measurement,
     PlanSummary,
+    Projection,
+    ProjectionTotal,
     Review,
     StatisticsCandidate,
     StatisticsTrial,
@@ -256,10 +259,85 @@ def suggestion_lines(summary: HypopgSummary | None) -> list[str]:
 
 
 def summary_reason(f: Finding) -> str:
-    """The finding's sentence in the summaries, with the production planner's and the trial's clauses."""
+    """The finding's sentence in the summaries, with the production planner's, the trial's and the projection's
+    clauses."""
     clauses = [hypothetical_clause(f.hypothetical), trial_clause(f.trial) if f.trial is not None else "",
-               statistics_clause(f.statistics)]
+               statistics_clause(f.statistics), projection_clause(f)]
     return " ".join([f.reason, *(c for c in clauses if c)])
+
+
+EXPECTED_LABEL = "Expected on production"
+
+
+def _daily(hours: float) -> str:
+    return f"~{fmt.hours(hours)}/day"
+
+
+def _estimate_change(p: Projection) -> str:
+    return (f"With these statistics the production planner would estimate ~{fmt.count(p.rows_estimate_after, 'row')} "
+            f"instead of {fmt.num(p.rows_estimate_before)}.")
+
+
+def projection_sentence(p: Projection) -> str:
+    """What one suggestion is expected to save on production, with the evidence it rests on."""
+    saved = f"{fmt.pct(p.share_saved_pct)} of database time ({_daily(p.hours_per_day_saved)})"
+    basis = f"basis: {p.basis}"
+    parts: list[str]
+    if p.kind == P.PROJECTION_OPTION:
+        parts = [f"up to {saved}: the statement's whole share."]
+    elif p.kind == P.PROJECTION_STATISTICS:
+        if p.ceiling and p.rows_estimate_after is not None:
+            parts = [f"up to {saved}, the statement's share; {P.CONFIRMED_LATER} · {basis}.", _estimate_change(p)]
+        elif p.ceiling:
+            parts = [f"up to {saved}: the statement's whole share · {basis}."]
+        else:
+            parts = [f"saves nothing · {basis}.", _estimate_change(p)]
+    elif p.share_saved_pct <= 0 and p.blocks_per_call_after is None:
+        parts = [f"saves nothing · {basis}."]
+    else:
+        blocks = ""
+        if p.blocks_per_call_before is not None and p.blocks_per_call_after is not None:
+            blocks = f" · blocks per call {fmt.num(p.blocks_per_call_before)} → ~{fmt.num(p.blocks_per_call_after)}"
+        lead = "saves" if p.counted else "not counted. If production used it:"
+        parts = [f"{lead} ~{saved}{blocks} · {basis}."]
+    return " ".join([*parts, p.reason] if p.reason else parts)
+
+
+def projection_line(p: Projection | None) -> str:
+    return f"{EXPECTED_LABEL}: {projection_sentence(p)}" if p is not None else ""
+
+
+def projection_clause(f: Finding) -> str:
+    estimate, ceiling = P.best(f)
+    if estimate is not None and estimate.share_saved_pct > 0:
+        low = " (low confidence)" if estimate.confidence == P.CONFIDENCE_LOW else ""
+        return f"Expected ~{fmt.pct(estimate.share_saved_pct)} saved{low}."
+    clauses = [P.NOT_COUNTED_CLAUSE] if P.not_counted(f) else []
+    if ceiling is not None and ceiling.share_saved_pct > 0:
+        clauses.append(f"Expected up to {fmt.pct(ceiling.share_saved_pct)} saved.")
+    elif estimate is not None:
+        clauses.append("Not expected to save time.")
+    return " ".join(clauses)
+
+
+def projection_total_text(t: ProjectionTotal | None, short: bool = False) -> str:
+    if t is None:
+        return ""
+    if short:
+        text = f"Expected if all are applied: ~{fmt.pct(t.share_saved_pct)}" if t.estimated else ""
+        if t.ceilings:
+            more = f"up to {fmt.pct(t.ceiling_share_pct)}{' more' if text else ''} from options Mirqab cannot test"
+            text = f"{text}, {more}" if text else f"Expected: {more}"
+        return text + "." if text else ""
+    parts = []
+    if t.estimated:
+        parts.append(f"Expected if every suggestion is applied: ~{fmt.pct(t.share_saved_pct)} of database time "
+                     f"({_daily(t.hours_per_day_saved)}).")
+    if t.ceilings:
+        further = "a further " if t.estimated else ""
+        parts.append("Suggestions Mirqab cannot estimate (code or schema changes, new statistics) could save up to "
+                     f"{further}{fmt.pct(t.ceiling_share_pct)} ({_daily(t.ceiling_hours_per_day)}).")
+    return " ".join(parts)
 
 
 STATISTICS_LABEL = "Suggested statistics"
@@ -747,6 +825,8 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
                    f"(time of the reviewed roles: {fmt.hours(review.scope_total_ms / 3_600_000)}).")
     else:
         out.append("No statement passed the thresholds.")
+    if review.findings and (total := projection_total_text(review.projection)):
+        out += ["", total]
     out.append("")
     for f in review.findings:
         out.append(f"{f.rank}. **{f.label}** — {fmt.pct(f.share_pct)} of database time — {summary_reason(f)}")
@@ -773,6 +853,8 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
         if f.plan_shape:
             out.append(f"- Plan nodes: {' → '.join(f.plan_shape)}")
         out += ["", f.explanation, ""]
+        if line := projection_line(f.option_projection):
+            out += [line, ""]
         if f.candidate_index:
             out += [f"Suggested index ({CANDIDATE_LABEL}):", "", "```sql", f.candidate_index, "```", ""]
         if line := hypothetical_line(f.hypothetical):
@@ -781,6 +863,8 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
             out += [f"{trial_title(f.trial)}:", ""]
             out += [f"- {label}: {text}" if label else f"- {text}" for label, text in trial_bullets(f.trial)]
             out.append("")
+        if line := projection_line(f.index_projection):
+            out += [line, ""]
         if (c := f.statistics) is not None:
             out += [f"{STATISTICS_LABEL} ({CANDIDATE_LABEL}):", "", "```sql", c.sql, "```", "",
                     f"Consequences: {statistics_consequences(c)}", ""]
@@ -789,6 +873,8 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
                 out += [f"- {label}: {text}" if label else f"- {text}"
                         for label, text in statistics_trial_bullets(c, c.trial)]
                 out.append("")
+            if line := projection_line(c.projection):
+                out += [line, ""]
         if f.consequences:
             out += ["Consequences:", ""] + [f"- {line}" if not line.startswith("  ") else line
                                             for line in consequences_lines(f.consequences)] + [""]

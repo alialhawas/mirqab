@@ -573,6 +573,58 @@ class ReviewParsingTest {
     }
 
     @Test
+    void readsTheProjections() {
+        Review review = review();
+        ProjectionTotal total = review.projection();
+        assertEquals(19.544, total.shareSavedPct());
+        assertEquals(15.851, total.ceilingSharePct());
+        assertEquals(2, total.findingsEstimated());
+        assertEquals(2, total.findingsWithCeiling());
+        assertTrue(total.sentence().startsWith("Expected if every suggestion is applied: ~20% of database time"));
+
+        Projection refused = review.findings().get(0).indexProjection();
+        assertEquals(ProjectionKind.INDEX, refused.kind());
+        assertEquals(0.0, refused.shareSavedPct());
+        assertEquals("production planner", refused.basis());
+        assertNull(refused.blocksPerCallAfter());
+
+        Projection index = review.findings().get(1).indexProjection();
+        assertEquals("production planner + staging calibration", index.basis());
+        assertEquals(ProjectionConfidence.NORMAL, index.confidence());
+        assertFalse(index.ceiling());
+        assertEquals(25000.0, index.blocksPerCallBefore());
+        assertEquals(47.0, index.blocksPerCallAfter());
+        assertEquals(1.1, index.blocksPerRow());
+        assertEquals(40.0, index.rowsEstimateAfter());
+        assertNull(index.reason());
+        assertTrue(index.counted());
+        assertNull(review.findings().get(1).option());
+
+        FindingOption option = review.findings().get(2).option();
+        assertEquals("Reduce the number of calls: cache the result, poll less often, or batch.", option.text());
+        assertEquals(ProjectionKind.OPTION, option.projection().kind());
+        assertTrue(option.projection().ceiling());
+        assertEquals("statement share", option.projection().basis());
+        assertNull(review.findings().get(2).indexProjection());
+
+        Review statistics = MirqabClient.parse(Fixtures.text("review-statistics.json"));
+        Projection projected = statistics.findings().get(0).statistics().projection();
+        assertEquals(ProjectionKind.STATISTICS, projected.kind());
+        assertEquals(2.0, projected.rowsEstimateBefore());
+        assertEquals(18.75, projected.rowsEstimateAfter());
+        assertEquals("staging dependencies + production statistics", projected.basis());
+        List<Dependency> dependencies = statistics.findings().get(1).statistics().trial().dependencies();
+        assertEquals(List.of(new Dependency(List.of("RegionId"), "StoreId", 1.0)), dependencies);
+        assertEquals(ProjectionConfidence.LOW, statistics.findings().get(1).indexProjection().confidence());
+        assertFalse(statistics.findings().get(1).indexProjection().counted());
+        assertTrue(statistics.findings().get(1).indexProjection().sentence()
+                .startsWith("not counted. If production used it: ~33%"));
+        assertEquals(0, statistics.projection().findingsEstimated());
+
+        assertNull(MirqabClient.parse(Fixtures.text("review-stopped.json")).projection());
+    }
+
+    @Test
     void readsTheIndexUsageWindow() {
         UsageWindow reset = MirqabClient.parse(Fixtures.text("review-statistics.json")).hygiene().usageWindow();
         assertEquals(UsageWindowKind.SINCE_RESET, reset.kind());
@@ -586,24 +638,40 @@ class ReviewParsingTest {
     void readsDocumentsWithoutTheStatisticsFieldsAndUnknownValues() {
         ObjectNode older = Fixtures.tree("review-statistics.json");
         for (JsonNode finding : older.get("findings")) {
-            ((ObjectNode) finding).remove("statistics");
+            ((ObjectNode) finding).remove(List.of("statistics", "index_projection", "option"));
         }
+        older.remove("projection");
         ((ObjectNode) older.get("hygiene")).remove("usage_window");
         ((ObjectNode) older.get("trial")).remove(List.of("statistics", "statistics_tested"));
 
         Review review = MirqabClient.parse(older.toString());
 
         assertNull(review.findings().get(0).statistics());
+        assertNull(review.findings().get(1).indexProjection());
+        assertNull(review.findings().get(0).option());
+        assertNull(review.projection());
         assertNull(review.hygiene().usageWindow());
         assertEquals(0, review.trial().statistics());
 
+        ObjectNode olderTrial = Fixtures.tree("review-statistics.json");
+        ObjectNode olderStatistics = (ObjectNode) olderTrial.get("findings").get(0).get("statistics");
+        olderStatistics.remove("projection");
+        ((ObjectNode) olderStatistics.get("trial")).remove("dependencies");
+        Statistics withoutProjection = MirqabClient.parse(olderTrial.toString()).findings().get(0).statistics();
+        assertNull(withoutProjection.projection());
+        assertEquals(List.of(), withoutProjection.trial().dependencies());
+
         ObjectNode newer = Fixtures.tree("review-statistics.json");
         ((ObjectNode) newer.get("findings").get(0).get("statistics").get("trial")).put("status", "something_new");
+        ((ObjectNode) newer.get("findings").get(0).get("statistics").get("projection")).put("kind", "something_new");
+        ((ObjectNode) newer.get("findings").get(1).get("index_projection")).put("confidence", "something_new");
         ((ObjectNode) newer.get("hygiene").get("usage_window")).put("kind", "something_new");
 
         review = MirqabClient.parse(newer.toString());
 
         assertEquals(StatisticsTrialStatus.UNKNOWN, review.findings().get(0).statistics().trial().status());
+        assertEquals(ProjectionKind.UNKNOWN, review.findings().get(0).statistics().projection().kind());
+        assertEquals(ProjectionConfidence.UNKNOWN, review.findings().get(1).indexProjection().confidence());
 
         ObjectNode notReproduced = Fixtures.tree("review-statistics.json");
         ((ObjectNode) notReproduced.get("findings").get(1).get("statistics").get("trial")).put("status", "not_reproduced");

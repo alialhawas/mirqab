@@ -156,6 +156,39 @@ def index_conditions(node: PlanNode) -> list[str]:
     return conds
 
 
+def estimated_loops(node: PlanNode) -> float:
+    """How often the planner expects `node` to run per execution: the outer side's rows of every nested loop it is on
+    the inner side of, multiplied."""
+    loops, cur = 1.0, node
+    while cur.parent is not None:
+        parent = cur.parent
+        if parent.type == "Nested Loop" and cur.relationship == "Inner":
+            outer = next((c for c in main_children(parent) if c.relationship == "Outer"), None)
+            if outer is not None:
+                loops *= max(1.0, float(outer.data.get("Plan Rows") or 1))
+        cur = parent
+    return loops
+
+
+_LIMIT_PASS_THROUGH = {"Result", "Gather", "Gather Merge", "Subquery Scan"}
+
+
+def limit_cap(node: PlanNode) -> float | None:
+    """The rows of a LIMIT that stops `node` early: one right above it, with only pass-through nodes between. A
+    Bitmap Index Scan builds its whole bitmap first, so no LIMIT stops it."""
+    if node.type == "Bitmap Index Scan":
+        return None
+    cur = node.parent
+    while cur is not None:
+        if cur.type == "Limit":
+            rows = float(cur.data.get("Plan Rows") or 0)
+            return rows if rows > 0 else None
+        if cur.type not in _LIMIT_PASS_THROUGH:
+            return None
+        cur = cur.parent
+    return None
+
+
 def index_names(node: PlanNode) -> list[str]:
     return [n.data["Index Name"] for n in node.walk() if n.data.get("Index Name")]
 
@@ -174,6 +207,7 @@ class Condition:
     range_columns: list[str] = field(default_factory=list)
     constant_terms: list[str] = field(default_factory=list)
     constant_columns: list[str] = field(default_factory=list)
+    range_bounds: dict[str, int] = field(default_factory=dict)
 
 
 def _parse_condition(text: str):
@@ -334,9 +368,11 @@ def _classify_term(part: exp.Expression, own: set[str], cond: Condition) -> None
             name = _own_column(side, own)
             if name is not None and _own_column(other, own) is None:
                 _add(cond.range_columns, name)
+                cond.range_bounds[name] = cond.range_bounds.get(name, 0) + 1
                 return
     if isinstance(node, exp.Between) and (name := _own_column(node.this, own)) is not None:
         _add(cond.range_columns, name)
+        cond.range_bounds[name] = cond.range_bounds.get(name, 0) + 2
 
 
 _QUALIFIED = re.compile(r'(?<![\w"])("(?:[^"]|"")+"|[A-Za-z_]\w*)\.(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)')
@@ -389,6 +425,7 @@ class CandidateShape:
     predicate: str | None
     range_column: str | None = None
     predicate_columns: list[str] = field(default_factory=list)
+    range_two_sided: bool = False
 
 
 def candidate_shape(*conds: Condition, extra_terms: tuple[str, ...] = ()) -> CandidateShape | None:
@@ -420,7 +457,8 @@ def candidate_shape(*conds: Condition, extra_terms: tuple[str, ...] = ()) -> Can
     if not columns:
         return None
     predicate = " AND ".join(sorted(terms)) if terms else None
-    return CandidateShape(columns, predicate, range_column, predicate_columns)
+    bounds = sum(cond.range_bounds.get(range_column, 0) for cond in conds) if range_column else 0
+    return CandidateShape(columns, predicate, range_column, predicate_columns, bounds >= 2)
 
 
 def candidate_index_sql(table: str, columns: list[str], predicate: str | None = None,

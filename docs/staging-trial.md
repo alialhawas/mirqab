@@ -60,7 +60,8 @@ One finding at a time, never two trial indexes at once:
 4. Before: the plan (`EXPLAIN (GENERIC_PLAN)` on PostgreSQL 16+, placeholder values below 16), then
    `EXPLAIN (ANALYZE, BUFFERS)` of the `SELECT` in a `READ ONLY` transaction.
 5. The trial index is built with `CREATE INDEX CONCURRENTLY` under `build_timeout_s`.
-6. After: the same plan and measurement.
+6. After: the same plan and measurement. The rows the index's node read (`Actual Rows` × `Actual Loops` of the last
+   run) calibrate the [production projection](how-it-works.md#production-projection).
 7. The index is dropped, whatever happened.
 
 A trial failure never fails the review; the finding then says "could not test" and why.
@@ -119,8 +120,21 @@ finding's candidate index (if any), one at a time:
    runs). Mirqab records the driving scan's estimated rows (`Plan Rows`) and actual rows per loop.
 2. `CREATE STATISTICS "<schema>"."mirqab_trial_<8 hex>" (dependencies) ON … FROM "<schema>"."<table>"`, then
    `ANALYZE "<schema>"."<table>"`.
-3. The statement is measured again the same way.
-4. Always, in a `finally` block: `DROP STATISTICS IF EXISTS` and `ANALYZE` of the table again, so its planner
+3. A `SELECT` reads the dependency degrees `ANALYZE` measured, and each column's distinct values on the trial
+   database, for the [production projection](how-it-works.md#production-projection):
+
+   ```sql
+   SELECT e.dependencies::text, <attnum → column name>, <n_distinct per column>
+     FROM pg_statistic_ext s
+     JOIN pg_namespace n ON n.oid = s.stxnamespace
+     JOIN pg_stats_ext e ON e.statistics_schemaname = n.nspname AND e.statistics_name = s.stxname
+    WHERE n.nspname = '<schema>' AND s.stxname = 'mirqab_trial_<8 hex>'
+   ```
+
+   Both the format of PostgreSQL 12 to 18 (`{"1 => 2": 1.000000}`) and the JSON list of later releases are read. If
+   the read fails, the trial goes on without it.
+4. The statement is measured again the same way.
+5. Always, in a `finally` block: `DROP STATISTICS IF EXISTS` and `ANALYZE` of the table again, so its planner
    statistics end as they were without the object.
 
 A session starts by dropping any `mirqab_trial_…` statistics object a crashed run left behind. The role needs to own

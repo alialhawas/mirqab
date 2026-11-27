@@ -13,6 +13,15 @@
     "first_run": true
   },
   "covered_share_pct": 90.848,
+  "projection": {
+    "share_saved_pct": 19.544,
+    "hours_per_day_saved": 0.349,
+    "ceiling_share_pct": 15.851,
+    "ceiling_hours_per_day": 0.283,
+    "findings_estimated": 2,
+    "findings_with_ceiling": 2,
+    "sentence": "Expected if every suggestion is applied: ~20% of database time (~21 min/day). Suggestions Mirqab cannot estimate (code or schema changes, new statistics) could save up to a further 16% (~17 min/day)."
+  },
   "notes": [
     "first run: figures cover 14 days since the statistics were last reset (2026-11-08, from pg_stat_statements_info.stats_reset)",
     "1 statement entries show <insufficient privilege>: the reader role needs pg_read_all_stats (or pg_monitor) to see other roles' query text.",
@@ -100,7 +109,24 @@
         "existing_index_used": true,
         "missing_samples": [],
         "unanalyzed_tables": []
-      }
+      },
+      "index_projection": {
+        "kind": "index",
+        "share_saved_pct": 0.0,
+        "hours_per_day_saved": 0.0,
+        "ceiling": false,
+        "basis": "production planner",
+        "confidence": "normal",
+        "blocks_per_call_before": 507.0,
+        "blocks_per_call_after": null,
+        "blocks_per_row": null,
+        "rows_estimate_before": null,
+        "rows_estimate_after": null,
+        "reason": "It would not use the index.",
+        "counted": true,
+        "sentence": "saves nothing · basis: production planner. It would not use the index."
+      },
+      "option": null
     },
     {
       "rank": 2,
@@ -164,7 +190,24 @@
         "existing_index_used": null,
         "missing_samples": [],
         "unanalyzed_tables": []
-      }
+      },
+      "index_projection": {
+        "kind": "index",
+        "share_saved_pct": 19.544,
+        "hours_per_day_saved": 0.349,
+        "ceiling": false,
+        "basis": "production planner + staging calibration",
+        "confidence": "normal",
+        "blocks_per_call_before": 25000.0,
+        "blocks_per_call_after": 47.0,
+        "blocks_per_row": 1.1,
+        "rows_estimate_before": null,
+        "rows_estimate_after": 40.0,
+        "reason": null,
+        "counted": true,
+        "sentence": "saves ~20% of database time (~21 min/day) · blocks per call 25,000 → ~47 · basis: production planner + staging calibration."
+      },
+      "option": null
     },
     {
       "rank": 3,
@@ -193,7 +236,27 @@
       "statement": "-- GetCurrentUser\nSELECT * FROM \"Users\" AS u WHERE u.\"Id\" = $1 LIMIT 1",
       "explained": null,
       "hypothetical": null,
-      "trial": null
+      "trial": null,
+      "index_projection": null,
+      "option": {
+        "text": "Reduce the number of calls: cache the result, poll less often, or batch.",
+        "projection": {
+          "kind": "option",
+          "share_saved_pct": 8.392,
+          "hours_per_day_saved": 0.15,
+          "ceiling": true,
+          "basis": "statement share",
+          "confidence": "normal",
+          "blocks_per_call_before": null,
+          "blocks_per_call_after": null,
+          "blocks_per_row": null,
+          "rows_estimate_before": null,
+          "rows_estimate_after": null,
+          "reason": "Mirqab cannot apply or test a code change.",
+          "counted": true,
+          "sentence": "up to 8.4% of database time (~9 min/day): the statement's whole share. Mirqab cannot apply or test a code change."
+        }
+      }
     },
     {
       "rank": 4,
@@ -223,7 +286,27 @@
       "statement": "/* route='%2Fapi%2Forders',controller='orders',action='index' */ SELECT o.id, (SELECT count(*) FROM order_items i WHERE i.order_id = o.id), (SELECT sum(i.price) FROM order_items i WHERE i.order_id = o.id), (SELECT max(i.price) FROM order_items i WHERE i.order_id = o.id) FROM orders o WHERE o.customer_id = $1",
       "explained": null,
       "hypothetical": null,
-      "trial": null
+      "trial": null,
+      "index_projection": null,
+      "option": {
+        "text": "Rewrite the query (one join or one subquery); no index needed.",
+        "projection": {
+          "kind": "option",
+          "share_saved_pct": 7.459,
+          "hours_per_day_saved": 0.133,
+          "ceiling": true,
+          "basis": "statement share",
+          "confidence": "normal",
+          "blocks_per_call_before": null,
+          "blocks_per_call_after": null,
+          "blocks_per_row": null,
+          "rows_estimate_before": null,
+          "rows_estimate_after": null,
+          "reason": "Mirqab cannot apply or test a code change.",
+          "counted": true,
+          "sentence": "up to 7.5% of database time (~8 min/day): the statement's whole share. Mirqab cannot apply or test a code change."
+        }
+      }
     },
     {
       "rank": 5,
@@ -252,7 +335,9 @@
       "statement": "SELECT tenant_id, sum(amount) FROM ledger_entries WHERE created_at > $1 GROUP BY tenant_id",
       "explained": null,
       "hypothetical": null,
-      "trial": null
+      "trial": null,
+      "index_projection": null,
+      "option": null
     },
     {
       "rank": 6,
@@ -281,7 +366,9 @@
       "statement": "UPDATE \"Stages\" SET \"LastModificationTime\" = $1 WHERE \"Id\" = $2",
       "explained": null,
       "hypothetical": null,
-      "trial": null
+      "trial": null,
+      "index_projection": null,
+      "option": null
     }
   ],
   "inactive": [

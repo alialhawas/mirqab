@@ -57,6 +57,8 @@ from mirqab.report_markdown import (
     followup_bullets,
     followup_intro,
     followup_sentence,
+    projection_clause,
+    projection_total_text,
     render_markdown,
     reset_note,
     result_text,
@@ -515,7 +517,10 @@ def test_slack_summary_block_is_short_and_ordered(history):
     assert block[-1] == f"• +{len(history.followups) - len(block) + 1}{MORE_IN_THREAD}"
     suggestion = H.slack_suggestion(history.hypopg)
     assert suggestion in summary.splitlines()
-    assert len(summary) - len(suggestion) - 1 <= SUMMARY_TARGET + 100
+    projected = ["\n" + projection_total_text(history.projection, short=True)]
+    projected += [" " + clause for f in history.findings if (clause := projection_clause(f))]
+    assert all(p in summary for p in projected)
+    assert len(summary) - len(suggestion) - 1 - sum(map(len, projected)) <= SUMMARY_TARGET + 100
     assert summary.index("*Since the last review*") > summary.index("*7. ")
     assert summary.index("*Since the last review*") < summary.index("Indexes:")
     for banned in ("fix", "Fix", "!", "DROP INDEX", "https://"):

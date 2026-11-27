@@ -36,6 +36,8 @@ import java.util.List;
  * @param slack what happened when the review was posted to Slack
  * @param reportPath the Markdown report the run wrote, relative to the engine's working directory
  *     unless an absolute path was requested; {@code null} when none was written
+ * @param projection the expected saving if every suggestion is applied, or {@code null} (a stopped review, or a
+ *     document of an older engine)
  */
 public record Review(
         int schema,
@@ -60,7 +62,8 @@ public record Review(
         LlmInfo llm,
         TrialSummary trial,
         SlackDelivery slack,
-        String reportPath) {
+        String reportPath,
+        ProjectionTotal projection) {
 
     /** Copies the lists so the review cannot be changed. */
     public Review {

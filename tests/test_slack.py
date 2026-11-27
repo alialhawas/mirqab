@@ -7,7 +7,7 @@ from fakes import demo_source
 
 from mirqab.config import Config
 from mirqab.pipeline import build_review
-from mirqab.report_markdown import render_markdown
+from mirqab.report_markdown import projection_clause, projection_total_text, render_markdown
 from mirqab.report_slack import SLACK_LIMIT, SlackReport, esc, render_slack, split_message
 from mirqab.slack import BotTransport, SlackError, WebhookTransport
 from mirqab.state import StateStore
@@ -43,18 +43,25 @@ def test_summary_is_short_and_numbered(review):
     assert lines[0] == "*Mirqab review: shop* · 14 days to 2026-11-22"
     assert lines[1] == (f"{len(review.findings)} findings cover 98% of database time. "
                         "First run: totals since the statistics reset.")
+    assert lines[2] == projection_total_text(review.projection, short=True)
+    assert lines[2].startswith("Expected if all are applied: ~")
     numbered = [i for i, line in enumerate(lines) if re.match(r"\*\d+\. ", line)]
     assert len(numbered) == len(review.findings)
-    assert numbered == list(range(3, 3 + 2 * len(review.findings), 2))
+    assert numbered == list(range(4, 4 + 2 * len(review.findings), 2))
+    clauses = []
     for i, f in zip(numbered, review.findings, strict=True):
         assert re.fullmatch(r"\*\d+\. .+ · \d[\d.]*%\*", lines[i])
-        assert lines[i + 1] == f.reason and lines[i + 1][0].isupper() and lines[i + 1].endswith(".")
+        clause = projection_clause(f)
+        assert lines[i + 1] == " ".join(filter(None, [f.reason, clause]))
+        assert lines[i + 1][0].isupper() and lines[i + 1].endswith(".")
+        clauses.append(clause)
     assert "*1. UPDATE on CheckoutSessions · 46%*\nIndex scan reads 507 blocks per call to return 1 row." in summary
     assert lines[-3:] == ["Indexes: 2 unused (350.0 MB) · 1 duplicate · 1 invalid · 1 foreign key without an index.",
                           "Suggested: install hypopg so the next review can check candidate and drop-candidate "
                           "indexes with the production planner. Details in the thread.",
                           "_Full detail in the thread._"]
-    assert len(summary) - len(lines[-2]) - 1 < 1000
+    projected = len(lines[2]) + 1 + sum(len(c) + 1 for c in clauses if c)
+    assert len(summary) - len(lines[-2]) - 1 - projected < 1000
     for banned in ("!", "fix", "Fix", "|", "#", "\n "):
         assert banned not in summary
     assert report.thread_messages()[0] == summary

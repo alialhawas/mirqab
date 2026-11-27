@@ -35,6 +35,10 @@ import java.util.List;
  * @param trial the staging trial result for {@link #candidateIndex()}, or {@code null} when not tried
  * @param statistics a {@code CREATE STATISTICS} candidate for the driving scan's columns, or {@code null} (also in
  *     documents of older engines)
+ * @param indexProjection what {@link #candidateIndex()} is expected to save on production, or {@code null} (also in
+ *     documents of older engines)
+ * @param option a suggestion that needs a code or schema change, with its ceiling, or {@code null} (also in
+ *     documents of older engines)
  */
 public record Finding(
         int rank,
@@ -61,7 +65,9 @@ public record Finding(
         Explanation explained,
         Hypothetical hypothetical,
         Trial trial,
-        Statistics statistics) {
+        Statistics statistics,
+        Projection indexProjection,
+        FindingOption option) {
 
     /** Copies the lists so they cannot be changed. */
     public Finding {

@@ -20,7 +20,7 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 from sqlglot import exp
 
-from mirqab import collect, fmt
+from mirqab import collect, fmt, projection
 from mirqab.analyze.indexmatch import normalize_predicate, same_shape, split_candidate, split_statistics
 from mirqab.analyze.indexmatch import unwrap as _unwrap
 from mirqab.analyze.params import ParamUse, apply_values, equality_uses, param_uses, substitute_params
@@ -48,6 +48,7 @@ from mirqab.models import (
     TRIAL_NOT_USED,
     TRIAL_SMALL_GAIN,
     TRIAL_UNTESTED,
+    Dependency,
     Finding,
     Measurement,
     PlanSummary,
@@ -179,6 +180,20 @@ SELECT n.nspname AS schema, s.stxname AS name
   FROM pg_statistic_ext s
   JOIN pg_namespace n ON n.oid = s.stxnamespace
  WHERE s.stxname ~ '^mirqab_trial_[0-9a-f]{8}$'"""
+
+DEPENDENCIES_SQL = """/* mirqab:trial_dependencies */
+SELECT e.dependencies::text AS dependencies,
+       (SELECT json_object_agg(a.attnum::text, a.attname::text)::text
+          FROM pg_attribute a
+         WHERE a.attrelid = s.stxrelid AND a.attnum = ANY (s.stxkeys::int2[])) AS columns,
+       (SELECT json_object_agg(st.attname::text, st.n_distinct)::text
+          FROM pg_stats st
+         WHERE st.schemaname = e.schemaname AND st.tablename = e.tablename
+           AND st.attname = ANY (e.attnames) AND NOT st.inherited) AS n_distinct
+  FROM pg_statistic_ext s
+  JOIN pg_namespace n ON n.oid = s.stxnamespace
+  JOIN pg_stats_ext e ON e.statistics_schemaname = n.nspname AND e.statistics_name = s.stxname
+ WHERE n.nspname = {schema} AND s.stxname = {name}"""
 
 LOCK_SQL = "SELECT pg_try_advisory_lock(hashtext('mirqab_trial')) AS locked"
 
@@ -945,6 +960,23 @@ def measure(db: TrialDatabase, select_sql: str, runs: int, watched: str | None =
     return measurement, used
 
 
+def measure_index(db: TrialDatabase, select_sql: str, runs: int,
+                  watched: str) -> tuple[Measurement, bool, float | None, float | None]:
+    """`measure`, plus the rows read through the watched index per call and its loops, from the last run."""
+    measurement, outputs = measure_plans(db, select_sql, runs)
+    if not outputs:
+        return measurement, False, None, None
+    root = build_tree(outputs[-1]["Plan"])
+    node = next((n for n in root.walk() if n.data.get("Index Name") == watched), None)
+    if node is None:
+        return measurement, False, None, None
+    rows, loops = node.data.get("Actual Rows"), node.data.get("Actual Loops")
+    if rows is None:
+        return measurement, True, None, None
+    loops = float(loops or 1)
+    return measurement, True, float(rows) * loops, loops
+
+
 def measure_plans(db: TrialDatabase, select_sql: str, runs: int) -> tuple[Measurement, list[dict]]:
     """Median blocks and time of `runs` EXPLAIN (ANALYZE, BUFFERS) after one warm-up, and their plans."""
     runs = max(1, runs)
@@ -1038,7 +1070,8 @@ def trial_finding(db: TrialDatabase, f: Finding, check: TrialCheck) -> TrialResu
                                            rename=False)
         result.existing_used = result.plan_after.uses_trial_index
         if measured_sql is not None:
-            result.measured_after, used = measure(db, measured_sql, db.settings.runs, existing)
+            result.measured_after, used, result.index_rows, result.index_loops = measure_index(
+                db, measured_sql, db.settings.runs, existing)
             if not result.measured_after.timed_out:
                 result.existing_used = used
         return result
@@ -1054,7 +1087,8 @@ def trial_finding(db: TrialDatabase, f: Finding, check: TrialCheck) -> TrialResu
         result.plan_after = summarize_plan(db.explain(plan_sql, generic=generic), candidate.table, name)
         used = result.plan_after.uses_trial_index
         if measured_sql is not None:
-            result.measured_after, used = measure(db, measured_sql, db.settings.runs, name)
+            result.measured_after, used, result.index_rows, result.index_loops = measure_index(
+                db, measured_sql, db.settings.runs, name)
             if result.measured_after.timed_out:
                 used = result.plan_after.uses_trial_index
     finally:
@@ -1171,6 +1205,7 @@ def trial_statistics(db: TrialDatabase, f: Finding, check: TrialCheck) -> Statis
     created = None
     try:
         created = db.create_trial_statistics(f.statistics.sql)
+        result.dependencies, result.staging_distinct = read_dependencies(db, *created, result.trial_rows)
         result.measured_after, after = measure_plans(db, measured_sql, db.settings.runs)
     finally:
         if created is not None:
@@ -1189,6 +1224,59 @@ def trial_statistics(db: TrialDatabase, f: Finding, check: TrialCheck) -> Statis
     return result
 
 
+_OLD_DEPENDENCY = re.compile(r'"(-?\d+(?:, -?\d+)*) => (-?\d+)": ([0-9.eE+-]+)')
+
+
+def parse_dependencies(text: str | None, names: dict[str, str]) -> list[Dependency]:
+    """pg_dependencies as text, in the format of PostgreSQL 12 to 18 (`{"1 => 2": 1.000000}`) or the JSON list of
+    later releases (`[{"attributes": [1], "dependency": 2, "degree": 1.0}]`). Attribute numbers become column names;
+    a dependency on an expression (a negative number) is left out."""
+    if not text:
+        return []
+    found: list[tuple[list[str], str, float]] = []
+    stripped = text.strip()
+    if stripped.startswith("["):
+        try:
+            items = json.loads(stripped)
+        except ValueError:
+            return []
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict) and {"attributes", "dependency", "degree"} <= set(item):
+                found.append(([str(a) for a in item["attributes"]], str(item["dependency"]), float(item["degree"])))
+    else:
+        for m in _OLD_DEPENDENCY.finditer(stripped):
+            found.append(([a.strip() for a in m.group(1).split(",")], m.group(2), float(m.group(3))))
+    out = []
+    for determinants, dependent, degree in found:
+        if all(a in names for a in [*determinants, dependent]):
+            out.append(Dependency([names[a] for a in determinants], names[dependent], degree))
+    return out
+
+
+def read_dependencies(db: TrialDatabase, schema: str, name: str,
+                      trial_rows: float | None) -> tuple[list[Dependency], dict[str, float]]:
+    """The dependency degrees ANALYZE measured for the trial statistics object, and each column's distinct values on
+    the trial database. Empty when they cannot be read; the trial goes on without them."""
+    try:
+        rows = db.query(sql.SQL(DEPENDENCIES_SQL).format(schema=sql.Literal(schema), name=sql.Literal(name)))
+    except (TrialError, SourceError, UnsafeQueryError):
+        return [], {}
+    row = next((r for r in rows if r.get("dependencies")), None)
+    if row is None:
+        return [], {}
+    names = {str(k): str(v) for k, v in json.loads(row.get("columns") or "{}").items()}
+    distinct = {}
+    for column, value in json.loads(row.get("n_distinct") or "{}").items():
+        if value is None:
+            continue
+        value = float(value)
+        if value < 0 and trial_rows:
+            value = -value * trial_rows
+        if value > 0:
+            distinct[str(column)] = value
+    return parse_dependencies(str(row["dependencies"]), names), distinct
+
+
 def _untested(f: Finding, reason: str, database: str = "") -> None:
     if f.candidate_index and f.trial is None:
         f.trial = TrialResult(TRIAL_UNTESTED, reason=reason, database=database)
@@ -1197,8 +1285,14 @@ def _untested(f: Finding, reason: str, database: str = "") -> None:
 
 
 def run_trials(review: Review, cfg: Config, source: Source) -> TrialSummary:
-    """Test each finding's candidate index and statistics candidate on the trial database, one at a time. Never
-    raises."""
+    """Test each finding's candidate index and statistics candidate on the trial database, one at a time, then
+    project each suggestion again with what the trial measured. Never raises."""
+    summary = _run_trials(review, cfg, source)
+    projection.apply(review)
+    return summary
+
+
+def _run_trials(review: Review, cfg: Config, source: Source) -> TrialSummary:
     candidates = [f for f in review.findings if f.candidate_index or f.statistics is not None]
     summary = TrialSummary(host=describe_host(cfg.trial_dsn),
                            candidates=sum(1 for f in candidates if f.candidate_index),

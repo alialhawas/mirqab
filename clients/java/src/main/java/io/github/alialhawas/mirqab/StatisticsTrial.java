@@ -24,6 +24,8 @@ import java.util.List;
  * @param trialRows the table's estimated rows on the trial database
  * @param productionRows the table's estimated rows on the reviewed database
  * @param missingSamples the placeholder numbers ({@code $n}) for which no sample value was found
+ * @param dependencies the functional dependencies {@code ANALYZE} measured on the trial database (empty in documents
+ *     of older engines)
  */
 public record StatisticsTrial(
         StatisticsTrialStatus status,
@@ -42,10 +44,12 @@ public record StatisticsTrial(
         boolean timedOutAfter,
         Long trialRows,
         Long productionRows,
-        List<Integer> missingSamples) {
+        List<Integer> missingSamples,
+        List<Dependency> dependencies) {
 
-    /** Copies the list so it cannot be changed. */
+    /** Copies the lists so they cannot be changed. */
     public StatisticsTrial {
         missingSamples = Lists.copy(missingSamples);
+        dependencies = Lists.copy(dependencies);
     }
 }

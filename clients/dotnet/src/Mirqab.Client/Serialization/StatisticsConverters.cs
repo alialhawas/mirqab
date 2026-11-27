@@ -66,3 +66,61 @@ internal sealed class UsageWindowKindConverter : JsonConverter<UsageWindowKind>
         });
     }
 }
+
+internal sealed class ProjectionKindConverter : JsonConverter<ProjectionKind>
+{
+    public override ProjectionKind Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.String)
+        {
+            throw new JsonException($"Expected a string for the projection kind, found {reader.TokenType}.");
+        }
+
+        return reader.GetString() switch
+        {
+            "index" => ProjectionKind.Index,
+            "statistics" => ProjectionKind.Statistics,
+            "option" => ProjectionKind.Option,
+            _ => ProjectionKind.Unknown,
+        };
+    }
+
+    public override void Write(Utf8JsonWriter writer, ProjectionKind value, JsonSerializerOptions options)
+    {
+        writer.WriteStringValue(value switch
+        {
+            ProjectionKind.Index => "index",
+            ProjectionKind.Statistics => "statistics",
+            ProjectionKind.Option => "option",
+            _ => "unknown",
+        });
+    }
+}
+
+internal sealed class ProjectionConfidenceConverter : JsonConverter<ProjectionConfidence>
+{
+    public override ProjectionConfidence Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.String)
+        {
+            throw new JsonException($"Expected a string for the projection confidence, found {reader.TokenType}.");
+        }
+
+        return reader.GetString() switch
+        {
+            "normal" => ProjectionConfidence.Normal,
+            "low" => ProjectionConfidence.Low,
+            _ => ProjectionConfidence.Unknown,
+        };
+    }
+
+    public override void Write(Utf8JsonWriter writer, ProjectionConfidence value, JsonSerializerOptions options)
+    {
+        writer.WriteStringValue(value switch
+        {
+            ProjectionConfidence.Normal => "normal",
+            ProjectionConfidence.Low => "low",
+            _ => "unknown",
+        });
+    }
+}

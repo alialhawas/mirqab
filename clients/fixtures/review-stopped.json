@@ -8,6 +8,7 @@
   "stopped": "pg_stat_statements is not installed in this database. Enable it: add pg_stat_statements to shared_preload_libraries (managed services: the parameter group / server flags), restart, then run CREATE EXTENSION pg_stat_statements; in this database.",
   "period": null,
   "covered_share_pct": 0.0,
+  "projection": null,
   "notes": [],
   "roles": {
     "reviewed": [],

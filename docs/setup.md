@@ -171,6 +171,12 @@ trial tested the finding, a short clause follows:
 When the production planner was asked with a [hypothetical index](how-it-works.md#hypothetical-indexes), "Planner:
 would use it." or "Planner: would not use it." comes before the trial clause.
 
+Last comes the [production projection](how-it-works.md#production-projection): "Expected ~20% saved." (with
+"(low confidence)" when the evidence is thin), "Expected up to 8.4% saved." when only a ceiling is known (a code or
+schema change, or new statistics), "Not counted: staging did not use the index." when staging's planner rejected the
+index and the production planner was not asked, or "Not expected to save time." The line under the summary's first line gives the
+total: "Expected if all are applied: ~20%, up to 16% more from options Mirqab cannot test."
+
 ## What is sent to the LLM
 
 The analysis is deterministic. An LLM is optional: when you choose one, it rewrites the findings in

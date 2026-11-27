@@ -103,6 +103,13 @@ rows before and after, `planChanged()`, blocks and time). `Hygiene.usageWindow()
 cover (`UsageWindowKind`). Documents of older engines give `null` for both and 0 for `TrialSummary.statistics()` and
 `statisticsTested()`.
 
+Each suggestion carries what it is expected to save on production, as a `Projection` (`kind()`, `shareSavedPct()`,
+`hoursPerDaySaved()`, `ceiling()`, `basis()`, `confidence()`, blocks per call and rows before and after, `reason()`,
+`counted()`, `sentence()`): `Finding.indexProjection()`, `Statistics.projection()` and `Finding.option()` (a code or schema change,
+with its ceiling). `Review.projection()` is the total if every suggestion is applied, and
+`StatisticsTrial.dependencies()` the dependency degrees the trial measured. Documents of older engines give `null` for
+these and an empty `dependencies()`.
+
 A document from an older 0.4.x engine that does not write these fields still parses: `followups()` is empty,
 `hypopg()` and `Finding.hypothetical()` are `null`, and a follow-up without `notes`, `read_ms_saved_per_day` or
 `write_ms_added_per_day` gets an empty list or `null`.

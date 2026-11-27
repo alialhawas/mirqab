@@ -179,6 +179,9 @@ class ColumnStat:
     null_frac: float | None = None
     n_distinct: float | None = None
     top_freq: float | None = None
+    avg_width: float | None = None
+    common_values: list[str] | None = None
+    common_freqs: list[float] | None = None
 
     def distinct(self, reltuples: float | None = None) -> float | None:
         if self.n_distinct is None or self.n_distinct == 0:
@@ -305,6 +308,8 @@ class TrialResult:
     unanalyzed_tables: list[str] = field(default_factory=list)
     existing_index: str | None = None
     existing_used: bool | None = None
+    index_rows: float | None = None
+    index_loops: float | None = None
 
     @property
     def tested(self) -> bool:
@@ -336,10 +341,61 @@ class StatisticsTrial:
     missing_samples: list[int] = field(default_factory=list)
     trial_rows: float | None = None
     production_rows: float | None = None
+    dependencies: list["Dependency"] = field(default_factory=list)
+    staging_distinct: dict[str, float] = field(default_factory=dict)
 
     @property
     def tested(self) -> bool:
         return self.status != STATS_UNTESTED
+
+
+@dataclass
+class Dependency:
+    """A functional dependency the trial statistics object measured: `determinants` → `dependent` with `degree`
+    (0 to 1, the share of rows where the determinants fix the dependent column)."""
+    determinants: list[str]
+    dependent: str
+    degree: float
+
+
+PROJECTION_INDEX = "index"
+PROJECTION_STATISTICS = "statistics"
+PROJECTION_OPTION = "option"
+CONFIDENCE_NORMAL = "normal"
+CONFIDENCE_LOW = "low"
+
+
+@dataclass
+class Projection:
+    """What one suggestion is expected to save on production. `ceiling`: `share_saved_pct` is an upper bound (the
+    statement's share), not an estimate. `counted` false: an index estimate left out of the review's total, because
+    staging's planner did not use the index and the production planner gave no answer. Blocks are per call; rows are
+    the planner's estimate for the scan."""
+    kind: str
+    share_saved_pct: float
+    hours_per_day_saved: float
+    basis: str
+    ceiling: bool = False
+    confidence: str = CONFIDENCE_NORMAL
+    blocks_per_call_before: float | None = None
+    blocks_per_call_after: float | None = None
+    blocks_per_row: float | None = None
+    rows_estimate_before: float | None = None
+    rows_estimate_after: float | None = None
+    reason: str = ""
+    counted: bool = True
+
+
+@dataclass
+class ProjectionTotal:
+    """The review's expected saving: per finding the largest estimate of its suggestions (they overlap on one
+    statement), and separately the ceiling of the suggestions Mirqab cannot estimate, above that."""
+    share_saved_pct: float = 0.0
+    hours_per_day_saved: float = 0.0
+    ceiling_share_pct: float = 0.0
+    ceiling_hours_per_day: float = 0.0
+    estimated: int = 0
+    ceilings: int = 0
 
 
 @dataclass
@@ -352,6 +408,7 @@ class StatisticsCandidate:
     estimated_rows: float | None = None
     readers: int = 0
     trial: StatisticsTrial | None = None
+    projection: Projection | None = None
 
     @property
     def qualified(self) -> str:
@@ -387,6 +444,9 @@ class HypotheticalResult:
     cost_after: float | None = None
     index_bytes: int | None = None
     plan_node: str | None = None
+    plan_rows: float | None = None
+    loops: float = 1.0
+    row_cap: float | None = None
 
 
 @dataclass
@@ -437,6 +497,34 @@ class HideCheck:
 
 
 @dataclass
+class CandidateScan:
+    """The production scan a candidate index would replace: its key columns by kind, and where it sits in the
+    production plan (`loops`: runs per call; `row_cap`: rows a LIMIT right above it stops at)."""
+    table: str
+    equality: list[str]
+    range_column: str | None = None
+    range_two_sided: bool = False
+    loops: float = 1.0
+    row_cap: float | None = None
+
+
+@dataclass
+class ProductionFacts:
+    """Production statistics the projections are computed from: tables by name (and schema.name) and pg_stats by
+    (table, column). Read from statistics views only; never exported."""
+    tables: dict[str, TableInfo] = field(default_factory=dict)
+    columns: dict[tuple[str, str], ColumnStat] = field(default_factory=dict)
+
+    def table(self, name: str | None) -> TableInfo | None:
+        if not name:
+            return None
+        return self.tables.get(name) or self.tables.get(name.rsplit(".", 1)[-1])
+
+    def column(self, table: str, column: str) -> ColumnStat | None:
+        return self.columns.get((table.rsplit(".", 1)[-1], column))
+
+
+@dataclass
 class Finding:
     rank: int
     statement: PeriodStatement
@@ -458,6 +546,11 @@ class Finding:
     hypothetical: HypotheticalResult | None = None
     trial: TrialResult | None = None
     statistics: StatisticsCandidate | None = None
+    option: str | None = None
+    candidate_scan: CandidateScan | None = None
+    facts: ProductionFacts | None = None
+    index_projection: Projection | None = None
+    option_projection: Projection | None = None
 
     @property
     def label(self) -> str:
@@ -746,6 +839,7 @@ class Review:
     reset_since_previous: StatsReset | None = None
     followups: list[Followup] = field(default_factory=list)
     delivery: Delivery = field(default_factory=Delivery)
+    projection: ProjectionTotal | None = None
 
     @property
     def covered_share_pct(self) -> float:

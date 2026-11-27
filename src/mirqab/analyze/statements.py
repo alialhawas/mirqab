@@ -20,6 +20,7 @@ from mirqab.analyze.sqltext import (
 from mirqab.config import ReviewSettings
 from mirqab.models import (
     PLACEHOLDER_PLAN,
+    CandidateScan,
     ColumnStat,
     Consequences,
     ExtendedStat,
@@ -179,6 +180,10 @@ class TableIndex:
             self.by_name[t.name].append(t)
             self.by_name[f"{t.schema}.{t.name}"].append(t)
 
+    def by_name_first(self) -> dict[str, TableInfo]:
+        """Each name and schema.name with the table `get` resolves it to."""
+        return {name: found for name in self.by_name if (found := self.get(name)) is not None}
+
     def get(self, name: str | None) -> TableInfo | None:
         if not name:
             return None
@@ -198,6 +203,8 @@ class Diagnosis:
     n: int = 0
     reason: str = ""
     statistics: StatisticsCandidate | None = None
+    option: str | None = None
+    candidate_scan: CandidateScan | None = None
 
 
 @dataclass
@@ -237,8 +244,8 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
             n, sig = rep
             lookup = P.pretty_condition(sig[1] or sig[2], ph).replace("?", "a parameter")
             return Diagnosis("repeated_subquery",
-                             f"The plan runs the same lookup on {sig[0]} {n} times ({lookup}). Rewrite the "
-                             "query (one join or one subquery); no index needed.", n=n,
+                             f"The plan runs the same lookup on {sig[0]} {n} times ({lookup}). {REWRITE_OPTION}",
+                             n=n, option=REWRITE_OPTION,
                              reason=_fit(f"Runs the same lookup on {bare_name(sig[0])} {n} times per call.",
                                          f"Runs the same lookup {n} times per call."))
         for node in root.walk():
@@ -254,6 +261,7 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                              f"The plan reads all of {info.qualified} (~{fmt.rows(info.reltuples)} rows) and "
                              f"keeps only rows matching {P.pretty_condition(node.data['Filter'], ph)}. An index on "
                              "the filtered columns is the likely fix.", info.qualified, sql,
+                             candidate_scan=_candidate_scan(node, info, shape) if sql else None,
                              reason=_fit(f"Scans all ~{fmt.rows(info.reltuples)} rows of {info.name}: "
                                          f"{_count(stmt.blocks_per_call, 'block')} per call.",
                                          f"Scans the whole table: {_count(stmt.blocks_per_call, 'block')} per call."))
@@ -276,12 +284,14 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                         outer = _outer_scan(node)
                         statistics = _statistics(outer, tables, stats) if outer is not None else None
                         explanation = _join_explanation(node, filt, stmt, ph, tables, column_types, stats)
+                        option = explanation.split(" Options: ", 1)[1] if " Options: " in explanation else None
                         if statistics is not None:
                             explanation += " " + _statistics_sentence(statistics)
                         return Diagnosis("join_then_filter", explanation,
                                          reason=f"Filters after a row-by-row join: "
                                                 f"{_count(stmt.blocks_per_call, 'block')} per call for "
-                                                f"{_rows(stmt.rows_per_call)}.", statistics=statistics)
+                                                f"{_rows(stmt.rows_per_call)}.", statistics=statistics,
+                                         option=_capital(option) if option else None)
                     if unique:
                         continue
                 shape = P.candidate_shape(idx_cond, filt_cond, extra_terms=_used_predicates(node, indexes))
@@ -306,7 +316,8 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                     explanation += " " + _statistics_sentence(statistics)
                 return Diagnosis("index_then_filter", explanation, info.qualified, sql,
                                  reason=f"Index scan reads {_count(stmt.blocks_per_call, 'block')} per call to "
-                                        f"return {_rows(stmt.rows_per_call)}.", statistics=statistics)
+                                        f"return {_rows(stmt.rows_per_call)}.", statistics=statistics,
+                                 candidate_scan=_candidate_scan(node, info, shape) if sql else None)
         for _limit, sort in P.limit_sorts(root):
             scans = [n for n in sort.walk() if n.type in P.SCAN_TYPES and n.relation]
             big_scan = any((t := tables.get(n.relation)) is not None and t.reltuples >= big for n in scans)
@@ -314,16 +325,14 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                 keys = ", ".join(sort.data.get("Sort Key") or [])
                 return Diagnosis("sort_before_limit",
                                  f"It sorts all matching rows by {keys or 'the ORDER BY columns'} and then "
-                                 "returns only the first few. An index that matches the WHERE columns followed "
-                                 "by the ORDER BY columns lets it stop early.",
+                                 f"returns only the first few. {SORT_OPTION}", option=SORT_OPTION,
                                  reason=f"Sorts all matches before the limit: "
                                         f"{_count(stmt.blocks_per_call, 'block')} per call for "
                                         f"{_rows(stmt.rows_per_call)}.")
     if frequent(stmt):
         return Diagnosis("high_frequency",
                          f"Each call is cheap ({stmt.mean_ms:,.1f} ms) but it runs "
-                         f"{stmt.calls_per_day:,.0f} times a day. Reduce the number of calls: cache the result, "
-                         "poll less often, or batch.",
+                         f"{stmt.calls_per_day:,.0f} times a day. {FEWER_CALLS_OPTION}", option=FEWER_CALLS_OPTION,
                          reason=f"Called {fmt.num(stmt.calls_per_day)} times a day at {fmt.ms(stmt.mean_ms)} each.")
     if stmt.blocks_per_call >= 1000:
         why = "no plan was available" if root is None else "no known pattern matched the plan"
@@ -337,6 +346,22 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                      "database time.",
                      reason=f"No known pattern matched: {fmt.ms(stmt.mean_ms)} and "
                             f"{_count(stmt.blocks_per_call, 'block')} per call.")
+
+
+REWRITE_OPTION = "Rewrite the query (one join or one subquery); no index needed."
+SORT_OPTION = ("An index that matches the WHERE columns followed by the ORDER BY columns lets it stop "
+               "early.")
+FEWER_CALLS_OPTION = "Reduce the number of calls: cache the result, poll less often, or batch."
+
+
+def _capital(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+def _candidate_scan(node: P.PlanNode, table: TableInfo, shape: P.CandidateShape) -> CandidateScan:
+    equality = [c for c in shape.columns if c != shape.range_column and c not in shape.predicate_columns]
+    return CandidateScan(table.name, equality, shape.range_column, shape.range_two_sided, P.estimated_loops(node),
+                         P.limit_cap(node))
 
 
 def _unique_lookup(node: P.PlanNode, cond: P.Condition, indexes: dict[str, IndexInfo] | None) -> bool | None:
@@ -675,4 +700,4 @@ def make_finding(rank: int, stmt: PeriodStatement, diag: Diagnosis, share_pct: f
                    caller=extract_caller(stmt.query), share_pct=share_pct, diagnosis=diag.code,
                    headline=headline, explanation=diag.explanation, reason=diag.reason,
                    candidate_index=diag.candidate_index, statistics=diag.statistics,
-                   flags=flags, plan_note=plan_note)
+                   flags=flags, plan_note=plan_note, option=diag.option, candidate_scan=diag.candidate_scan)

@@ -555,6 +555,61 @@ public class ParseTests
     }
 
     [Fact]
+    public void Parses_the_projections()
+    {
+        var review = MirqabClient.Parse(Fixtures.Read(Fixtures.Review));
+        var total = Assert.IsType<ProjectionTotal>(review.Projection);
+        Assert.Equal(19.544, total.ShareSavedPct);
+        Assert.Equal(15.851, total.CeilingSharePct);
+        Assert.Equal(2, total.FindingsEstimated);
+        Assert.Equal(2, total.FindingsWithCeiling);
+        Assert.StartsWith("Expected if every suggestion is applied: ~20% of database time", total.Sentence);
+
+        var refused = Assert.IsType<Projection>(review.Findings[0].IndexProjection);
+        Assert.Equal(ProjectionKind.Index, refused.Kind);
+        Assert.Equal(0.0, refused.ShareSavedPct);
+        Assert.Equal("production planner", refused.Basis);
+        Assert.Null(refused.BlocksPerCallAfter);
+
+        var index = Assert.IsType<Projection>(review.Findings[1].IndexProjection);
+        Assert.Equal("production planner + staging calibration", index.Basis);
+        Assert.Equal(ProjectionConfidence.Normal, index.Confidence);
+        Assert.False(index.Ceiling);
+        Assert.Equal(25000.0, index.BlocksPerCallBefore);
+        Assert.Equal(47.0, index.BlocksPerCallAfter);
+        Assert.Equal(1.1, index.BlocksPerRow);
+        Assert.Equal(40.0, index.RowsEstimateAfter);
+        Assert.Null(index.Reason);
+        Assert.True(index.Counted);
+        Assert.Null(review.Findings[1].Option);
+
+        var option = Assert.IsType<FindingOption>(review.Findings[2].Option);
+        Assert.Equal("Reduce the number of calls: cache the result, poll less often, or batch.", option.Text);
+        Assert.Equal(ProjectionKind.Option, option.Projection?.Kind);
+        Assert.True(option.Projection?.Ceiling);
+        Assert.Equal("statement share", option.Projection?.Basis);
+        Assert.Null(review.Findings[2].IndexProjection);
+
+        var statistics = MirqabClient.Parse(Fixtures.Read(Fixtures.Statistics));
+        var projected = Assert.IsType<Projection>(statistics.Findings[0].Statistics?.Projection);
+        Assert.Equal(ProjectionKind.Statistics, projected.Kind);
+        Assert.Equal(2.0, projected.RowsEstimateBefore);
+        Assert.Equal(18.75, projected.RowsEstimateAfter);
+        Assert.Equal("staging dependencies + production statistics", projected.Basis);
+        var dependency = Assert.Single(statistics.Findings[1].Statistics!.Trial!.Dependencies);
+        Assert.Equal(["ChannelId"], dependency.Columns);
+        Assert.Equal("WorkspaceId", dependency.Column);
+        Assert.Equal(1.0, dependency.Degree);
+        Assert.Equal(ProjectionConfidence.Low, statistics.Findings[1].IndexProjection?.Confidence);
+        Assert.Equal("production statistics only", statistics.Findings[1].IndexProjection?.Basis);
+        Assert.False(statistics.Findings[1].IndexProjection?.Counted);
+        Assert.StartsWith("not counted. If production used it: ~33%", statistics.Findings[1].IndexProjection?.Sentence);
+        Assert.Equal(0, statistics.Projection?.FindingsEstimated);
+
+        Assert.Null(MirqabClient.Parse(Fixtures.Read(Fixtures.Stopped)).Projection);
+    }
+
+    [Fact]
     public void Parses_the_index_usage_window()
     {
         var reset = MirqabClient.Parse(Fixtures.Read(Fixtures.Statistics)).Hygiene.UsageWindow;
@@ -576,23 +631,43 @@ public class ParseTests
             foreach (var finding in root["findings"]!.AsArray())
             {
                 finding!.AsObject().Remove("statistics");
+                finding!.AsObject().Remove("index_projection");
+                finding!.AsObject().Remove("option");
             }
+            root.Remove("projection");
             root["hygiene"]!.AsObject().Remove("usage_window");
             root["trial"]!.AsObject().Remove("statistics");
             root["trial"]!.AsObject().Remove("statistics_tested");
         });
         var review = MirqabClient.Parse(older);
         Assert.Null(review.Findings[0].Statistics);
+        Assert.Null(review.Findings[1].IndexProjection);
+        Assert.Null(review.Findings[0].Option);
+        Assert.Null(review.Projection);
+
+        var olderTrial = Fixtures.Modified(Fixtures.Statistics, root =>
+        {
+            var statistics = root["findings"]![0]!["statistics"]!.AsObject();
+            statistics.Remove("projection");
+            statistics["trial"]!.AsObject().Remove("dependencies");
+        });
+        var olderStatistics = MirqabClient.Parse(olderTrial).Findings[0].Statistics!;
+        Assert.Null(olderStatistics.Projection);
+        Assert.Empty(olderStatistics.Trial!.Dependencies);
         Assert.Null(review.Hygiene.UsageWindow);
         Assert.Equal(0, review.Trial?.Statistics);
 
         var newer = Fixtures.Modified(Fixtures.Statistics, root =>
         {
             root["findings"]![0]!["statistics"]!["trial"]!["status"] = "something_new";
+            root["findings"]![0]!["statistics"]!["projection"]!["kind"] = "something_new";
+            root["findings"]![1]!["index_projection"]!["confidence"] = "something_new";
             root["hygiene"]!["usage_window"]!["kind"] = "something_new";
         });
         review = MirqabClient.Parse(newer);
         Assert.Equal(StatisticsTrialStatus.Unknown, review.Findings[0].Statistics?.Trial?.Status);
+        Assert.Equal(ProjectionKind.Unknown, review.Findings[0].Statistics?.Projection?.Kind);
+        Assert.Equal(ProjectionConfidence.Unknown, review.Findings[1].IndexProjection?.Confidence);
 
         var notReproduced = Fixtures.Modified(Fixtures.Statistics, root =>
             root["findings"]![1]!["statistics"]!["trial"]!["status"] = "not_reproduced");

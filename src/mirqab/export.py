@@ -17,13 +17,21 @@ from mirqab.models import (
     OtherUser,
     PerCall,
     Period,
+    Projection,
+    ProjectionTotal,
     Review,
     StatisticsCandidate,
     TrialResult,
     TrialSummary,
     UsageWindow,
 )
-from mirqab.report_markdown import statistics_result_sentence, trial_result_sentence, usage_window_text
+from mirqab.report_markdown import (
+    projection_sentence,
+    projection_total_text,
+    statistics_result_sentence,
+    trial_result_sentence,
+    usage_window_text,
+)
 
 SCHEMA_VERSION = 1
 
@@ -77,6 +85,27 @@ def _trial(t: TrialResult | None) -> dict | None:
     }
 
 
+def _projection(p: Projection | None) -> dict | None:
+    if p is None:
+        return None
+    return {"kind": p.kind, "share_saved_pct": _num(p.share_saved_pct),
+            "hours_per_day_saved": _num(p.hours_per_day_saved), "ceiling": p.ceiling, "basis": p.basis,
+            "confidence": p.confidence,
+            "blocks_per_call_before": _num(p.blocks_per_call_before),
+            "blocks_per_call_after": _num(p.blocks_per_call_after), "blocks_per_row": _num(p.blocks_per_row, 4),
+            "rows_estimate_before": _num(p.rows_estimate_before), "rows_estimate_after": _num(p.rows_estimate_after),
+            "reason": p.reason or None, "counted": p.counted, "sentence": projection_sentence(p)}
+
+
+def _projection_total(t: ProjectionTotal | None) -> dict | None:
+    if t is None:
+        return None
+    return {"share_saved_pct": _num(t.share_saved_pct), "hours_per_day_saved": _num(t.hours_per_day_saved),
+            "ceiling_share_pct": _num(t.ceiling_share_pct), "ceiling_hours_per_day": _num(t.ceiling_hours_per_day),
+            "findings_estimated": t.estimated, "findings_with_ceiling": t.ceilings,
+            "sentence": projection_total_text(t) or None}
+
+
 def _statistics(c: StatisticsCandidate | None) -> dict | None:
     if c is None:
         return None
@@ -102,9 +131,12 @@ def _statistics(c: StatisticsCandidate | None) -> dict | None:
             "trial_rows": _int(t.trial_rows),
             "production_rows": _int(t.production_rows),
             "missing_samples": list(t.missing_samples),
+            "dependencies": [{"columns": list(d.determinants), "column": d.dependent, "degree": _num(d.degree, 4)}
+                             for d in t.dependencies],
         }
     return {"sql": c.sql, "schema": c.schema, "table": c.table, "columns": list(c.columns),
-            "estimated_rows": _num(c.estimated_rows), "other_statements": c.readers, "trial": trial}
+            "estimated_rows": _num(c.estimated_rows), "other_statements": c.readers, "trial": trial,
+            "projection": _projection(c.projection)}
 
 
 def _usage_window(w: UsageWindow | None) -> dict | None:
@@ -175,6 +207,8 @@ def _finding(f: Finding, review: Review) -> dict:
         "explained": _explained(review.llm, f.rank),
         "hypothetical": _hypothetical(f.hypothetical),
         "trial": _trial(f.trial),
+        "index_projection": _projection(f.index_projection),
+        "option": {"text": f.option, "projection": _projection(f.option_projection)} if f.option else None,
     }
 
 
@@ -254,6 +288,7 @@ def review_to_dict(review: Review) -> dict[str, Any]:
         "stopped": review.stopped or None,
         "period": _period(review.period),
         "covered_share_pct": _num(review.covered_share_pct),
+        "projection": _projection_total(review.projection),
         "notes": list(review.notes),
         "roles": {"reviewed": list(review.app_roles), "auto_selected": review.roles_auto_selected,
                   "ignored": [{"role": r, "reason": why} for r, why in review.ignored_roles.items()]},

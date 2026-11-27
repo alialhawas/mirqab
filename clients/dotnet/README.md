@@ -108,6 +108,13 @@ session: a `HideCheckStatus` (`SafeToDrop`, `Keep`, `NotUsed`, `Untested`, `NotR
 `PlanChanged`, blocks and time). `Hygiene.UsageWindow` says how long the index usage counts cover. Documents of
 older engines give `null` for both and 0 for `TrialSummary.Statistics` and `StatisticsTested`.
 
+Each suggestion carries what it is expected to save on production, as a `Projection` (`Kind`, `ShareSavedPct`,
+`HoursPerDaySaved`, `Ceiling`, `Basis`, `Confidence`, blocks per call and rows before and after, `Reason`,
+`Counted`, `Sentence`): `Finding.IndexProjection`, `Statistics.Projection` and `Finding.Option` (a code or schema change, with
+its ceiling). `Review.Projection` is the total if every suggestion is applied, and `StatisticsTrial.Dependencies` the
+dependency degrees the trial measured. Documents of older engines give `null` for these and an empty
+`Dependencies`.
+
 A document from an older 0.4.x engine that does not write these fields still parses: `Followups` is empty,
 `Hypopg` and `Finding.Hypothetical` are `null`, and a follow-up without `notes`, `read_ms_saved_per_day` or
 `write_ms_added_per_day` gets an empty list or `null`.

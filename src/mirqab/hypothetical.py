@@ -11,7 +11,7 @@ import re
 
 from mirqab import collect
 from mirqab.analyze.params import ColumnTypes
-from mirqab.analyze.plans import build_tree
+from mirqab.analyze.plans import build_tree, estimated_loops, limit_cap
 from mirqab.collect import ident
 from mirqab.models import (
     HYPO_NOT_RUN,
@@ -323,8 +323,12 @@ def classify(plan: PlanResult, name: str, table: str, cost_before: float | None,
     names = [n.data["Index Name"] for n in root.walk() if n.data.get("Index Name")]
     cost_after = float(plan.plan.get("Total Cost") or 0.0)
     if name in names:
+        node = next(n for n in root.walk() if n.data.get("Index Name") == name)
+        rows = node.data.get("Plan Rows")
         return HypotheticalResult(HYPO_WOULD_USE, cost_before=cost_before, cost_after=cost_after,
-                                  index_bytes=index_bytes, plan_node=_plan_node(root, name, table))
+                                  index_bytes=index_bytes, plan_node=_plan_node(root, name, table),
+                                  plan_rows=None if rows is None else float(rows), loops=estimated_loops(node),
+                                  row_cap=limit_cap(node))
     if not same_session:
         return _untested(OTHER_SESSION)
     if not valid:

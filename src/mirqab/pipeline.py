@@ -1,14 +1,23 @@
 from datetime import UTC, datetime, timedelta
 
-from mirqab import collect, fmt, hide_check
+from mirqab import collect, fmt, hide_check, projection
 from mirqab import followups as F
 from mirqab import hypothetical as H
 from mirqab.analyze import indexes as hygiene_rules
 from mirqab.analyze import statements as S
-from mirqab.analyze.plans import SCAN_TYPES, build_tree, plan_shape
+from mirqab.analyze.plans import SCAN_TYPES, build_tree, index_conditions, parse_condition, plan_shape
 from mirqab.analyze.sqltext import analyze_sql
 from mirqab.config import Config, ReviewSettings
-from mirqab.models import InactiveStatement, IndexInfo, Review, ServerInfo, Snapshot, StatementStat, TableFact
+from mirqab.models import (
+    InactiveStatement,
+    IndexInfo,
+    ProductionFacts,
+    Review,
+    ServerInfo,
+    Snapshot,
+    StatementStat,
+    TableFact,
+)
 from mirqab.sources.base import Source, SourceError
 from mirqab.state import StateStore, compute_period, pick_baseline, pick_previous, pick_previous_review
 
@@ -132,6 +141,7 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
     planned = [(stmt, collect.plan_statement(source, info, stmt.query, column_types, stmt.rows_per_call))
                for stmt in scope.candidates]
     planner_stats = _planner_stats(source, [plan for _, plan in planned], review)
+    facts = ProductionFacts(dict(tindex.by_name_first()), planner_stats.columns)
     for rank, (stmt, plan) in enumerate(planned, start=1):
         if plan.plan is None:
             plan_failures += 1
@@ -139,6 +149,7 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
         diag = S.diagnose(stmt, kind, plan, tindex, settings, index_by_name, column_types, planner_stats)
         flags = S.secondary_flags(stmt, diag.code, info.track_io_timing)
         finding = S.make_finding(rank, stmt, diag, share_of(stmt), flags, _plan_note(plan))
+        finding.facts = facts
         if plan.plan is not None:
             finding.plan_shape = plan_shape(build_tree(plan.plan))
             finding.plan_cost = float(plan.plan.get("Total Cost") or 0.0)
@@ -177,6 +188,7 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
     active = [s for s in scope.statements if (s.rolname, s.queryid) not in scope.inactive]
     hide_check.run(review, source, info, active, {t.relid: t for t in table_list}, indexes_by_table, column_types)
     H.suggest(review, info)
+    projection.apply(review)
     writes = F.write_statements(scope.statements, scope.inactive)
     indexes = F.stored_indexes(index_list)
     previous = pick_previous_review(store.reviews(snap.source_key), period.start, review.generated_at,
@@ -193,19 +205,30 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
 
 
 def _planner_stats(source: Source, plans: list, review: Review) -> S.PlannerStats:
-    """pg_stats for the columns the plans' scans compare with `=`, and the extended statistics on those tables."""
+    """pg_stats for the columns the plans' scans compare in their conditions, and the extended statistics on those
+    tables. The most common values are read only for the columns of constant conditions (a partial-index condition
+    can hold them)."""
     wanted: dict[str, set[str]] = {}
+    values: set[str] = set()
     for plan in plans:
         if plan.plan is None:
             continue
         for node in build_tree(plan.plan).walk():
             if node.type in SCAN_TYPES and node.relation:
-                wanted.setdefault(node.relation, set()).update(S.equality_columns(node))
+                columns = wanted.setdefault(node.relation, set())
+                columns.update(S.equality_columns(node))
+                alias = node.data.get("Alias")
+                texts = index_conditions(node) + ([node.data["Filter"]] if node.data.get("Filter") else [])
+                for text in texts:
+                    cond = parse_condition(text, alias, node.relation)
+                    columns.update(cond.columns)
+                    values.update(cond.constant_columns)
     wanted = {table: columns for table, columns in wanted.items() if columns}
     if not wanted:
         return S.PlannerStats(extended=[])
     try:
-        return S.PlannerStats(collect.column_stats(source, wanted), collect.extended_stats(source, list(wanted)))
+        return S.PlannerStats(collect.column_stats(source, wanted, values),
+                              collect.extended_stats(source, list(wanted)))
     except SourceError as exc:
         review.notes.append(f"Could not read the planner statistics of the findings' tables ({exc}); statistics "
                             "candidates are left out.")

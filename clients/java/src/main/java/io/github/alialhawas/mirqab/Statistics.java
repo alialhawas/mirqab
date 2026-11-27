@@ -13,6 +13,8 @@ import java.util.List;
  * @param estimatedRows the production planner's estimated rows (per loop) for the driving scan, or {@code null}
  * @param otherStatements other reviewed statements on the table whose plans may change
  * @param trial the staging trial result, or {@code null} when not tried
+ * @param projection what the statistics are expected to save on production, or {@code null} (also in documents of
+ *     older engines)
  */
 public record Statistics(
         String sql,
@@ -21,7 +23,8 @@ public record Statistics(
         List<String> columns,
         Double estimatedRows,
         int otherStatements,
-        StatisticsTrial trial) {
+        StatisticsTrial trial,
+        Projection projection) {
 
     /** Copies the list so it cannot be changed. */
     public Statistics {

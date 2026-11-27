@@ -223,6 +223,9 @@ public final class MirqabClient {
         if (!doc.has("followups")) {
             doc.putArray("followups");
         }
+        if (!doc.has("projection")) {
+            doc.putNull("projection");
+        }
         if (!doc.has("hypopg")) {
             doc.putNull("hypopg");
         } else if (doc.get("hypopg") instanceof ObjectNode hypopg && !hypopg.has("suggestion")) {
@@ -250,8 +253,18 @@ public final class MirqabClient {
                 if (!f.has("hypothetical")) {
                     f.putNull("hypothetical");
                 }
-                if (!f.has("statistics")) {
-                    f.putNull("statistics");
+                for (String field : List.of("statistics", "index_projection", "option")) {
+                    if (!f.has(field)) {
+                        f.putNull(field);
+                    }
+                }
+                if (f.path("statistics") instanceof ObjectNode statistics) {
+                    if (!statistics.has("projection")) {
+                        statistics.putNull("projection");
+                    }
+                    if (statistics.path("trial") instanceof ObjectNode trial && !trial.has("dependencies")) {
+                        trial.putArray("dependencies");
+                    }
                 }
             }
         }

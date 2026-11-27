@@ -39,6 +39,12 @@ public sealed record Review
     /// <summary>The findings' share of the reviewed roles' time, 0 to 100.</summary>
     public required double CoveredSharePct { get; init; }
 
+    /// <summary>
+    /// The expected saving if every suggestion is applied, or <c>null</c> (a stopped review, or a document of an
+    /// older engine).
+    /// </summary>
+    public ProjectionTotal? Projection { get; init; }
+
     /// <summary>Notes about the run (first run, missing privileges, findings without a plan, …).</summary>
     public required IReadOnlyList<string> Notes { get; init; }
 

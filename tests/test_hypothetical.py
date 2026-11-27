@@ -11,7 +11,14 @@ from mirqab.analyze.plans import candidate_index_sql
 from mirqab.config import Config, ConfigError, load_config, save_config
 from mirqab.models import HypotheticalResult
 from mirqab.pipeline import build_review
-from mirqab.report_markdown import hypothetical_clause, hypothetical_line, render_markdown, summary_reason
+from mirqab.report_markdown import (
+    hypothetical_clause,
+    hypothetical_line,
+    projection_clause,
+    projection_total_text,
+    render_markdown,
+    summary_reason,
+)
 from mirqab.report_slack import render_finding, render_slack
 from mirqab.sources.base import SourceError, UnsafeQueryError, check_read_only
 from mirqab.sources.metabase import MetabaseSource
@@ -121,7 +128,7 @@ def test_would_use_and_would_not_use_with_costs_and_size():
     review, source = review_with(FakeHypopg(uses=("orders",)))
     orders, presence = by_table(review)["orders"], by_table(review)["UserPresenceSessions"]
     assert orders.hypothetical == HypotheticalResult("would_use", cost_before=orders.plan_cost, cost_after=8.4,
-                                                     index_bytes=SIZE, plan_node="Bitmap Index Scan")
+                                                     index_bytes=SIZE, plan_node="Bitmap Index Scan", plan_rows=40.0)
     assert orders.plan_cost == 61230.77
     assert presence.hypothetical.status == "would_not_use" and presence.hypothetical.index_bytes is None
     assert presence.hypothetical.reason == ""
@@ -376,8 +383,10 @@ def test_slack_summary_clause_and_thread_line():
     summary = report.summary_message()
     orders, presence = by_table(review)["orders"], by_table(review)["UserPresenceSessions"]
     assert f"{orders.reason} Planner: would use it." in summary
-    assert presence.reason + "\n" in summary
-    assert len(summary) < 1100
+    assert f"{presence.reason} {projection_clause(presence)}\n" in summary
+    projected = sum(len(c) + 1 for f in review.findings if (c := projection_clause(f)))
+    projected += len(projection_total_text(review.projection, short=True)) + 1
+    assert len(summary) - projected < 1100
     for banned in ("!", "fix", "Fix"):
         assert banned not in summary
     detail = render_finding(orders, review)
@@ -395,7 +404,8 @@ def test_not_run_renders_nothing_and_none_has_no_clause():
     assert hypothetical_clause(HypotheticalResult("untested", reason="x")) == ""
     review, _ = review_with(FakeHypopg(), hypothetical=False)
     assert "Production planner" not in render_markdown(review)
-    assert all(summary_reason(f) == f.reason for f in review.findings if f.trial is None)
+    assert all(summary_reason(f) == " ".join(filter(None, [f.reason, projection_clause(f)]))
+               for f in review.findings if f.trial is None)
 
 
 def test_json_carries_the_result_and_the_summary():

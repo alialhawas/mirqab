@@ -24,14 +24,15 @@ With `none`, nothing leaves your network except the Slack message.
 The Slack summary; each finding's detail follows in the thread.
 
 > **Mirqab review: shop** · 14 days to 2026-11-22\
-> 7 findings cover 98% of database time.
+> 7 findings cover 98% of database time.\
+> Expected if all are applied: ~20%, up to 16% more from options Mirqab cannot test.
 >
 > **1. UPDATE on sessions · 46%**\
 > Index scan reads 507 blocks per call to return 1 row. Trial: staging already has this index.\
 > **2. SELECT on orders · 20%**\
-> Scans all ~2.4M rows of orders: 25,000 blocks per call. Trial: confirmed, 5,200 → 24 blocks.\
+> Scans all ~2.4M rows of orders: 25,000 blocks per call. Trial: confirmed, 5,200 → 24 blocks. Expected ~20% saved.\
 > **3. GetCurrentUser · 8.4%**\
-> Called 900,000 times a day at 0.6 ms each.\
+> Called 900,000 times a day at 0.6 ms each. Expected up to 8.4% saved.\
 > …
 >
 > **Since the last review**\

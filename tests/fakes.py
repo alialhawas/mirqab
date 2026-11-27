@@ -33,9 +33,10 @@ class FakeHypopg:
 
     def __init__(self, *, uses=("orders",), cost: float = 8.4, size: int | None = 120 * 2**20,
                  pids: list[int] | None = None, fail: dict | None = None, first_oid: int = 13630,
-                 without: dict | None = None, hidden_visible: bool = True, unhide_pids: list[int] | None = None):
+                 without: dict | None = None, hidden_visible: bool = True, unhide_pids: list[int] | None = None,
+                 rows: float | None = 40.0):
         self.uses = set(uses)
-        self.cost, self.size = cost, size
+        self.cost, self.size, self.rows = cost, size, rows
         self.pids = list(pids or [4242])
         self.fail = fail or {}
         self.next_oid = first_oid
@@ -103,9 +104,12 @@ class FakeHypopg:
             if table in self.uses and re.search(rf'\b{re.escape(table)}\b|"{re.escape(table)}"', sql):
                 if "explain" in self.fail:
                     raise self.fail["explain"]
+                index = {"Node Type": "Bitmap Index Scan", "Index Name": name, "Parent Relationship": "Outer",
+                         "Total Cost": 4.07}
+                if self.rows is not None:
+                    index["Plan Rows"] = self.rows
                 return {"Plan": {"Node Type": "Bitmap Heap Scan", "Relation Name": table, "Total Cost": self.cost,
-                                 "Plans": [{"Node Type": "Bitmap Index Scan", "Index Name": name,
-                                            "Parent Relationship": "Outer", "Total Cost": 4.07}]}}
+                                 "Plans": [index]}}
         if self.live and "explain" in self.fail:
             raise self.fail["explain"]
         return None
@@ -481,10 +485,12 @@ def existing_index_row(name: str, columns: list[str], predicate: str | None = No
 
 
 def plan_output(node: str, relation: str, cost: float, index: str | None = None, blocks: float | None = None,
-                ms: float | None = None) -> dict:
+                ms: float | None = None, rows: float | None = None) -> dict:
     plan = {"Node Type": node, "Relation Name": relation, "Total Cost": cost}
     if index:
         plan["Index Name"] = index
+    if rows is not None:
+        plan["Actual Rows"], plan["Actual Loops"] = rows, 1
     if blocks is not None:
         plan["Shared Hit Blocks"] = int(blocks * 0.9)
         plan["Shared Read Blocks"] = blocks - int(blocks * 0.9)
@@ -502,7 +508,8 @@ class FakeTrialDatabase(TrialDatabase):
                  fail: dict | None = None, leftovers: list[str] | None = None,
                  existing_indexes: dict[str, list[dict]] | None = None,
                  stale_statistics: list[tuple[str, str]] | None = None,
-                 statistics_plans: tuple[dict, dict] | dict[str, tuple[dict, dict]] | None = None):
+                 statistics_plans: tuple[dict, dict] | dict[str, tuple[dict, dict]] | None = None,
+                 index_rows: float | None = 20.0):
         super().__init__(None, settings or TrialSettings(confirmed_not_production=True), "staging.internal:5432")
         self.responses = {
             "trial_server": [{"version_num": 170002, "version": "17.2", "database": "staging",
@@ -515,9 +522,11 @@ class FakeTrialDatabase(TrialDatabase):
             "trial_statistics_leftovers": lambda: [{"schema": schema, "name": name}
                                                    for schema, name in sorted(self.statistics)],
             "extended_stats": [],
+            "trial_dependencies": self._dependencies,
             **(responses or {}),
         }
         self.before, self.after, self.cost, self.use_index = before, after, cost, use_index
+        self.index_rows = index_rows
         self.fail = fail or {}
         self.existing_indexes = existing_indexes or {}
         self.existing: set[str] = set(leftovers or [])
@@ -554,12 +563,21 @@ class FakeTrialDatabase(TrialDatabase):
         if index and self.use_index:
             blocks, ms = self.after
             out = plan_output("Index Scan", relation, self.cost[1], index,
-                              blocks if analyze else None, ms if analyze else None)
+                              blocks if analyze else None, ms if analyze else None,
+                              self.index_rows if analyze else None)
         else:
             blocks, ms = self.before
             out = plan_output("Seq Scan", relation, self.cost[0], None, blocks if analyze else None,
                               ms if analyze else None)
         return [{"QUERY PLAN": [out]}]
+
+    def _dependencies(self) -> list[dict]:
+        """pg_dependencies of the last trial statistics object: every later column fixes the first one."""
+        columns = re.findall(r'"([^"]+)"', self.statistics_created[-1].split(" ON ", 1)[1].split(" FROM ", 1)[0])
+        text = ", ".join(f'"{i} => 1": 1.000000' for i in range(2, len(columns) + 1))
+        return [{"dependencies": "{" + text + "}",
+                 "columns": json.dumps({str(i): c for i, c in enumerate(columns, 1)}),
+                 "n_distinct": json.dumps({c: -0.05 for c in columns})}]
 
     def _execute(self, text: str) -> list[dict]:
         self.statements.append(text)

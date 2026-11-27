@@ -13,6 +13,15 @@
     "first_run": true
   },
   "covered_share_pct": 100.0,
+  "projection": {
+    "share_saved_pct": 0.0,
+    "hours_per_day_saved": 0.0,
+    "ceiling_share_pct": 100.0,
+    "ceiling_hours_per_day": 0.3,
+    "findings_estimated": 0,
+    "findings_with_ceiling": 2,
+    "sentence": "Suggestions Mirqab cannot estimate (code or schema changes, new statistics) could save up to 100% (~18 min/day)."
+  },
   "notes": [
     "first run: figures cover 14 days since the statistics were last reset (2026-11-08, from pg_stat_statements_info.stats_reset)",
     "A statement that stopped running since the reset can still appear below. Run again after 30 minutes or more and those are filtered out."
@@ -82,14 +91,66 @@
           "timed_out_after": false,
           "trial_rows": 900000,
           "production_rows": 9000000,
-          "missing_samples": []
+          "missing_samples": [],
+          "dependencies": [
+            {
+              "columns": [
+                "ChannelId"
+              ],
+              "column": "WorkspaceId",
+              "degree": 1.0
+            },
+            {
+              "columns": [
+                "UserId"
+              ],
+              "column": "WorkspaceId",
+              "degree": 1.0
+            }
+          ]
+        },
+        "projection": {
+          "kind": "statistics",
+          "share_saved_pct": 66.667,
+          "hours_per_day_saved": 0.2,
+          "ceiling": true,
+          "basis": "staging dependencies + production statistics",
+          "confidence": "normal",
+          "blocks_per_call_before": null,
+          "blocks_per_call_after": null,
+          "blocks_per_row": null,
+          "rows_estimate_before": 2.0,
+          "rows_estimate_after": 18.75,
+          "reason": null,
+          "counted": true,
+          "sentence": "up to 67% of database time (~12 min/day), the statement's share; confirmed by the first review after it is deployed · basis: staging dependencies + production statistics. With these statistics the production planner would estimate ~19 rows instead of 2."
         }
       },
       "plan_note": "generic plan",
       "statement": "SELECT c.\"Id\", c.\"ContactId\", c.\"CreationTime\" FROM \"CallContactSuggestions\" AS c INNER JOIN \"Calls\" AS c0 ON c.\"CallId\" = c0.\"Id\" WHERE c.\"WorkspaceId\" = $1 AND c0.\"WorkspaceId\" = $1 AND c0.\"ChannelId\" = $2 AND c0.\"UserId\" = $3 AND c.\"Status\" = $4 ORDER BY c.\"CreationTime\" DESC, c.\"Id\" DESC LIMIT 20",
       "explained": null,
       "hypothetical": null,
-      "trial": null
+      "trial": null,
+      "index_projection": null,
+      "option": {
+        "text": "Copy Calls.UserId onto CallContactSuggestions and index (WorkspaceId, UserId, Status, CreationTime DESC, Id DESC), so one index on CallContactSuggestions finds the rows without the join.",
+        "projection": {
+          "kind": "option",
+          "share_saved_pct": 66.667,
+          "hours_per_day_saved": 0.2,
+          "ceiling": true,
+          "basis": "statement share",
+          "confidence": "normal",
+          "blocks_per_call_before": null,
+          "blocks_per_call_after": null,
+          "blocks_per_row": null,
+          "rows_estimate_before": null,
+          "rows_estimate_after": null,
+          "reason": "Mirqab cannot apply or test a code change.",
+          "counted": true,
+          "sentence": "up to 67% of database time (~12 min/day): the statement's whole share. Mirqab cannot apply or test a code change."
+        }
+      }
     },
     {
       "rank": 2,
@@ -142,7 +203,32 @@
           "timed_out_after": false,
           "trial_rows": 4000000,
           "production_rows": 40000000,
-          "missing_samples": []
+          "missing_samples": [],
+          "dependencies": [
+            {
+              "columns": [
+                "ChannelId"
+              ],
+              "column": "WorkspaceId",
+              "degree": 1.0
+            }
+          ]
+        },
+        "projection": {
+          "kind": "statistics",
+          "share_saved_pct": 33.333,
+          "hours_per_day_saved": 0.1,
+          "ceiling": true,
+          "basis": "staging dependencies + production statistics",
+          "confidence": "normal",
+          "blocks_per_call_before": null,
+          "blocks_per_call_after": null,
+          "blocks_per_row": null,
+          "rows_estimate_before": 3.0,
+          "rows_estimate_after": 2700.0,
+          "reason": null,
+          "counted": true,
+          "sentence": "up to 33% of database time (~6 min/day), the statement's share; confirmed by the first review after it is deployed · basis: staging dependencies + production statistics. With these statistics the production planner would estimate ~2,700 rows instead of 3."
         }
       },
       "plan_note": "generic plan",
@@ -176,7 +262,24 @@
         "existing_index_used": null,
         "missing_samples": [],
         "unanalyzed_tables": []
-      }
+      },
+      "index_projection": {
+        "kind": "index",
+        "share_saved_pct": 33.301,
+        "hours_per_day_saved": 0.1,
+        "ceiling": false,
+        "basis": "production statistics only",
+        "confidence": "low",
+        "blocks_per_call_before": 4200.0,
+        "blocks_per_call_after": 4.075,
+        "blocks_per_row": 0.0071,
+        "rows_estimate_before": null,
+        "rows_estimate_after": 10.582,
+        "reason": "Staging's planner did not use it; installing hypopg lets the production planner decide. The range on CreationTime uses the planner's default for an unknown range (one third of the rows). Terms of the partial-index condition without production statistics are not counted. Blocks per row: the default for an index-only scan. Low confidence: neither the production planner nor staging measured it.",
+        "counted": false,
+        "sentence": "not counted. If production used it: ~33% of database time (~6 min/day) · blocks per call 4,200 → ~4.1 · basis: production statistics only. Staging's planner did not use it; installing hypopg lets the production planner decide. The range on CreationTime uses the planner's default for an unknown range (one third of the rows). Terms of the partial-index condition without production statistics are not counted. Blocks per row: the default for an index-only scan. Low confidence: neither the production planner nor staging measured it."
+      },
+      "option": null
     }
   ],
   "inactive": [],
@@ -216,7 +319,7 @@
   },
   "slack": {
     "posted": true,
-    "messages": 4,
+    "messages": 5,
     "error": null
   },
   "report_path": "mirqab-2026-11-22.md"

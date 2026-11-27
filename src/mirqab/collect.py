@@ -141,7 +141,10 @@ SELECT s.schemaname AS schema,
        s.inherited,
        s.null_frac::float8 AS null_frac,
        s.n_distinct::float8 AS n_distinct,
-       (s.most_common_freqs)[1]::float8 AS top_freq
+       (s.most_common_freqs)[1]::float8 AS top_freq,
+       s.avg_width::float8 AS avg_width,
+       {common_values} AS common_values,
+       {common_freqs} AS common_freqs
   FROM pg_stats s
  WHERE s.tablename IN ({tables})
    AND s.attname IN ({columns})
@@ -383,14 +386,29 @@ def _literals(names) -> str:
     return ", ".join("'" + n.replace("'", "''") + "'" for n in sorted(names))
 
 
-def column_stats(source: Source, wanted: dict[str, set[str]]) -> dict[tuple[str, str], ColumnStat]:
+def column_stats_sql(tables: set[str], columns: set[str], value_columns: set[str] | None = None) -> str:
+    """The most common values and their frequencies are read only for `value_columns` (the columns of partial-index
+    conditions), to estimate how many rows such a condition keeps."""
+    values = sorted(value_columns or [])
+    if values:
+        guard = f"CASE WHEN s.attname IN ({_literals(values)}) THEN "
+        common_values = guard + "array_to_json(s.most_common_vals::text::text[])::text END"
+        common_freqs = guard + "array_to_json(s.most_common_freqs)::text END"
+    else:
+        common_values = common_freqs = "NULL::text"
+    return COLUMN_STATS_SQL.format(tables=_literals(tables), columns=_literals(columns), common_values=common_values,
+                                   common_freqs=common_freqs)
+
+
+def column_stats(source: Source, wanted: dict[str, set[str]],
+                 value_columns: set[str] | None = None) -> dict[tuple[str, str], ColumnStat]:
     """pg_stats for the wanted columns, keyed by (table, column); `wanted` maps a table name to its column names.
     A plain table's row is preferred over the inheritance-tree row of a parent."""
     tables = {bare_name(t) for t in wanted if t}
     columns = {c for cols in wanted.values() for c in cols}
     if not tables or not columns:
         return {}
-    rows = query_all(source, COLUMN_STATS_SQL.format(tables=_literals(tables), columns=_literals(columns)),
+    rows = query_all(source, column_stats_sql(tables, columns, value_columns),
                      "schema, table_name, column_name, inherited")
     out: dict[tuple[str, str], ColumnStat] = {}
     for r in sorted(rows, key=lambda r: (str(r["schema"]) != "public", to_bool(r.get("inherited")))):
@@ -398,8 +416,20 @@ def column_stats(source: Source, wanted: dict[str, set[str]]) -> dict[tuple[str,
         if key in out or key[1] not in wanted.get(key[0], set()):
             continue
         out[key] = ColumnStat(str(r["schema"]), key[0], key[1], _optional(r.get("null_frac")),
-                              _optional(r.get("n_distinct")), _optional(r.get("top_freq")))
+                              _optional(r.get("n_distinct")), _optional(r.get("top_freq")),
+                              _optional(r.get("avg_width")), _strings(r.get("common_values")),
+                              _floats(r.get("common_freqs")))
     return out
+
+
+def _strings(value) -> list[str] | None:
+    items = to_list(value) if value not in (None, "") else None
+    return None if items is None else [str(v) for v in items]
+
+
+def _floats(value) -> list[float] | None:
+    items = to_list(value) if value not in (None, "") else None
+    return None if items is None else [float(v) for v in items]
 
 
 def extended_stats(source: Source, table_names: list[str]) -> list[ExtendedStat]:

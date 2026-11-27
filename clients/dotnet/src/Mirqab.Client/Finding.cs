@@ -91,6 +91,18 @@ public sealed record Finding
     /// documents of older engines).
     /// </summary>
     public Statistics? Statistics { get; init; }
+
+    /// <summary>
+    /// What <see cref="CandidateIndex"/> is expected to save on production, or <c>null</c> (also in documents of older
+    /// engines).
+    /// </summary>
+    public Projection? IndexProjection { get; init; }
+
+    /// <summary>
+    /// A suggestion that needs a code or schema change, with its ceiling, or <c>null</c> (also in documents of older
+    /// engines).
+    /// </summary>
+    public FindingOption? Option { get; init; }
 }
 
 /// <summary>
@@ -119,6 +131,11 @@ public sealed record Statistics
 
     /// <summary>The staging trial result, or <c>null</c> when it was not tried.</summary>
     public required StatisticsTrial? Trial { get; init; }
+
+    /// <summary>
+    /// What the statistics are expected to save on production, or <c>null</c> (also in documents of older engines).
+    /// </summary>
+    public Projection? Projection { get; init; }
 }
 
 /// <summary>
@@ -177,6 +194,14 @@ public sealed record StatisticsTrial
 
     /// <summary>Parameter numbers (<c>$n</c>) for which no sample value was found.</summary>
     public required IReadOnlyList<int> MissingSamples { get; init; }
+
+    /// <summary>
+    /// The functional dependencies <c>ANALYZE</c> measured on the trial database (empty in documents of older
+    /// engines).
+    /// </summary>
+    public IReadOnlyList<Dependency> Dependencies { get => _dependencies; init => _dependencies = value ?? []; }
+
+    private readonly IReadOnlyList<Dependency> _dependencies = [];
 }
 
 /// <summary>The outcome of testing a statistics candidate.</summary>

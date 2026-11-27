@@ -196,6 +196,7 @@ def test_trial_confirms_select_and_update_and_leaves_nothing_behind(server):
         assert t.measured_before.runs == 3
         assert t.missing_samples == [] and "statistics" not in t.sample_values
         assert t.index_bytes and t.build_seconds is not None
+        assert t.index_rows and t.index_rows >= 1 and t.index_loops >= 1, t
     assert trial_indexes(server, "staging") == ["mirqab_trial_keep"]
     assert trial_indexes(server, "postgres") == []
     assert checksums(server) == before
@@ -381,6 +382,9 @@ def test_statistics_trial_measures_the_estimate_and_leaves_nothing_behind(server
         assert t.sample_values == ("the most common combination of workspace_id and channel_id in sampled rows of "
                                    "calls on the trial database")
         assert t.measured_before.blocks is not None and t.measured_after.blocks is not None
+        degrees = {(tuple(d.determinants), d.dependent): d.degree for d in t.dependencies}
+        assert degrees.get((("channel_id",), "workspace_id")) == pytest.approx(1.0), t.dependencies
+        assert set(t.staging_distinct) == {"workspace_id", "channel_id"} and t.staging_distinct["channel_id"] > 1
         assert trial_statistics_objects(server) == []
         with server.admin() as conn:
             assert conn.execute("SELECT count(*) AS n FROM pg_statistic_ext").fetchone()["n"] == 0

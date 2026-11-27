@@ -18,6 +18,7 @@ from mirqab.models import (
     Review,
 )
 from mirqab.report_markdown import (
+    EXPECTED_LABEL,
     FOLLOWUP_TITLES,
     HYPOTHETICAL_LABEL,
     LLM_LABEL,
@@ -38,6 +39,8 @@ from mirqab.report_markdown import (
     llm_lines,
     low_volume_text,
     other_statement_parts,
+    projection_sentence,
+    projection_total_text,
     reset_note,
     revert_note,
     review_title,
@@ -144,6 +147,8 @@ def render_summary(review: Review) -> str:
     if clause := first_run_clause(review):
         head += " " + clause
     lines.append(head)
+    if review.findings and (total := projection_total_text(review.projection, short=True)):
+        lines.append(total)
     if review.findings:
         lines.append("")
     for f in review.findings:
@@ -311,6 +316,8 @@ def render_finding(f: Finding, review: Review | None = None) -> str:
     if flags := remaining_flags(f.flags, "\n".join(numbers)):
         lines.append(italic(esc("Also: " + " · ".join(flags))))
     lines += ["", "*What is wrong*", esc(f.explanation)]
+    if f.option_projection is not None:
+        lines.append(f"*{EXPECTED_LABEL}:* {esc(projection_sentence(f.option_projection))}")
     if f.candidate_index:
         lines += ["", f"*What to try* · {SLACK_CANDIDATE_LABEL}", f"{FENCE}{esc(f.candidate_index)}{FENCE}"]
     if hypothetical_line(f.hypothetical):
@@ -318,11 +325,15 @@ def render_finding(f: Finding, review: Review | None = None) -> str:
     if f.trial is not None:
         lines += ["", bold(esc(trial_title(f.trial)))]
         lines += [f"• {label}: {esc(text)}" if label else f"• {esc(text)}" for label, text in trial_bullets(f.trial)]
+    if f.index_projection is not None:
+        lines.append(f"*{EXPECTED_LABEL}:* {esc(projection_sentence(f.index_projection))}")
     if (c := f.statistics) is not None:
         lines += ["", f"*Statistics candidate* · no write cost, ANALYZE a little slower, other plans on "
                       f"{esc(c.qualified)} may change: {code(esc(c.sql))}"]
         if c.trial is not None:
             lines.append(f"• {esc(statistics_trial_title(c.trial))}: {esc(statistics_result_sentence(c, c.trial))}")
+        if c.projection is not None:
+            lines.append(f"*{EXPECTED_LABEL}:* {esc(projection_sentence(c.projection))}")
     if f.consequences:
         lines += ["", "*What the change touches*", *consequence_bullets(f.consequences)]
     query = " ".join(split_comments(f.statement.query)[1].split())

@@ -249,6 +249,98 @@ read it (their plans may change). The benefit is bounded by the statement's shar
 **Candidates are not verified. Test them on a copy of the database before applying.** The
 [staging trial](staging-trial.md) does the first part of that test for you.
 
+## Production projection
+
+Each suggestion gets a line "Expected on production: saves ~X% of database time (~Y/day) · blocks per call A → ~B ·
+basis: …", next to its staging result. It is built from production's own statistics, the production planner (when
+hypopg ran) and what the staging trial measured. Nothing new is read from production: the `pg_stats` query the review
+already runs also reads `avg_width`, and, for the columns of constant conditions (the ones a partial-index condition
+can hold), `most_common_vals` and `most_common_freqs`. Those values stay in memory; they are never written to the
+report, the JSON or the state database.
+
+The summary near the top adds "Expected if every suggestion is applied: ~Z% of database time (~W/day)", and each
+finding in the summary list ends with "Expected ~X% saved." (or "Expected up to X% saved." for a ceiling).
+
+### Candidate index
+
+1. **Rows the new index reads per call.** With hypopg, the `Plan Rows` of the node that uses the hypothetical index,
+   times the loops the planner expects (the outer rows of each nested loop it is the inner side of). Without it, the
+   table's `reltuples` times the selectivity of the key conditions, as the planner would compute it:
+   - `col = $n`: (1 − `null_frac`) / `n_distinct`, at most the most common value's frequency. A negative
+     `n_distinct` is a fraction of the rows. Without statistics for the column: the planner's default, 0.5%.
+   - a range on the last key column: the planner's default for an unknown value, one third of the rows for one side
+     (`>`, `<`), 0.5% for both (`BETWEEN`, or `>=` and `<`). The reason says so.
+   - the partial-index condition, term by term: `IS NULL` is `null_frac`; `= <constant>` (also a bare boolean) is the
+     value's frequency when it is a most common value, otherwise the rows left over spread over the other distinct
+     values; `<>`, `NOT` and `IS NOT` take the complement. A term production statistics do not cover counts as 1, and
+     the reason says so.
+
+   A `LIMIT` directly above the scan (only pass-through nodes between) caps the rows.
+2. **Blocks per row.** When the planner on staging used the index (`confirmed`, `used_small_gain`, or
+   `already_present` with the index used), from the trial: (blocks per call with the index − the descent of the
+   staging index × its loops) / the rows its node read per call (`Actual Rows` × `Actual Loops` in the
+   `EXPLAIN (ANALYZE, BUFFERS)` output). Otherwise a default: for an index scan one heap block per row plus its share
+   of a leaf page; for an index-only scan (the planner's node, or a candidate with `INCLUDE`) one leaf page per
+   leaf page of rows plus the share of the heap not marked all-visible (1 − `relallvisible` / `relpages`).
+3. **Descent.** The tree height from its estimated size: a leaf tuple takes 8 bytes of header plus the columns'
+   `avg_width`, aligned to 8, plus a 4-byte line pointer, on 8,152 usable bytes per page at 90% fill; the leaf pages
+   come from hypopg's size estimate, or `reltuples` × the partial-index condition's selectivity / tuples per page;
+   inner pages hold the key columns at 70% fill.
+4. **After** = rows × blocks per row + descent × loops. **Today** = the finding's blocks per call.
+5. **Saved** = share × max(0, 1 − after / today), kept between 0 and the statement's share. Hours per day are the
+   statement's hours per day in the review window, scaled the same way.
+
+The basis names the evidence: `production planner + staging calibration`, `production planner only`,
+`production statistics + staging calibration` or `production statistics only`. When hypopg says the planner would
+not use the index, the projection is 0 with basis `production planner`. When hypopg did not run or could not prove
+its answer (through Metabase), Mirqab still projects and says what the projection rests on. When, in addition,
+staging's planner did not use the index, the line becomes a condition, "not counted. If production used it: ~X% …
+Staging's planner did not use it; installing hypopg lets the production planner decide.", the summary list says "Not
+counted: staging did not use the index.", and the estimate is left out of the total (and not added to the ceilings
+either). When the production planner says it would use the index, the estimate counts whatever staging said. Confidence is low with production statistics only, or when staging read fewer than 10 rows per call
+through the index.
+
+### Statistics candidate
+
+The [staging trial](staging-trial.md#statistics-candidates) reads the functional-dependency degrees `ANALYZE`
+measured for the trial statistics object. Mirqab applies them to production's per-column selectivities (`=` as
+above) and `reltuples` with PostgreSQL's own formula: it repeatedly takes the widest, then the strongest dependency
+whose columns all have a condition and whose implied column is not implied yet; then, from the last taken to the
+first, it replaces the implied column's selectivity with P(b | a) = f × min(P(a), P(b)) / P(a) + (1 − f) × P(b),
+where f is the degree and P(a) the product of the implying columns' selectivities; the result is the product. For two
+columns with P(a) ≤ P(b) that is P(a) × (f + (1 − f) × P(b)). The new estimate is reltuples × that result × the
+share of rows the scan's other conditions keep (the planner's estimate M divided by reltuples × the independent
+product, at most 1):
+
+"With these statistics the production planner would estimate ~N rows instead of M."
+
+The saving is a ceiling: up to the statement's share, confirmed by the first review after the statistics are
+deployed. When N is less than twice M, the plan is not expected to change and the projection is 0. Confidence is low
+when the staging table has fewer than 1,000 rows, or when a column of a dependency used has one distinct value on
+staging; the reason says which. Structural dependencies (a channel belongs to one workspace) hold at any table size;
+behavioural ones (most users call from one channel) can differ between staging and production. Without measured
+degrees the projection is the statement's share, with basis `statement share`.
+
+### Code or schema changes
+
+Options Mirqab cannot apply or test (rewrite the query, reduce the calls, copy a column, an index for a sort) get a
+ceiling only: "Up to X% of database time (~Y/day): the statement's whole share. Mirqab cannot apply or test a code
+change."
+
+### The total
+
+Suggestions for one finding overlap: they act on the same statement. The total takes, per finding, the largest
+counted estimate (not ceiling) and adds those up. The ceilings of the suggestions Mirqab cannot estimate are listed
+separately, as what they could add above that estimate at most.
+
+### What it cannot show
+
+It is an estimate. It assumes the statement's time falls in step with its blocks per call. It does not model caching
+(a block from shared buffers costs less than one from disk), lock waits, CPU per row, plan switches of this or other
+statements, or the write cost of a new index. Staging calibration counts every block of the statement against the
+rows the index read. A ceiling is not a forecast. The first review after a change is deployed measures what it
+really saved ([Since the last review](#since-the-last-review)).
+
 ## Since the last review
 
 Each review also reports what happened in production to the findings of the previous review.

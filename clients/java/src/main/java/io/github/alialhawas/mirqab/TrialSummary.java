@@ -14,6 +14,7 @@ import java.util.List;
  * @param statistics the number of findings with a statistics candidate (0 in documents of older engines)
  * @param reason why the trial did not run, or {@code null} when it ran
  * @param warnings problems noticed on the trial database
+ * @param statisticsDistinct the number of statistics candidates with different SQL (0 in documents of older engines)
  */
 public record TrialSummary(
         String database,
@@ -24,7 +25,8 @@ public record TrialSummary(
         int statisticsTested,
         int statistics,
         String reason,
-        List<String> warnings) {
+        List<String> warnings,
+        int statisticsDistinct) {
 
     /** Copies the list so it cannot be changed. */
     public TrialSummary {

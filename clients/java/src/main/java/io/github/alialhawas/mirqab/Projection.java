@@ -11,7 +11,9 @@ package io.github.alialhawas.mirqab;
  * @param basis the evidence: {@code production planner + staging calibration}, {@code production planner only},
  *     {@code production statistics + staging calibration}, {@code production statistics only},
  *     {@code production planner} (it would not use the index), {@code staging dependencies + production statistics}
- *     or {@code statement share}
+ *     or {@code statement share}; an index estimate that has rows adds which: {@code ; rows: production planner},
+ *     {@code ; rows: production statistics} or {@code ; rows: production statistics corrected by staging
+ *     dependencies}
  * @param confidence how far the estimate can be trusted; {@link #reason()} says why when it is low
  * @param blocksPerCallBefore index: the finding's blocks per call today
  * @param blocksPerCallAfter index: rows read through the index times blocks per row, plus the descent of the tree
@@ -20,9 +22,12 @@ package io.github.alialhawas.mirqab;
  * @param rowsEstimateAfter index: rows read through the index per call; statistics: the production planner's
  *     estimate with the statistics
  * @param reason what the projection rests on and what it assumes, or {@code null}
- * @param counted {@code false} for an index estimate left out of the review's total, because staging's planner did
- *     not use the index and the production planner gave no answer; always {@code true} for statistics and options
+ * @param counted {@code false} for an index estimate left out of the review's total, for
+ *     {@link #notCountedReason()}; always {@code true} for statistics and options
  * @param sentence the sentence the reports show after "Expected on production:"
+ * @param notCountedReason why an index estimate is not counted; {@code null} when it is, and in documents of older
+ *     engines. With {@link NotCountedReason#UNDERESTIMATED_ROWS} the blocks per call after lie between
+ *     {@link #blocksPerCallAfter()} and {@link #blocksPerCallBefore()}
  */
 public record Projection(
         ProjectionKind kind,
@@ -38,5 +43,6 @@ public record Projection(
         Double rowsEstimateAfter,
         String reason,
         boolean counted,
-        String sentence) {
+        String sentence,
+        NotCountedReason notCountedReason) {
 }

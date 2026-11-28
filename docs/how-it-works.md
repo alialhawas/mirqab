@@ -129,7 +129,17 @@ starts by saying how long they cover, and the JSON has it as `hygiene.usage_wind
   index scan; the statistics were never reset)."
 - `unknown`: neither is known.
 
-`pg_stat_statements_info.stats_reset` resets only the statement counters and does not bound this window.
+`pg_stat_statements_info.stats_reset` resets only the statement counters and does not bound this window. The
+report names the two apart: "the index usage statistics (pg_stat_database)" and "the statement statistics
+(pg_stat_statements)".
+
+## Vacuum state
+
+The vacuum table lists the tables the findings touch. A table is flagged at 100,000 dead rows or 20% of its live rows,
+whichever is larger, or when under half of its pages are all-visible on a table of at least `big_table_rows` rows;
+the report states this rule above the table, and the status of a table that is not flagged gives its own threshold
+("ok: under 6.8M dead rows"). Dead rows show their share of live rows, except on tables under 1,000 rows or when the
+share is over 100% (live rows not yet counted after a bulk load, for example).
 
 ## Drop candidates with the index hidden
 
@@ -155,9 +165,9 @@ All duplicates (the covered index) and unused indexes are checked, largest first
 The duplicate list and the unused table gain "Planner without it":
 
 - "safe to drop: SELECT on contacts switches to contacts_workspace_id_name_idx, cost 1,799 → 1,815": every
-  statement that used the index switches to another plan and no estimated cost more than doubles;
+  statement that used the index switches to another plan and no estimated cost rises by more than a quarter;
 - "keep: SELECT on ledger falls back to a Seq Scan, cost 8.4 → 5,656": a statement falls back to a Seq Scan on the
-  table, or its estimated cost more than doubles;
+  table, or its estimated cost rises by more than a quarter;
 - "not used by the busiest statements on <table>";
 - "could not check: <reason>".
 
@@ -276,6 +286,15 @@ finding in the summary list ends with "Expected ~X% saved." (or "Expected up to 
      the reason says so.
 
    A `LIMIT` directly above the scan (only pass-through nodes between) caps the rows.
+
+   When the finding also has a [statistics candidate](#statistics-candidate) on the same table whose trial measured
+   dependency degrees, the same rows are computed again with those degrees (the dependency selectivity of the `=`
+   conditions, times the range and partial-index factors above) and the larger of the two counts is used: the
+   planner's estimate assumes the columns are independent, which is what made it too low. When the statistics
+   projection says the planner's estimate is too low (it would rise at least twofold) and no corrected count can be
+   made, the rows read through the index are not known: the line gives blocks per call as a range, from the
+   estimate to today's, says "cannot be estimated yet", and the estimate is not counted
+   (`underestimated_rows`).
 2. **Blocks per row.** When the planner on staging used the index (`confirmed`, `used_small_gain`, or
    `already_present` with the index used), from the trial: (blocks per call with the index − the descent of the
    staging index × its loops) / the rows its node read per call (`Actual Rows` × `Actual Loops` in the
@@ -291,14 +310,28 @@ finding in the summary list ends with "Expected ~X% saved." (or "Expected up to 
    statement's hours per day in the review window, scaled the same way.
 
 The basis names the evidence: `production planner + staging calibration`, `production planner only`,
-`production statistics + staging calibration` or `production statistics only`. When hypopg says the planner would
-not use the index, the projection is 0 with basis `production planner`. When hypopg did not run or could not prove
-its answer (through Metabase), Mirqab still projects and says what the projection rests on. When, in addition,
-staging's planner did not use the index, the line becomes a condition, "not counted. If production used it: ~X% …
-Staging's planner did not use it; installing hypopg lets the production planner decide.", the summary list says "Not
-counted: staging did not use the index.", and the estimate is left out of the total (and not added to the ceilings
-either). When the production planner says it would use the index, the estimate counts whatever staging said. Confidence is low with production statistics only, or when staging read fewer than 10 rows per call
-through the index.
+`production statistics + staging calibration` or `production statistics only`, followed by where the rows came
+from: `; rows: production planner`, `; rows: production statistics` or `; rows: production statistics corrected by
+staging dependencies`. When hypopg says the planner would not use the index, the projection is 0 with basis
+`production planner`. When hypopg did not run or could not prove its answer (through Metabase), Mirqab still
+projects and says what the projection rests on. Confidence is low with production statistics only, or when staging
+read fewer than 10 rows per call through the index.
+
+**What counts.** An index estimate counts toward the total only when the production planner says it would use the
+index, or, when the production planner gave no answer, when staging's planner used it. It is not counted, with
+`not_counted_reason` in the JSON, when (checked in this order):
+
+| Reason | When | Summary clause |
+|---|---|---|
+| `staging_not_used` | staging's planner did not use the index and the production planner gave no answer | "Not counted: staging did not use the index." |
+| `staging_no_gain` | staging used it, measured at least 10 blocks per call before the index, and blocks per call did not fall | "Not counted: staging measured no gain." |
+| `underestimated_rows` | the rows read through the index are known to be too low (above) | "Not counted: the row estimate is known to be too low." |
+| `untested` | neither the production planner nor staging tested the index | "Not counted: neither the production planner nor staging tested the index." |
+
+The line then becomes a condition, for example "not counted. If production used it: ~X% … Staging's planner did not
+use it; installing hypopg lets the production planner decide.", and the estimate is left out of the total (and not
+added to the ceilings either). A production planner that would use the index outweighs a staging gain that was not
+measured, but not a known underestimate or a measured lack of gain.
 
 ### Statistics candidate
 
@@ -331,7 +364,10 @@ change."
 
 Suggestions for one finding overlap: they act on the same statement. The total takes, per finding, the largest
 counted estimate (not ceiling) and adds those up. The ceilings of the suggestions Mirqab cannot estimate are listed
-separately, as what they could add above that estimate at most.
+separately, as what they could add above that estimate at most. When nothing counts, the total says why, by reason
+and number of findings: "No saving can be counted yet: staging did not use the index (2 findings); see each
+finding. Suggestions Mirqab cannot estimate (code or schema changes, new statistics) could save up to X% (~Y/day)." The JSON gives the counts as
+`projection.not_counted`.
 
 ### What it cannot show
 
@@ -363,6 +399,13 @@ stored either.
 **The previous review** is the latest stored review of the same database made no later than one day after the
 current period starts. A review made inside the current period is skipped, so its numbers do not overlap this one's.
 With no previous review, the section is left out.
+
+**The window it is judged on.** When the previous review's period ends after this period starts (the two overlap by
+up to a day), the numbers after are taken from the snapshot stored at the end of the previous review's period (within
+a minute, and counting from the same `pg_stat_statements` reset) to the newest one, so they cover only the time since
+that review. The report says so: "that review's period (A to B), then since that review (C to D)". Without such a
+snapshot, the numbers after are this whole period, and the report says it includes the previous review's end: "then
+this period (C to D), which includes it". The JSON gives the start as `after_since`.
 
 **Decisions.** `mirqab decide` records what was decided about a finding of the configured database, and the record
 applies to every later review until it is cleared. A rank refers to the latest stored review of the database in the
@@ -403,7 +446,7 @@ at least 25% and by at least 1 ms.
 
 | Result | When |
 |---|---|
-| `too_early` | this period has less than 3 days of data for the statement (for example, the statistics were reset a day ago). The numbers are shown, but not judged |
+| `too_early` | the window after has less than 3 days of data for the statement (since the previous review, or since the statistics were reset a day ago). The numbers are shown, but not judged |
 | `mixed` | one metric is worse and the other falls by at least 25% |
 | `worse` | at least one metric is worse and the other does not fall by 25% |
 | `improved` | blocks per call or mean time falls by at least 50%, and neither rises by 25% or more |
@@ -414,12 +457,21 @@ Each result sentence names the metric that decided it first, with the change in 
 - `improved: time per call 84 → 26 ms (−69%); blocks per call 4,732 → 5,443 (+15%)`
 - `mixed: time per call fell 44 → 19 ms (−57%) but blocks per call rose 6,254 → 8,201 (+31%)`
 - `too early to judge: 22 hours of data since the statistics were reset on 2026-11-24 22:43 UTC; …`
+- `too early to judge: 2.7 days of data since the previous review, less than the 3 days needed; …`
+- `no clear change: blocks per call 5,000 → 2,900 (−42%); time per call 80 → 60 ms (−25%); improved needs a fall of at least 50%`
 
+**Title.** Each follow-up's title is its status. An `open` one that still runs but is not among this review's
+findings is titled "no longer among the top findings"; the JSON's `current_rank` is then `null`. Findings of this
+review that were not among the previous review's are marked "(new)" in the summary list (" · new" in Slack) and have
+`new: true` in the JSON.
 A stopped statement has no result. The status does not depend on the result: an index that exists is `applied`
 whether or not it is too early to judge it.
 
-**A statistics reset between the reviews.** When the statistics were reset after the previous review's period ended,
-the section starts with a note giving the reset time in UTC and how much data this period has. It says the server
+**A statistics reset between the reviews.** When the statement statistics (`pg_stat_statements`) were reset after
+the previous review's period ended, the section starts with a note giving the reset time in UTC and how much data
+this period has. This is a different reset from the index usage statistics (`pg_stat_database`) of
+[How long the index usage counts cover](#how-long-the-index-usage-counts-cover), and the report names which one it
+means. It says the server
 restarted when the server start time is within 5 minutes of the reset. With less than 3 days of data, the note says
 that results are judged once at least 3 days have accumulated. All times in the report are UTC.
 

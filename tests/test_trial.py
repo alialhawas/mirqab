@@ -1,3 +1,4 @@
+import json
 import re
 
 import psycopg
@@ -16,12 +17,15 @@ from mirqab.models import (
     TRIAL_SMALL_GAIN,
     TRIAL_UNTESTED,
     Finding,
+    IndexInfo,
     Measurement,
     PeriodStatement,
     PlanSummary,
+    ProductionFacts,
     Review,
     TableFact,
     TrialResult,
+    TrialSummary,
 )
 from mirqab.report_markdown import analyze_advice, render_markdown, trial_result_sentence
 from mirqab.report_slack import render_finding, render_report_details, render_summary
@@ -1040,3 +1044,111 @@ def test_trial_reasons_and_checks_count_correctly(fake_trial):
     assert "can index none of the 1 user table;" in check.problem
     db = FakeTrialDatabase(responses={"trial_tables": [{"total": 1, "indexable": 1}]})
     assert ("Tables it can index", "1 of 1 user table") in T.inspect(db, demo_source()).rows
+
+
+# --- the trial tables' indexes against production's, the build wait, missing samples ----------------------------
+
+
+def production_indexes(*specs) -> ProductionFacts:
+    from fakes import index_row
+
+    rows = [index_row(i, 3, "orders", name, columns, unique=unique)
+            for i, (name, columns, unique) in enumerate(specs, start=1)]
+    return ProductionFacts(indexes={"orders": [IndexInfo(**{**r, "columns": json.loads(r["columns"]),
+                                                             "opclasses": json.loads(r["opclasses"])})
+                                               for r in rows]})
+
+
+def test_staging_indexes_are_compared_with_production_by_definition_not_name(fake_trial):
+    _, options = fake_trial
+    options["existing_indexes"] = {"orders": [existing_index_row("ix_orders_status", ["status"]),
+                                              existing_index_row("orders_pkey_staging", ["id"], equivalent=False)]}
+    f = finding()
+    f.facts = production_indexes(("orders_pkey", ["id"], True), ("orders_customer_idx", ["customer_id"], False))
+    review = review_with(f)
+    T.run_trials(review, trial_cfg(), demo_source())
+    d = f.trial.schema_difference
+    assert (d.tables, d.staging_only, d.production_only, d.plan_uses) == (
+        ["orders"], ["ix_orders_status"], ["orders_customer_idx"], ["ix_orders_status"])
+    sentence = ("Staging's plan uses ix_orders_status, which production does not have, so staging plans this "
+                "statement differently. Indexes on orders: 1 only on staging, 1 only on production.")
+    assert f"• Schema: {sentence}" in render_finding(f, review)
+    assert f"- Schema: {sentence}" in render_markdown(review)
+    from mirqab.export import review_to_dict
+
+    assert review_to_dict(review)["findings"][0]["trial"]["schema_difference"] == {
+        "tables": ["orders"], "staging_only": ["ix_orders_status"], "production_only": ["orders_customer_idx"],
+        "plan_uses": ["ix_orders_status"], "sentence": sentence}
+
+
+def test_matching_indexes_or_an_unknown_production_list_give_no_schema_sentence(fake_trial):
+    _, options = fake_trial
+    options["existing_indexes"] = {"orders": [existing_index_row("orders_pkey_staging", ["id"], equivalent=False)]}
+    same, unknown = finding(), finding(rank=2)
+    same.facts = production_indexes(("orders_pkey", ["id"], True))
+    review = review_with(same, unknown)
+    T.run_trials(review, trial_cfg(), demo_source())
+    assert same.trial.schema_difference.staging_only == same.trial.schema_difference.production_only == []
+    assert "Schema:" not in render_finding(same, review)
+    assert unknown.trial.schema_difference is None
+
+
+def test_index_key_ignores_names_and_compares_other_methods_by_definition():
+    btree = T.index_key("btree", False, ["a"], ["b"], '("x" IS NULL)', None)
+    assert btree == T.index_key("btree", False, ["a"], ["b"], "x IS NULL", "CREATE INDEX other ON t (a)")
+    assert btree != T.index_key("btree", False, ["a"], [], "x IS NULL", None)
+    gin = 'CREATE INDEX "ix_one" ON public.t USING gin (tags)'
+    assert T.index_key("gin", False, ["tags"], [], None, gin) == \
+        T.index_key("gin", False, ["tags"], [], None, gin.replace('"ix_one"', "ix_two"))
+
+
+def test_waiting_seconds_add_up_the_waiting_phases():
+    samples = [(0.0, "initializing"), (0.5, "waiting for writers before build"), (1.0, "waiting for writers before "
+               "build"), (1.5, "building index: scanning table"), (2.0, None)]
+    assert T.waiting_seconds(samples, 2.2) == pytest.approx(1.0)
+    assert T.waiting_seconds([(0.0, "waiting for old snapshots")], 0.4) == pytest.approx(0.4)
+
+
+def test_the_build_wait_is_reported_and_exported(fake_trial):
+    from mirqab.export import review_to_dict
+    from mirqab.report_markdown import build_text
+
+    _, options = fake_trial
+    options["build_wait"] = 185.0
+    f = finding()
+    review = review_with(f)
+    T.run_trials(review, trial_cfg(), demo_source())
+    assert f.trial.build_wait_seconds == 185.0
+    assert review_to_dict(review)["findings"][0]["trial"]["build_wait_s"] == 185.0
+    assert build_text(187.2, 185.0) == ("built in 187.2 s (185 s of it waiting for other transactions on the trial "
+                                        "database to finish)")
+    assert build_text(1.2, 0.2) == build_text(1.2, None) == "built in 1.2 s"
+    assert "(185 s of it waiting for other transactions on the trial database to finish)" in render_finding(f, review)
+
+
+def test_build_wait_is_none_when_polling_cannot_connect():
+    watch = T.BuildWait("postgresql://nobody@127.0.0.1:1/none", 123, poll=0.01).start()
+    assert watch.stop() is None
+
+
+def test_missing_samples_name_their_columns_and_tables_without_statistics():
+    assert fmt.missing_samples([3, 4], {3: "Events.OccurredAtUtc", 4: "Events.OccurredAtUtc"}, ["Events"]) == (
+        "no sample value for $3 and $4 (Events.OccurredAtUtc) in the trial database's statistics; Events has no "
+        "statistics on the trial database")
+    assert fmt.missing_samples([2, 5], {2: "orders.status"}) == (
+        "no sample value for $2 (orders.status) and $5 in the trial database's statistics")
+    _, detail, _ = rendered(result(TRIAL_CONFIRMED, measured_before=None, measured_after=None, missing_samples=[2],
+                                   missing_columns={2: "orders.status"}, sample_values=""))
+    assert ("• Measured: not measured: no sample value for $2 (orders.status) in the trial database's statistics, so "
+            "only the plans are compared") in detail
+
+
+def test_the_summary_counts_distinct_statistics_candidates():
+    from mirqab.report_markdown import trial_summary_text
+
+    summary = TrialSummary(database="staging", host="h", candidates=2, tested=2, statistics=6, statistics_tested=5,
+                           statistics_distinct=4)
+    assert trial_summary_text(summary) == ("staging at h · 2 of 2 candidate indexes tested · 6 statistics candidates "
+                                           "(4 distinct) · 5 tested")
+    summary.statistics_distinct = 6
+    assert trial_summary_text(summary).endswith("· 6 statistics candidates · 5 tested")

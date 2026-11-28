@@ -38,7 +38,7 @@ from mirqab.models import (
 from mirqab.sources.base import Source, SourceError
 
 STATEMENTS_PER_INDEX = 10
-COST_RISE_LIMIT = 2.0
+COST_RISE_LIMIT = 1.25
 UNHIDE_ATTEMPTS = 5
 LIMIT_REASON = f"only the {H.HIDE_INDEX_LIMIT} largest drop candidates are checked in each review"
 LINGERING = "an index hidden for an earlier drop candidate could not be unhidden, so Mirqab stopped hiding indexes"

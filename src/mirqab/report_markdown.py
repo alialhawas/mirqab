@@ -5,7 +5,7 @@ from mirqab import hypothetical as H
 from mirqab import projection as P
 from mirqab.analyze.indexes import UNUSED_CAUTION
 from mirqab.analyze.statements import SLOW_STATEMENT_MS
-from mirqab.followups import FOLLOWUP_MIN_DAYS, REVERT_PR_NOTE, judge
+from mirqab.followups import FOLLOWUP_MIN_DAYS, IMPROVED_FALL, MIXED_FALL, REVERT_PR_NOTE, judge
 from mirqab.models import (
     DECISION_DECLINED,
     FOLLOWUP_APPLIED,
@@ -22,6 +22,7 @@ from mirqab.models import (
     HYPO_WOULD_USE,
     METRIC_BLOCKS,
     METRIC_MS,
+    NOT_COUNTED_REASONS,
     RESULT_IMPROVED,
     RESULT_MIXED,
     RESULT_NO_CLEAR_CHANGE,
@@ -54,8 +55,10 @@ from mirqab.models import (
     Projection,
     ProjectionTotal,
     Review,
+    SchemaDifference,
     StatisticsCandidate,
     StatisticsTrial,
+    TableInfo,
     TrialResult,
     TrialSummary,
     UsageWindow,
@@ -294,11 +297,22 @@ def projection_sentence(p: Projection) -> str:
             parts = [f"saves nothing · {basis}.", _estimate_change(p)]
     elif p.share_saved_pct <= 0 and p.blocks_per_call_after is None:
         parts = [f"saves nothing · {basis}."]
+    elif p.not_counted_reason == P.NOT_COUNTED_UNDERESTIMATED:
+        blocks = ""
+        if p.blocks_per_call_before is not None and p.blocks_per_call_after is not None:
+            low = min(p.blocks_per_call_after, p.blocks_per_call_before)
+            blocks = f" · blocks per call ~{fmt.num(low)} to {fmt.num(p.blocks_per_call_before)}"
+        parts = [f"not counted: {P.UNDERESTIMATED_SENTENCE}{blocks} · {basis}."]
     else:
         blocks = ""
         if p.blocks_per_call_before is not None and p.blocks_per_call_after is not None:
             blocks = f" · blocks per call {fmt.num(p.blocks_per_call_before)} → ~{fmt.num(p.blocks_per_call_after)}"
-        lead = "saves" if p.counted else "not counted. If production used it:"
+        if p.counted:
+            lead = "saves"
+        elif p.not_counted_reason == P.NOT_COUNTED_STAGING_NO_GAIN:
+            lead = "not counted. Estimate:"
+        else:
+            lead = "not counted. If production used it:"
         parts = [f"{lead} ~{saved}{blocks} · {basis}."]
     return " ".join([*parts, p.reason] if p.reason else parts)
 
@@ -312,7 +326,7 @@ def projection_clause(f: Finding) -> str:
     if estimate is not None and estimate.share_saved_pct > 0:
         low = " (low confidence)" if estimate.confidence == P.CONFIDENCE_LOW else ""
         return f"Expected ~{fmt.pct(estimate.share_saved_pct)} saved{low}."
-    clauses = [P.NOT_COUNTED_CLAUSE] if P.not_counted(f) else []
+    clauses = [P.not_counted_clause(f)] if P.not_counted(f) else []
     if ceiling is not None and ceiling.share_saved_pct > 0:
         clauses.append(f"Expected up to {fmt.pct(ceiling.share_saved_pct)} saved.")
     elif estimate is not None:
@@ -320,21 +334,40 @@ def projection_clause(f: Finding) -> str:
     return " ".join(clauses)
 
 
-def projection_total_text(t: ProjectionTotal | None, short: bool = False) -> str:
-    if t is None:
-        return ""
-    if short:
-        text = f"Expected if all are applied: ~{fmt.pct(t.share_saved_pct)}" if t.estimated else ""
-        if t.ceilings:
-            more = f"up to {fmt.pct(t.ceiling_share_pct)}{' more' if text else ''} from options Mirqab cannot test"
-            text = f"{text}, {more}" if text else f"Expected: {more}"
-        return text + "." if text else ""
-    parts = []
+def nothing_counted(t: ProjectionTotal) -> bool:
+    return not t.estimated or fmt.pct(t.share_saved_pct) == "0.0%"
+
+
+def nothing_counted_reason(t: ProjectionTotal, short: bool = False) -> str:
+    if t.not_counted:
+        return "; ".join(P.NOT_COUNTED_SHORT[r] + ("" if short else f" ({fmt.plural(t.not_counted[r], 'finding')})")
+                         for r in NOT_COUNTED_REASONS if r in t.not_counted)
     if t.estimated:
-        parts.append(f"Expected if every suggestion is applied: ~{fmt.pct(t.share_saved_pct)} of database time "
-                     f"({_daily(t.hours_per_day_saved)}).")
+        return "no estimate shows a saving"
+    return "only the most each suggestion could save is known"
+
+
+def projection_total_text(t: ProjectionTotal | None, short: bool = False) -> str:
+    if t is None or not (t.estimated or t.ceilings or t.not_counted):
+        return ""
+    none = nothing_counted(t)
+    if short:
+        if none:
+            text = f"No saving can be counted yet: {nothing_counted_reason(t, short=True)}; see each finding."
+            if t.ceilings:
+                text += f" Up to {fmt.pct(t.ceiling_share_pct)} from options Mirqab cannot test."
+            return text
+        text = f"Expected if all are applied: ~{fmt.pct(t.share_saved_pct)}"
+        if t.ceilings:
+            text += f", up to {fmt.pct(t.ceiling_share_pct)} more from options Mirqab cannot test"
+        return text + "."
+    if none:
+        parts = [f"No saving can be counted yet: {nothing_counted_reason(t)}; see each finding."]
+    else:
+        parts = [f"Expected if every suggestion is applied: ~{fmt.pct(t.share_saved_pct)} of database time "
+                 f"({_daily(t.hours_per_day_saved)})."]
     if t.ceilings:
-        further = "a further " if t.estimated else ""
+        further = "" if none else "a further "
         parts.append("Suggestions Mirqab cannot estimate (code or schema changes, new statistics) could save up to "
                      f"{further}{fmt.pct(t.ceiling_share_pct)} ({_daily(t.ceiling_hours_per_day)}).")
     return " ".join(parts)
@@ -421,6 +454,8 @@ def statistics_trial_bullets(c: StatisticsCandidate, t: StatisticsTrial) -> list
             f" with {t.sample_values}" if t.sample_values else "")
         out.append(("Measured", f"{fmt.change(before.blocks, after.blocks, 'block per call', 'blocks per call')} · "
                                 f"{fmt.ms(before.ms)} → {fmt.ms(after.ms)} · {runs}"))
+    if schema := schema_difference_sentence(t.schema_difference):
+        out.append(("Schema", schema))
     if t.trial_rows is not None and t.production_rows and t.trial_rows < SMALL_TRIAL_RATIO * t.production_rows:
         rows = fmt.rows(t.trial_rows)
         out.append(("", f"The trial table has {rows} {'row' if rows == '1' else 'rows'}; production has "
@@ -438,17 +473,17 @@ def usage_window_text(w: UsageWindow | None, required_days: int | None = None) -
     if w is None:
         return ""
     if w.kind == USAGE_SINCE_RESET:
-        text = (f"Index usage counts cover {fmt.duration(w.days or 0)}, since the statistics reset on "
-                f"{fmt.when(w.since)}.")
+        text = (f"Index usage counts cover {fmt.duration(w.days or 0)}, since the index usage statistics "
+                f"(pg_stat_database) were reset on {fmt.when(w.since)}.")
         if required_days and (w.days or 0) < required_days:
             text += (f" That is less than the {required_days} days Mirqab wants before calling an index unused, so "
                      "treat the unused list as provisional.")
         return text
     if w.kind == USAGE_LOWER_BOUND:
         return (f"Index usage counts cover at least {fmt.duration(w.days or 0)} (since {fmt.day(w.since)}, the oldest "
-                "recorded index scan; the statistics were never reset).")
-    return ("How long the index usage counts cover is not known: the statistics were never reset and no index has a "
-            "recorded last scan.")
+                "recorded index scan; the index usage statistics (pg_stat_database) were never reset).")
+    return ("How long the index usage counts cover is not known: the index usage statistics (pg_stat_database) were "
+            "never reset and no index has a recorded last scan.")
 
 
 def trial_title(t: TrialResult) -> str:
@@ -552,9 +587,8 @@ def _measure_text(t: TrialResult) -> str:
     if t.unanalyzed_tables:
         return "not measured, so only the plans are compared"
     if t.missing_samples:
-        names = ", ".join(f"${n}" for n in t.missing_samples)
-        return (f"not measured: no sample value for {names} in the trial database's statistics, so only the plans "
-                "are compared")
+        missing = fmt.missing_samples(t.missing_samples, t.missing_columns)
+        return f"not measured: {missing}, so only the plans are compared"
     before, after = t.measured_before, t.measured_after
     if t.status == TRIAL_ALREADY_PRESENT:
         if after is None:
@@ -573,6 +607,29 @@ def _measure_text(t: TrialResult) -> str:
                 f"{fmt.count(after.blocks, 'block per call', 'blocks per call')}, {fmt.ms(after.ms)} · {runs}")
     return (f"{fmt.change(before.blocks, after.blocks, 'block per call', 'blocks per call')} · {fmt.ms(before.ms)} → "
             f"{fmt.ms(after.ms)} · {runs}")
+
+
+WAIT_SHOWN_S = 1.0
+
+
+def build_text(seconds: float, wait: float | None) -> str:
+    text = f"built in {fmt.ms(seconds * 1000)}"
+    if wait is not None and wait >= WAIT_SHOWN_S:
+        text += f" ({fmt.num(wait)} s of it waiting for other transactions on the trial database to finish)"
+    return text
+
+
+def schema_difference_sentence(d: SchemaDifference | None) -> str:
+    """How the statement's tables' indexes on the trial database differ from production's; empty when they match."""
+    if d is None or not (d.staging_only or d.production_only):
+        return ""
+    parts = []
+    if d.plan_uses:
+        parts.append(f"Staging's plan uses {fmt.and_(d.plan_uses)}, which production does not have, so staging plans "
+                     "this statement differently.")
+    parts.append(f"Indexes on {fmt.and_(d.tables)}: {len(d.staging_only)} only on staging, "
+                 f"{len(d.production_only)} only on production.")
+    return " ".join(parts)
 
 
 def analyze_advice(tables: list[str]) -> str:
@@ -611,9 +668,11 @@ def trial_bullets(t: TrialResult) -> list[tuple[str, str]]:
         out.append(("Measured", measured))
     if advice := analyze_advice(t.unanalyzed_tables):
         out.append(("", advice))
+    if schema := schema_difference_sentence(t.schema_difference):
+        out.append(("Schema", schema))
     parts = []
     if t.build_seconds is not None:
-        parts.append(f"built in {fmt.ms(t.build_seconds * 1000)}")
+        parts.append(build_text(t.build_seconds, t.build_wait_seconds))
     if t.index_bytes is not None:
         parts.append(f"{fmt.size(t.index_bytes)} on the trial database")
     if parts:
@@ -635,7 +694,10 @@ def trial_summary_text(summary: TrialSummary) -> str:
         parts.append(f"{summary.tested} of {summary.candidates} {word} tested")
     if summary.statistics:
         word = "statistics candidate" if summary.statistics == 1 else "statistics candidates"
-        parts.append(f"{summary.statistics_tested} of {summary.statistics} {word} tested")
+        distinct = summary.statistics_distinct
+        same = f" ({distinct} distinct)" if 0 < distinct < summary.statistics else ""
+        parts.append(f"{summary.statistics} {word}{same}")
+        parts.append(f"{summary.statistics_tested} tested")
     return " · ".join([where, *parts])
 
 
@@ -688,9 +750,33 @@ def result_text(fu: Followup) -> str:
     parts = [" and ".join(metric_change(fu, m) for m in deciding)] if deciding else []
     parts += [metric_change(fu, m) for m in METRIC_ORDER if m not in deciding]
     if fu.result == RESULT_TOO_EARLY and fu.after_days is not None:
-        since = f" since the statistics were reset on {fmt.when(fu.reset_at)}" if fu.reset_at else ""
-        parts.insert(0, f"{fmt.duration(fu.after_days)} of data{since}")
+        parts.insert(0, f"{fmt.duration(fu.after_days)} of data{_since_text(fu)}, less than the "
+                        f"{fmt.count(FOLLOWUP_MIN_DAYS, 'day')} needed")
+    if fu.result == RESULT_NO_CLEAR_CHANGE and _fell_by(fu, MIXED_FALL):
+        parts.append(f"improved needs a fall of at least {IMPROVED_FALL:.0%}")
     return f"{word}: " + "; ".join(parts)
+
+
+def _since_text(fu: Followup) -> str:
+    if fu.reset_at:
+        return f" since the statement statistics were reset on {fmt.when(fu.reset_at)}"
+    if fu.after_since is None:
+        return ""
+    if abs((fmt.utc(fu.after_since) - fmt.utc(fu.previous_review_at)).total_seconds()) <= 60:
+        return " since the previous review"
+    return f" since {fmt.when(fu.after_since)}"
+
+
+def _fell_by(fu: Followup, share: float) -> bool:
+    return any(before > 0 and after <= before * (1 - share)
+               for before, after in ((fu.before.mean_ms, fu.after.mean_ms),
+                                     (fu.before.blocks_per_call, fu.after.blocks_per_call)))
+
+
+def followup_title(fu: Followup) -> str:
+    if fu.status == FOLLOWUP_OPEN and fu.current_rank is None and fu.after is not None:
+        return "no longer among the top findings"
+    return FOLLOWUP_TITLES[fu.status]
 
 
 def _writes_text(fu: Followup) -> str:
@@ -720,10 +806,11 @@ def followup_sentence(fu: Followup, short: bool = False) -> str:
     if fu.status == FOLLOWUP_STOPPED:
         return "no longer runs; its replacement cannot be matched automatically."
     if fu.status == FOLLOWUP_OPEN:
+        title = followup_title(fu)
         if fu.result == RESULT_NO_CLEAR_CHANGE:
-            return "still open, no clear change."
-        joiner = {RESULT_IMPROVED: "but ", RESULT_WORSE: "and "}.get(fu.result, "")
-        return f"still open, {joiner}{result_text(fu)}."
+            return f"{title}, no clear change."
+        joiner = {RESULT_IMPROVED: "but ", RESULT_WORSE: "and "}.get(fu.result, "") if title == "still open" else ""
+        return f"{title}, {joiner}{result_text(fu)}."
     if fu.result is None:
         text = "index applied; the statement no longer runs"
     else:
@@ -737,16 +824,25 @@ def followup_sentence(fu: Followup, short: bool = False) -> str:
 
 def followup_intro(review: Review) -> str:
     prev = review.previous_review
+    earlier = f"that review's period ({fmt.when(prev.period_start)} to {fmt.when(prev.period_end)})"
+    p = review.period
+    if review.followup_since is not None:
+        later = f"then since that review ({fmt.when(review.followup_since)} to {fmt.when(p.end)})"
+    elif p is not None and p.start < prev.period_end:
+        later = f"then this period ({fmt.when(p.start)} to {fmt.when(p.end)}), which includes it"
+    else:
+        later = "then this one"
     return (f"What happened to the findings of the review of {fmt.day(prev.generated_at)} "
             f"({fmt.day(prev.period_start)} to {fmt.day(prev.period_end)}). Numbers are per call, from production: "
-            "that review's period, then this one.")
+            f"{earlier}, {later}.")
 
 
 def reset_note(review: Review) -> str:
     r = review.reset_since_previous
     if r is None:
         return ""
-    what = "The server restarted and the statistics were reset" if r.server_restarted else "The statistics were reset"
+    what = ("The server restarted and the statement statistics (pg_stat_statements) were reset" if r.server_restarted
+            else "The statement statistics (pg_stat_statements) were reset")
     since = " since then" if r.period_starts_at_reset else ""
     text = (f"{what} on {fmt.when(r.at)}, after the previous review's period ended, so this comparison uses "
             f"{fmt.duration(r.period_days)} of data{since}.")
@@ -758,6 +854,9 @@ def reset_note(review: Review) -> str:
 def followup_bullets(fu: Followup) -> list[tuple[str, str]]:
     out = [("Previous review", f"finding {fu.previous_rank} on {fmt.day(fu.previous_review_at)}, "
                                f"queryid {fu.queryid}")]
+    if fu.after is not None:
+        out.append(("This review", f"finding {fu.current_rank}" if fu.current_rank is not None
+                    else "no longer among the top findings; its current numbers are in the result"))
     if fu.index:
         out.append(("Index", f"{fu.index} exists on the reviewed database"))
     if fu.status == FOLLOWUP_STOPPED or (fu.after is None and fu.status != FOLLOWUP_APPLIED):
@@ -801,6 +900,18 @@ def low_volume_text(n: int) -> str:
     return f"{n} more statements below the minimum call count also use this table"
 
 
+VACUUM_RULE = ("A table is flagged at 100,000 dead rows or 20% of its live rows, whichever is larger, or when under "
+               "half of its pages are all-visible on a big table.")
+DEAD_SHARE_MIN_ROWS = 1000
+
+
+def dead_rows_text(t: TableInfo) -> str:
+    """Dead rows, with their share of live rows unless the table is small or the share is over 100%."""
+    if max(t.reltuples, t.n_live_tup) < DEAD_SHARE_MIN_ROWS or t.dead_ratio > 1:
+        return f"{t.n_dead_tup:,}"
+    return f"{t.n_dead_tup:,} ({t.dead_ratio:.0%})"
+
+
 def render_markdown(review: Review, slack_preview: list[str] | None = None) -> str:
     out: list[str] = [f"# {review_title(review)}", ""]
     if p := review.period:
@@ -829,7 +940,8 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
         out += ["", total]
     out.append("")
     for f in review.findings:
-        out.append(f"{f.rank}. **{f.label}** — {fmt.pct(f.share_pct)} of database time — {summary_reason(f)}")
+        new = " (new)" if f.new else ""
+        out.append(f"{f.rank}. **{f.label}**{new} — {fmt.pct(f.share_pct)} of database time — {summary_reason(f)}")
     if suggestion := suggestion_lines(review.hypopg):
         out += ["", *suggestion]
     out += _followups(review)
@@ -898,7 +1010,7 @@ def _followups(review: Review) -> list[str]:
     if note := reset_note(review):
         out += ["", note]
     for fu in review.followups:
-        out += ["", f"### {fu.label}: {FOLLOWUP_TITLES[fu.status]}", ""]
+        out += ["", f"### {fu.label}: {followup_title(fu)}", ""]
         out += [f"- {label}: {text}" if label else f"- {text}" for label, text in followup_bullets(fu)]
         if fu.revert_sql:
             out += ["", REVERT_TEXT, "", "```sql", fu.revert_sql, "```", "", revert_note(fu)]
@@ -1008,14 +1120,14 @@ def _hygiene(review: Review) -> list[str]:
             for m in h.fk_missing] or ["None."]
     out += ["", "### Vacuum state of tables used by the findings", ""]
     if h.vacuum:
-        out += ["| Table | Rows | Dead rows | All-visible pages | Last autovacuum | Status |",
+        out += [VACUUM_RULE, "", "| Table | Rows | Dead rows | All-visible pages | Last autovacuum | Status |",
                 "|---|---|---|---|---|---|"]
         for v in h.vacuum:
             t = v.table
             visible = t.all_visible_ratio
-            out.append(f"| {t.qualified} | {fmt.rows(t.reltuples)} | {t.n_dead_tup:,} ({t.dead_ratio:.0%}) | "
+            out.append(f"| {t.qualified} | {fmt.rows(t.reltuples)} | {dead_rows_text(t)} | "
                        f"{'n/a' if visible is None else f'{visible:.0%}'} | {fmt.day(t.last_autovacuum)} | "
-                       f"{v.reason if v.flagged else 'ok'} |")
+                       f"{v.reason if v.flagged else f'ok: under {fmt.rows(v.dead_threshold)} dead rows'} |")
     else:
         out.append("No tables referenced.")
     return out + [""]

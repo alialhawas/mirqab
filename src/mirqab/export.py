@@ -20,6 +20,7 @@ from mirqab.models import (
     Projection,
     ProjectionTotal,
     Review,
+    SchemaDifference,
     StatisticsCandidate,
     TrialResult,
     TrialSummary,
@@ -28,6 +29,7 @@ from mirqab.models import (
 from mirqab.report_markdown import (
     projection_sentence,
     projection_total_text,
+    schema_difference_sentence,
     statistics_result_sentence,
     trial_result_sentence,
     usage_window_text,
@@ -69,6 +71,7 @@ def _trial(t: TrialResult | None) -> dict | None:
         "trial_rows": _int(t.trial_rows),
         "production_rows": _int(t.production_rows),
         "build_ms": _num(t.build_seconds * 1000 if t.build_seconds is not None else None),
+        "build_wait_s": _num(t.build_wait_seconds, 1),
         "index_bytes": t.index_bytes,
         "blocks_before": _num(before.blocks) if before else None,
         "blocks_after": _num(after.blocks) if after else None,
@@ -82,7 +85,15 @@ def _trial(t: TrialResult | None) -> dict | None:
         "existing_index_used": t.existing_used,
         "missing_samples": list(t.missing_samples),
         "unanalyzed_tables": list(t.unanalyzed_tables),
+        "schema_difference": _schema_difference(t.schema_difference),
     }
+
+
+def _schema_difference(d: SchemaDifference | None) -> dict | None:
+    if d is None:
+        return None
+    return {"tables": list(d.tables), "staging_only": list(d.staging_only), "production_only": list(d.production_only),
+            "plan_uses": list(d.plan_uses), "sentence": schema_difference_sentence(d) or None}
 
 
 def _projection(p: Projection | None) -> dict | None:
@@ -94,7 +105,8 @@ def _projection(p: Projection | None) -> dict | None:
             "blocks_per_call_before": _num(p.blocks_per_call_before),
             "blocks_per_call_after": _num(p.blocks_per_call_after), "blocks_per_row": _num(p.blocks_per_row, 4),
             "rows_estimate_before": _num(p.rows_estimate_before), "rows_estimate_after": _num(p.rows_estimate_after),
-            "reason": p.reason or None, "counted": p.counted, "sentence": projection_sentence(p)}
+            "reason": p.reason or None, "counted": p.counted,
+            "not_counted_reason": None if p.counted else p.not_counted_reason, "sentence": projection_sentence(p)}
 
 
 def _projection_total(t: ProjectionTotal | None) -> dict | None:
@@ -103,6 +115,7 @@ def _projection_total(t: ProjectionTotal | None) -> dict | None:
     return {"share_saved_pct": _num(t.share_saved_pct), "hours_per_day_saved": _num(t.hours_per_day_saved),
             "ceiling_share_pct": _num(t.ceiling_share_pct), "ceiling_hours_per_day": _num(t.ceiling_hours_per_day),
             "findings_estimated": t.estimated, "findings_with_ceiling": t.ceilings,
+            "not_counted": dict(t.not_counted),
             "sentence": projection_total_text(t) or None}
 
 
@@ -131,6 +144,8 @@ def _statistics(c: StatisticsCandidate | None) -> dict | None:
             "trial_rows": _int(t.trial_rows),
             "production_rows": _int(t.production_rows),
             "missing_samples": list(t.missing_samples),
+            "unanalyzed_tables": list(t.unanalyzed_tables),
+            "schema_difference": _schema_difference(t.schema_difference),
             "dependencies": [{"columns": list(d.determinants), "column": d.dependent, "degree": _num(d.degree, 4)}
                              for d in t.dependencies],
         }
@@ -183,6 +198,7 @@ def _finding(f: Finding, review: Review) -> dict:
     disk = s.disk_share
     return {
         "rank": f.rank,
+        "new": f.new,
         "label": f.label,
         "kind": f.kind,
         "tables": list(f.tables),
@@ -254,12 +270,14 @@ def _followup(fu: Followup) -> dict:
         "queryid": fu.queryid,
         "previous_rank": fu.previous_rank,
         "previous_review_at": _iso(fu.previous_review_at),
+        "current_rank": fu.current_rank,
         "status": fu.status,
         "index": fu.index,
         "decision": None if d is None else {"kind": d.kind, "reason": d.reason or None, "pr_url": d.pr_url or None},
         "result": fu.result,
         "before": _per_call(fu.before),
         "after": _per_call(fu.after),
+        "after_since": _iso(fu.after_since),
         "writes_slower": fu.writes_slower,
         "read_ms_saved_per_day": _num(fu.read_ms_saved_per_day, 1),
         "write_ms_added_per_day": _num(fu.write_ms_added_per_day, 1),
@@ -273,6 +291,7 @@ def _trial_summary(t: TrialSummary | None) -> dict | None:
         return None
     return {"database": t.database or None, "host": t.host or None, "role": t.role or None, "tested": t.tested,
             "candidates": t.candidates, "statistics_tested": t.statistics_tested, "statistics": t.statistics,
+            "statistics_distinct": t.statistics_distinct,
             "reason": t.reason or None, "warnings": list(t.warnings)}
 
 

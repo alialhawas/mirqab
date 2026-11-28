@@ -26,6 +26,9 @@ import java.util.List;
  * @param missingSamples the placeholder numbers ({@code $n}) for which no sample value was found
  * @param dependencies the functional dependencies {@code ANALYZE} measured on the trial database (empty in documents
  *     of older engines)
+ * @param unanalyzedTables tables on the trial database that have no planner statistics (empty in documents of older
+ *     engines)
+ * @param schemaDifference how the trial tables' indexes differ from production's, or {@code null}
  */
 public record StatisticsTrial(
         StatisticsTrialStatus status,
@@ -45,11 +48,14 @@ public record StatisticsTrial(
         Long trialRows,
         Long productionRows,
         List<Integer> missingSamples,
-        List<Dependency> dependencies) {
+        List<Dependency> dependencies,
+        List<String> unanalyzedTables,
+        SchemaDifference schemaDifference) {
 
     /** Copies the lists so they cannot be changed. */
     public StatisticsTrial {
         missingSamples = Lists.copy(missingSamples);
+        unanalyzedTables = Lists.copy(unanalyzedTables);
         dependencies = Lists.copy(dependencies);
     }
 }

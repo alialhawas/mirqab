@@ -210,7 +210,8 @@ def revert_suggested(fu: Followup) -> bool:
 
 def follow_up(previous: StoredReview, decisions: dict[str, Decision], statements: list[PeriodStatement],
               inactive: frozenset[tuple[str, str]], indexes: list[StoredIndex],
-              writes: list[StoredWrite], reset: StatsReset | None = None) -> list[Followup]:
+              writes: list[StoredWrite], reset: StatsReset | None = None,
+              after_since: datetime | None = None) -> list[Followup]:
     by_key = {(s.rolname, s.queryid): s for s in statements}
     out = []
     for f in previous.findings:
@@ -224,6 +225,7 @@ def follow_up(previous: StoredReview, decisions: dict[str, Decision], statements
         if running:
             item.after = PerCall(current.mean_ms, current.blocks_per_call)
             item.after_days = current.days
+            item.after_since = after_since
             if current.days < FOLLOWUP_MIN_DAYS:
                 item.result = RESULT_TOO_EARLY
                 if reset is not None and reset.period_starts_at_reset \

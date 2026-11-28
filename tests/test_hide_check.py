@@ -105,15 +105,15 @@ def test_a_fall_back_to_a_seq_scan_keeps_the_index():
         "keep: SELECT on UserPresenceSessions falls back to a Seq Scan, cost 12.5 → 81,234")
 
 
-def test_a_cost_that_more_than_doubles_keeps_the_index():
-    review, _ = review_with(FakeHypopg(without=without(plan("Index Scan", 25.0, "IX_UserPresenceSessions_UserId_"
+def test_a_cost_that_rises_by_more_than_a_quarter_keeps_the_index():
+    review, _ = review_with(FakeHypopg(without=without(plan("Index Scan", 15.7, "IX_UserPresenceSessions_UserId_"
                                                                                 "ConnectedAt"))))
     c = checks(review)[DUPLICATE]
     assert c.status == HIDE_KEEP and c.statements[0].outcome == SLOWER
     assert hide_check_text(c, "UserPresenceSessions") == (
         "keep: SELECT on UserPresenceSessions switches to IX_UserPresenceSessions_UserId_ConnectedAt but its cost "
-        "rises 12.5 → 25.0")
-    review, _ = review_with(FakeHypopg(without=without(plan("Index Scan", 24.9, "IX_UserPresenceSessions_UserId_"
+        "rises 12.5 → 15.7")
+    review, _ = review_with(FakeHypopg(without=without(plan("Index Scan", 15.5, "IX_UserPresenceSessions_UserId_"
                                                                                 "ConnectedAt"))))
     assert checks(review)[DUPLICATE].status == HIDE_SAFE
 

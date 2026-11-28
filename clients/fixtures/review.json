@@ -20,10 +20,11 @@
     "ceiling_hours_per_day": 0.283,
     "findings_estimated": 2,
     "findings_with_ceiling": 2,
+    "not_counted": {},
     "sentence": "Expected if every suggestion is applied: ~20% of database time (~21 min/day). Suggestions Mirqab cannot estimate (code or schema changes, new statistics) could save up to a further 16% (~17 min/day)."
   },
   "notes": [
-    "first run: figures cover 14 days since the statistics were last reset (2026-11-08, from pg_stat_statements_info.stats_reset)",
+    "first run: figures cover 14 days since the statement statistics (pg_stat_statements) were last reset (2026-11-08, from pg_stat_statements_info.stats_reset)",
     "1 statement entries show <insufficient privilege>: the reader role needs pg_read_all_stats (or pg_monitor) to see other roles' query text.",
     "1 of 6 findings have no plan; see each finding for the reason."
   ],
@@ -50,6 +51,7 @@
   "findings": [
     {
       "rank": 1,
+      "new": false,
       "label": "UPDATE on UserPresenceSessions",
       "kind": "UPDATE",
       "tables": [
@@ -96,6 +98,7 @@
         "trial_rows": 3000000,
         "production_rows": 3100000,
         "build_ms": null,
+        "build_wait_s": null,
         "index_bytes": null,
         "blocks_before": null,
         "blocks_after": 24.0,
@@ -108,7 +111,25 @@
         "existing_index": "IX_UserPresenceSessions_ConnectionId_Open",
         "existing_index_used": true,
         "missing_samples": [],
-        "unanalyzed_tables": []
+        "unanalyzed_tables": [],
+        "schema_difference": {
+          "tables": [
+            "UserPresenceSessions"
+          ],
+          "staging_only": [
+            "IX_UserPresenceSessions_ConnectionId_Open"
+          ],
+          "production_only": [
+            "PK_UserPresenceSessions",
+            "IX_UserPresenceSessions_ConnectionId",
+            "IX_UserPresenceSessions_UserId",
+            "IX_UserPresenceSessions_UserId_ConnectedAt"
+          ],
+          "plan_uses": [
+            "IX_UserPresenceSessions_ConnectionId_Open"
+          ],
+          "sentence": "Staging's plan uses IX_UserPresenceSessions_ConnectionId_Open, which production does not have, so staging plans this statement differently. Indexes on UserPresenceSessions: 1 only on staging, 4 only on production."
+        }
       },
       "index_projection": {
         "kind": "index",
@@ -124,12 +145,14 @@
         "rows_estimate_after": null,
         "reason": "It would not use the index.",
         "counted": true,
+        "not_counted_reason": null,
         "sentence": "saves nothing · basis: production planner. It would not use the index."
       },
       "option": null
     },
     {
       "rank": 2,
+      "new": false,
       "label": "SELECT on orders",
       "kind": "SELECT",
       "tables": [
@@ -177,6 +200,7 @@
         "trial_rows": 2000000,
         "production_rows": 2400000,
         "build_ms": 250.0,
+        "build_wait_s": 1.5,
         "index_bytes": 2200000,
         "blocks_before": 5200.0,
         "blocks_after": 24.0,
@@ -189,14 +213,26 @@
         "existing_index": null,
         "existing_index_used": null,
         "missing_samples": [],
-        "unanalyzed_tables": []
+        "unanalyzed_tables": [],
+        "schema_difference": {
+          "tables": [
+            "orders"
+          ],
+          "staging_only": [],
+          "production_only": [
+            "orders_legacy_ref_idx",
+            "orders_customer_id_idx"
+          ],
+          "plan_uses": [],
+          "sentence": "Indexes on orders: 0 only on staging, 2 only on production."
+        }
       },
       "index_projection": {
         "kind": "index",
         "share_saved_pct": 19.544,
         "hours_per_day_saved": 0.349,
         "ceiling": false,
-        "basis": "production planner + staging calibration",
+        "basis": "production planner + staging calibration; rows: production planner",
         "confidence": "normal",
         "blocks_per_call_before": 25000.0,
         "blocks_per_call_after": 47.0,
@@ -205,12 +241,14 @@
         "rows_estimate_after": 40.0,
         "reason": null,
         "counted": true,
-        "sentence": "saves ~20% of database time (~21 min/day) · blocks per call 25,000 → ~47 · basis: production planner + staging calibration."
+        "not_counted_reason": null,
+        "sentence": "saves ~20% of database time (~21 min/day) · blocks per call 25,000 → ~47 · basis: production planner + staging calibration; rows: production planner."
       },
       "option": null
     },
     {
       "rank": 3,
+      "new": false,
       "label": "GetCurrentUser",
       "kind": "SELECT",
       "tables": [
@@ -254,12 +292,14 @@
           "rows_estimate_after": null,
           "reason": "Mirqab cannot apply or test a code change.",
           "counted": true,
+          "not_counted_reason": null,
           "sentence": "up to 8.4% of database time (~9 min/day): the statement's whole share. Mirqab cannot apply or test a code change."
         }
       }
     },
     {
       "rank": 4,
+      "new": false,
       "label": "route=/api/orders controller=orders action=index",
       "kind": "SELECT",
       "tables": [
@@ -304,12 +344,14 @@
           "rows_estimate_after": null,
           "reason": "Mirqab cannot apply or test a code change.",
           "counted": true,
+          "not_counted_reason": null,
           "sentence": "up to 7.5% of database time (~8 min/day): the statement's whole share. Mirqab cannot apply or test a code change."
         }
       }
     },
     {
       "rank": 5,
+      "new": true,
       "label": "SELECT on ledger_entries",
       "kind": "SELECT",
       "tables": [
@@ -341,6 +383,7 @@
     },
     {
       "rank": 6,
+      "new": false,
       "label": "UPDATE on Stages",
       "kind": "UPDATE",
       "tables": [
@@ -386,6 +429,7 @@
       "queryid": "101",
       "previous_rank": 1,
       "previous_review_at": "2026-11-07T06:00:00Z",
+      "current_rank": 1,
       "status": "applied",
       "index": "IX_UserPresenceSessions_ConnectionId",
       "decision": {
@@ -402,6 +446,7 @@
         "mean_ms": 36.0,
         "blocks_per_call": 507.0
       },
+      "after_since": "2026-11-08T06:00:00Z",
       "writes_slower": false,
       "read_ms_saved_per_day": -1991998.9,
       "write_ms_added_per_day": 4150.0,
@@ -413,6 +458,7 @@
       "queryid": "104",
       "previous_rank": 2,
       "previous_review_at": "2026-11-07T06:00:00Z",
+      "current_rank": 4,
       "status": "applied",
       "index": "orders_customer_id_idx",
       "decision": null,
@@ -425,6 +471,7 @@
         "mean_ms": 40.0,
         "blocks_per_call": 400.0
       },
+      "after_since": "2026-11-08T06:00:00Z",
       "writes_slower": false,
       "read_ms_saved_per_day": 6720000.0,
       "write_ms_added_per_day": null,
@@ -436,6 +483,7 @@
       "queryid": "106",
       "previous_rank": 3,
       "previous_review_at": "2026-11-07T06:00:00Z",
+      "current_rank": 3,
       "status": "declined",
       "index": null,
       "decision": {
@@ -452,6 +500,7 @@
         "mean_ms": 0.6,
         "blocks_per_call": 4.0
       },
+      "after_since": "2026-11-08T06:00:00Z",
       "writes_slower": false,
       "read_ms_saved_per_day": null,
       "write_ms_added_per_day": null,
@@ -463,6 +512,7 @@
       "queryid": "105",
       "previous_rank": 4,
       "previous_review_at": "2026-11-07T06:00:00Z",
+      "current_rank": null,
       "status": "stopped",
       "index": null,
       "decision": null,
@@ -472,6 +522,7 @@
         "blocks_per_call": 3000.0
       },
       "after": null,
+      "after_since": null,
       "writes_slower": false,
       "read_ms_saved_per_day": null,
       "write_ms_added_per_day": null,
@@ -483,6 +534,7 @@
       "queryid": "103",
       "previous_rank": 5,
       "previous_review_at": "2026-11-07T06:00:00Z",
+      "current_rank": 2,
       "status": "in_progress",
       "index": null,
       "decision": {
@@ -499,6 +551,7 @@
         "mean_ms": 140.0,
         "blocks_per_call": 25000.0
       },
+      "after_since": "2026-11-08T06:00:00Z",
       "writes_slower": false,
       "read_ms_saved_per_day": null,
       "write_ms_added_per_day": null,
@@ -510,6 +563,7 @@
       "queryid": "102",
       "previous_rank": 6,
       "previous_review_at": "2026-11-07T06:00:00Z",
+      "current_rank": 6,
       "status": "open",
       "index": null,
       "decision": null,
@@ -522,6 +576,7 @@
         "mean_ms": 1454.0,
         "blocks_per_call": 30.0
       },
+      "after_since": "2026-11-08T06:00:00Z",
       "writes_slower": false,
       "read_ms_saved_per_day": null,
       "write_ms_added_per_day": null,
@@ -534,7 +589,7 @@
       "kind": "lower_bound",
       "since": "2026-08-24T08:00:00Z",
       "days": 90.0,
-      "sentence": "Index usage counts cover at least 90 days (since 2026-08-24, the oldest recorded index scan; the statistics were never reset)."
+      "sentence": "Index usage counts cover at least 90 days (since 2026-08-24, the oldest recorded index scan; the index usage statistics (pg_stat_database) were never reset)."
     },
     "unused": [
       {
@@ -655,6 +710,7 @@
     "candidates": 2,
     "statistics_tested": 0,
     "statistics": 0,
+    "statistics_distinct": 0,
     "reason": null,
     "warnings": []
   },

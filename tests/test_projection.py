@@ -14,6 +14,7 @@ from mirqab.models import (
     STATS_CONFIRMED,
     TRIAL_CONFIRMED,
     TRIAL_NOT_USED,
+    TRIAL_SMALL_GAIN,
     UNPROVEN_SESSION,
     CandidateScan,
     ColumnStat,
@@ -54,6 +55,12 @@ def index_finding(candidate=INDEX, scan=None, hypothetical=None, trial=None, **c
     f.facts = facts(**(columns or {"customer_id": stat("customer_id", n_distinct=60_000)}))
     f.candidate_scan = scan or CandidateScan("orders", ["customer_id"])
     f.hypothetical, f.trial = hypothetical, trial
+    return f
+
+
+def f_with(p: Projection):
+    f = finding(ORDERS, None)
+    f.index_projection = p
     return f
 
 
@@ -154,7 +161,8 @@ def test_planner_rows_and_staging_calibration():
     f = index_finding(hypothetical=HypotheticalResult("would_use", index_bytes=8192 * 1000, plan_node="Index Scan",
                                                       plan_rows=40.0), trial=confirmed())
     p = P.project_index(f)
-    assert p.basis == "production planner + staging calibration" and p.confidence == "normal"
+    assert p.basis == "production planner + staging calibration; rows: production planner" and p.confidence == "normal"
+    assert p.counted and p.not_counted_reason is None
     assert p.blocks_per_row == pytest.approx((24 - 2) / 20)
     assert p.blocks_per_call_before == 25_000 and p.blocks_per_call_after == pytest.approx(40 * 1.1 + 3)
     assert p.share_saved_pct == pytest.approx(20 * (1 - 47 / 25_000))
@@ -170,7 +178,8 @@ def test_statistics_only_selectivity_with_a_default_range():
     assert p.rows_estimate_after == pytest.approx(rows)
     assert p.blocks_per_row == pytest.approx(1 + 1 / 262)
     assert p.blocks_per_call_after == pytest.approx(rows * (1 + 1 / 262) + 3)
-    assert p.basis == "production statistics only" and p.confidence == "low"
+    assert p.basis == "production statistics only; rows: production statistics" and p.confidence == "low"
+    assert not p.counted and p.not_counted_reason == "untested"
     assert "The production planner was not asked" in p.reason
     assert "The range on created_at uses the planner's default for an unknown range (one third of the rows)." \
         in p.reason
@@ -220,8 +229,10 @@ def test_the_planner_would_not_use_it_so_nothing_is_saved():
 def test_an_unproven_planner_answer_still_projects_and_says_why():
     f = index_finding(hypothetical=HypotheticalResult("would_not_use", reason=UNPROVEN_SESSION))
     p = P.project_index(f)
-    assert p.share_saved_pct > 0 and p.basis == "production statistics only" and p.counted
+    assert p.share_saved_pct > 0 and p.basis == "production statistics only; rows: production statistics"
+    assert not p.counted and p.not_counted_reason == "untested"
     assert "production planner's answer cannot be proven" in p.reason
+    assert projection_clause(f_with(p)) == "Not counted: neither the production planner nor staging tested the index."
 
 
 @pytest.mark.parametrize("hypothetical", [None, HypotheticalResult("not_run", reason="hypopg is not installed"),
@@ -230,9 +241,11 @@ def test_unused_on_staging_without_a_planner_answer_is_shown_but_not_counted(hyp
     f = index_finding(hypothetical=hypothetical, trial=TrialResult(TRIAL_NOT_USED))
     f.index_projection = p = P.project_index(f)
     assert not p.counted and p.share_saved_pct > 0 and p.blocks_per_call_after < p.blocks_per_call_before
+    assert p.not_counted_reason == "staging_not_used"
     sentence = projection_sentence(p)
     assert sentence.startswith("not counted. If production used it: ~")
-    assert f" · blocks per call 25,000 → ~{P.fmt.num(p.blocks_per_call_after)} · basis: production statistics only." \
+    blocks = P.fmt.num(p.blocks_per_call_after)
+    assert f" · blocks per call 25,000 → ~{blocks} · basis: production statistics only; rows: production statistics." \
         in sentence
     if hypothetical is not None and hypothetical.status == "would_not_use":
         assert "through Metabase the production planner's answer cannot be proven" in p.reason
@@ -256,7 +269,7 @@ def test_the_production_planner_saying_yes_counts_whatever_staging_said():
     f = index_finding(hypothetical=HypotheticalResult("would_use", index_bytes=8192, plan_rows=4.0),
                       trial=TrialResult(TRIAL_NOT_USED))
     f.index_projection = p = P.project_index(f)
-    assert p.counted and p.basis == "production planner only"
+    assert p.counted and p.basis == "production planner only; rows: production planner"
     assert "Staging did not use the index; this assumes production would." in p.reason
     assert P.total(review_with(f)).share_saved_pct == pytest.approx(p.share_saved_pct)
     assert projection_clause(f).startswith("Expected ~")
@@ -264,7 +277,7 @@ def test_the_production_planner_saying_yes_counts_whatever_staging_said():
 
 def test_staging_calibration_without_the_planner_and_few_rows_are_low_confidence():
     p = P.project_index(index_finding(trial=confirmed(blocks=8.0, rows=3.0, index_bytes=None)))
-    assert p.basis == "production statistics + staging calibration"
+    assert p.basis == "production statistics + staging calibration; rows: production statistics" and p.counted
     assert p.blocks_per_row == pytest.approx((8 - 2) / 3)
     assert p.confidence == "low" and "staging read only 3 rows per call through the index" in p.reason
 
@@ -274,6 +287,78 @@ def test_loops_multiply_the_rows_and_the_descent():
                       trial=confirmed())
     p = P.project_index(f)
     assert p.rows_estimate_after == 22.0 and p.blocks_per_call_after == pytest.approx(22 * 1.1 + 11)
+
+
+# --- which rows, and what is counted -----------------------------------------------------------------------------
+
+PAIR = candidate_index_sql("orders", ["a", "b"])
+
+
+def pair_finding(estimated=1.0, dependencies=None, table="orders", hypothetical=None, trial=None):
+    f = index_finding(PAIR, CandidateScan("orders", ["a", "b"]), hypothetical, trial,
+                      a=stat("a", n_distinct=100), b=stat("b", n_distinct=1_000))
+    stats = StatisticsTrial(STATS_CONFIRMED, trial_rows=50_000, staging_distinct={"a": 40, "b": 400},
+                            dependencies=[Dependency(["b"], "a", 1.0)] if dependencies is None else dependencies)
+    f.statistics = StatisticsCandidate("public", table, ["a", "b"], "CREATE STATISTICS …", estimated, trial=stats)
+    f.statistics.projection = P.project_statistics(f)
+    return f
+
+
+def test_rows_corrected_by_staging_dependencies_win_over_a_lower_planner_estimate():
+    f = pair_finding(hypothetical=HypotheticalResult("would_use", index_bytes=8192, plan_rows=24.0), trial=confirmed())
+    p = P.project_index(f)
+    assert p.rows_estimate_after == pytest.approx(2_400_000 / 1_000)
+    assert p.basis == "production planner + staging calibration; rows: production statistics corrected by staging " \
+                      "dependencies"
+    assert p.counted and p.not_counted_reason is None
+    planner = P.project_index(pair_finding(dependencies=[Dependency(["b"], "a", 0.0)], trial=confirmed(),
+                              hypothetical=HypotheticalResult("would_use", index_bytes=8192, plan_rows=4_000.0)))
+    assert planner.rows_estimate_after == 4_000.0 and planner.basis.endswith("; rows: production planner")
+
+
+def test_a_known_underestimate_without_corrected_rows_is_a_range_and_not_counted():
+    f = pair_finding(dependencies=[], hypothetical=HypotheticalResult("would_use", index_bytes=8192, plan_rows=1.0),
+                     trial=confirmed())
+    f.index_projection = p = P.project_index(f)
+    assert not p.counted and p.not_counted_reason == "underestimated_rows" and p.share_saved_pct > 0
+    assert projection_sentence(p).startswith(
+        "not counted: the planner's row estimate for this scan is known to be too low, so the saving cannot be "
+        f"estimated yet · blocks per call ~{P.fmt.num(p.blocks_per_call_after)} to 25,000 · basis: production planner "
+        "+ staging calibration; rows: production planner.")
+    assert projection_clause(f) == "Not counted: the row estimate is known to be too low. Expected up to 20% saved."
+    t = P.total(review_with(f))
+    assert (t.estimated, t.not_counted) == (0, {"underestimated_rows": 1})
+    assert projection_total_text(t) == (
+        "No saving can be counted yet: the row estimate is known to be too low (1 finding); see each finding. "
+        f"Suggestions Mirqab cannot estimate (code or schema changes, new statistics) could save up to 20% "
+        f"(~{P.fmt.hours(PER_DAY)}/day).")
+    assert projection_total_text(t, short=True) == ("No saving can be counted yet: the row estimate is known to be too "
+                                                    "low; see each finding. Up to 20% from options Mirqab cannot test.")
+    other = pair_finding(dependencies=[], table="customers", trial=confirmed(),
+                         hypothetical=HypotheticalResult("would_use", index_bytes=8192, plan_rows=1.0))
+    assert P.project_index(other).counted
+
+
+@pytest.mark.parametrize("before, after, reason", [(7.0, 10.0, None), (10.0, 12.0, "staging_no_gain"),
+                                                     (900.0, 1_200.0, "staging_no_gain"),
+                                                     (3.0, 4.0, None), (900.0, 500.0, None)])
+def test_staging_that_measured_no_gain_is_not_counted(before, after, reason):
+    trial = TrialResult(TRIAL_SMALL_GAIN, measured_before=Measurement(before, 1.0, 3),
+                        measured_after=Measurement(after, 1.0, 3))
+    f = index_finding(hypothetical=HypotheticalResult("would_use", index_bytes=8192, plan_rows=4.0), trial=trial)
+    f.index_projection = p = P.project_index(f)
+    assert p.not_counted_reason == reason and p.counted is (reason is None)
+    if reason:
+        pair = f"{P.fmt.num(before)} → {P.fmt.num(after)} blocks per call"
+        assert p.reason.startswith(f"Staging measured no gain ({pair}).")
+        assert projection_sentence(p).startswith("not counted. Estimate: ~")
+        assert projection_clause(f) == "Not counted: staging measured no gain."
+
+
+def test_staging_use_counts_only_without_a_production_planner_answer():
+    p = P.project_index(index_finding(hypothetical=HypotheticalResult("not_run", reason="hypopg is not installed"),
+                                      trial=confirmed()))
+    assert p.counted and p.basis == "production statistics + staging calibration; rows: production statistics"
 
 
 # --- statistics ------------------------------------------------------------------------------------------------
@@ -380,7 +465,7 @@ def test_markdown_and_slack_show_the_projection(reviews):
     assert markdown.index("Expected if every suggestion is applied") < markdown.index("1. **")
     orders = next(f for f in full.findings if f.tables == ["orders"])
     line = ("Expected on production: saves ~20% of database time (~21 min/day) · blocks per call 25,000 → ~47 · "
-            "basis: production planner + staging calibration.")
+            "basis: production planner + staging calibration; rows: production planner.")
     assert line in markdown
     assert markdown.index(line) > markdown.index("Tested on") and "Expected ~20% saved." in markdown
     assert f"*Expected on production:* {projection_sentence(orders.index_projection)}" in render_finding(orders, full)
@@ -403,7 +488,8 @@ def test_json_carries_every_projection(reviews):
     doc = review_to_dict(full)
     assert doc["projection"]["share_saved_pct"] == round(full.projection.share_saved_pct, 3)
     orders = next(f for f in doc["findings"] if f["tables"] == ["orders"])
-    assert orders["index_projection"]["basis"] == "production planner + staging calibration"
+    assert orders["index_projection"]["basis"] == "production planner + staging calibration; rows: production planner"
+    assert orders["index_projection"]["not_counted_reason"] is None
     assert orders["index_projection"]["blocks_per_call_after"] == 47.0 and orders["option"] is None
     frequent = next(f for f in doc["findings"] if f["rule"] == "high_frequency")
     assert frequent["option"]["projection"]["ceiling"] is True and frequent["index_projection"] is None

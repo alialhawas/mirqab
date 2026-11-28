@@ -173,9 +173,18 @@ would use it." or "Planner: would not use it." comes before the trial clause.
 
 Last comes the [production projection](how-it-works.md#production-projection): "Expected ~20% saved." (with
 "(low confidence)" when the evidence is thin), "Expected up to 8.4% saved." when only a ceiling is known (a code or
-schema change, or new statistics), "Not counted: staging did not use the index." when staging's planner rejected the
-index and the production planner was not asked, or "Not expected to save time." The line under the summary's first line gives the
-total: "Expected if all are applied: ~20%, up to 16% more from options Mirqab cannot test."
+schema change, or new statistics), "Not expected to save time.", or, for an index estimate that is
+[not counted](how-it-works.md#candidate-index):
+
+- "Not counted: staging did not use the index." (the production planner was not asked)
+- "Not counted: staging measured no gain."
+- "Not counted: the row estimate is known to be too low."
+- "Not counted: neither the production planner nor staging tested the index."
+
+The line under the summary's first line gives the total: "Expected if all are applied: ~20%, up to 16% more from
+options Mirqab cannot test.", or, when nothing counts, "No saving can be counted yet: staging did not use the index;
+see each finding. Up to 16% from options Mirqab cannot test." A finding that was not among the previous
+review's ends its bold line with " · new".
 
 ## What is sent to the LLM
 

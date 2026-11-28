@@ -225,6 +225,8 @@ public final class MirqabClient {
         }
         if (!doc.has("projection")) {
             doc.putNull("projection");
+        } else if (doc.get("projection") instanceof ObjectNode total && !total.has("not_counted")) {
+            total.putObject("not_counted");
         }
         if (!doc.has("hypopg")) {
             doc.putNull("hypopg");
@@ -242,7 +244,7 @@ public final class MirqabClient {
             hygiene.putNull("usage_window");
         }
         if (doc.path("trial") instanceof ObjectNode trial) {
-            for (String field : List.of("statistics_tested", "statistics")) {
+            for (String field : List.of("statistics_tested", "statistics", "statistics_distinct")) {
                 if (!trial.has(field)) {
                     trial.put(field, 0);
                 }
@@ -250,20 +252,26 @@ public final class MirqabClient {
         }
         for (JsonNode finding : doc.path("findings")) {
             if (finding instanceof ObjectNode f) {
-                if (!f.has("hypothetical")) {
-                    f.putNull("hypothetical");
-                }
-                for (String field : List.of("statistics", "index_projection", "option")) {
+                for (String field : List.of("hypothetical", "statistics", "index_projection", "option", "new")) {
                     if (!f.has(field)) {
                         f.putNull(field);
                     }
                 }
+                putNullIfMissing(f.path("trial"), "build_wait_s", "schema_difference");
+                putNullIfMissing(f.path("index_projection"), "not_counted_reason");
+                putNullIfMissing(f.path("option").path("projection"), "not_counted_reason");
                 if (f.path("statistics") instanceof ObjectNode statistics) {
                     if (!statistics.has("projection")) {
                         statistics.putNull("projection");
                     }
-                    if (statistics.path("trial") instanceof ObjectNode trial && !trial.has("dependencies")) {
-                        trial.putArray("dependencies");
+                    putNullIfMissing(statistics.path("projection"), "not_counted_reason");
+                    if (statistics.path("trial") instanceof ObjectNode trial) {
+                        for (String field : List.of("dependencies", "unanalyzed_tables")) {
+                            if (!trial.has(field)) {
+                                trial.putArray(field);
+                            }
+                        }
+                        putNullIfMissing(trial, "schema_difference");
                     }
                 }
             }
@@ -273,14 +281,20 @@ public final class MirqabClient {
                 if (!f.has("notes")) {
                     f.putArray("notes");
                 }
-                for (String field : List.of("read_ms_saved_per_day", "write_ms_added_per_day")) {
-                    if (!f.has(field)) {
-                        f.putNull(field);
-                    }
-                }
+                putNullIfMissing(f, "read_ms_saved_per_day", "write_ms_added_per_day", "current_rank", "after_since");
             }
         }
         return doc;
+    }
+
+    private static void putNullIfMissing(JsonNode node, String... fields) {
+        if (node instanceof ObjectNode object) {
+            for (String field : fields) {
+                if (!object.has(field)) {
+                    object.putNull(field);
+                }
+            }
+        }
     }
 
     private static String describe(JsonProcessingException e) {

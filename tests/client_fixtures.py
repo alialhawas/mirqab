@@ -94,7 +94,8 @@ def full_review() -> Review:
                                                             ["ConnectionId"], '("DisconnectedAt" IS NULL)')]}
     clock = itertools.count(0.0, 0.25)
     with mock.patch.object(trial, "open_trial",
-                           lambda dsn, settings: FakeTrialDatabase(settings=settings, existing_indexes=existing)), \
+                           lambda dsn, settings: FakeTrialDatabase(settings=settings, existing_indexes=existing,
+                                                                   build_wait=1.5)), \
             mock.patch.object(trial, "time", SimpleNamespace(monotonic=lambda: next(clock))):
         trial.run_trials(review, CONFIG, source)
     review.llm, reason = llm.explain(review, CONFIG, transport=_llm_answer(review))

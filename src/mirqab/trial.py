@@ -10,6 +10,7 @@ import json
 import re
 import secrets
 import statistics
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -53,6 +54,7 @@ from mirqab.models import (
     Measurement,
     PlanSummary,
     Review,
+    SchemaDifference,
     StatisticsTrial,
     TrialResult,
     TrialSummary,
@@ -141,7 +143,8 @@ SELECT ic.relname AS name,
        (SELECT bool_and(oc.opcdefault)
           FROM unnest(i.indclass::oid[]) WITH ORDINALITY AS k(opc, ord)
           JOIN pg_opclass oc ON oc.oid = k.opc
-         WHERE k.ord <= i.indnkeyatts) AS default_opclasses
+         WHERE k.ord <= i.indnkeyatts) AS default_opclasses,
+       pg_get_indexdef(i.indexrelid) AS definition
   FROM pg_index i
   JOIN pg_class ic ON ic.oid = i.indexrelid
   JOIN pg_am am ON am.oid = ic.relam
@@ -194,6 +197,10 @@ SELECT e.dependencies::text AS dependencies,
   JOIN pg_namespace n ON n.oid = s.stxnamespace
   JOIN pg_stats_ext e ON e.statistics_schemaname = n.nspname AND e.statistics_name = s.stxname
  WHERE n.nspname = {schema} AND s.stxname = {name}"""
+
+PROGRESS_SQL = """/* mirqab:trial_progress */
+SELECT phase FROM pg_stat_progress_create_index WHERE pid = {pid}"""
+PROGRESS_POLL_S = 0.5
 
 LOCK_SQL = "SELECT pg_try_advisory_lock(hashtext('mirqab_trial')) AS locked"
 
@@ -385,6 +392,50 @@ def equivalent_index(rows: list[dict], candidate: Candidate) -> str | None:
     return None
 
 
+# --- the trial tables' indexes against production's ------------------------------------------------------------
+
+_INDEX_NAME = re.compile(r'^CREATE (UNIQUE )?INDEX (?:"(?:[^"]|"")+"|\S+) ON ')
+
+
+def index_key(method: str, has_expressions: bool, columns: list[str], include: list[str], predicate: str | None,
+              definition: str | None) -> tuple:
+    """What makes two indexes the same, whatever their names: for a plain btree its columns, included columns and
+    normalized condition; for any other index its definition without the name."""
+    if method == "btree" and not has_expressions:
+        return ("btree", tuple(columns), frozenset(include), normalize_predicate(predicate))
+    return ("definition", _INDEX_NAME.sub(r"CREATE \1INDEX ON ", definition or ""))
+
+
+def schema_difference(db: "TrialDatabase", f: Finding) -> SchemaDifference | None:
+    """The valid indexes of the statement's tables that only staging or only production has, and those of
+    staging's that a staging plan of the statement used. None when production's index list is not known or the
+    trial database cannot be read."""
+    if f.facts is None or f.facts.indexes is None or not f.tables:
+        return None
+    diff = SchemaDifference(tables=list(dict.fromkeys(bare_name(t) for t in f.tables)))
+    for table in diff.tables:
+        production = [ix for ix in f.facts.table_indexes(table) or [] if ix.is_valid]
+        try:
+            staging = db.table_indexes('"' + table.replace('"', '""') + '"')
+        except (TrialError, SourceError):
+            return None
+        production_keys = {index_key(ix.method, ix.has_expressions, ix.columns, ix.include, ix.predicate,
+                                     ix.definition) for ix in production}
+        staging_keys = set()
+        for row in staging:
+            key = index_key(str(row["method"]), collect.to_bool(row["has_expressions"]),
+                            collect.to_list(row["columns"]), collect.to_list(row.get("include_columns")),
+                            row.get("predicate"), row.get("definition"))
+            staging_keys.add(key)
+            if key not in production_keys:
+                diff.staging_only.append(str(row["name"]))
+        diff.production_only += [ix.name for ix in production
+                                 if index_key(ix.method, ix.has_expressions, ix.columns, ix.include, ix.predicate,
+                                              ix.definition) not in staging_keys]
+    diff.plan_uses = sorted(n for n in db.plan_indexes if n in diff.staging_only)
+    return diff
+
+
 # --- a statistics candidate: rebuilt from its parsed parts -----------------------------------------------------
 
 
@@ -455,6 +506,10 @@ class TrialDatabase:
         self.host = host
         self._created: set[str] = set()
         self._created_statistics: dict[tuple[str, str], tuple[str, str]] = {}
+        self._progress_dsn: str | None = None
+        self._indexes: dict[str, list[dict]] = {}
+        self.plan_indexes: set[str] = set()
+        self.last_build_wait: float | None = None
 
     @classmethod
     def connect(cls, dsn: str, settings: TrialSettings, connect_timeout: int = 15) -> "TrialDatabase":
@@ -463,6 +518,7 @@ class TrialDatabase:
         except psycopg.Error as exc:
             raise TrialError(f"could not connect to the trial database: {_message(exc)}") from None
         db = cls(conn, settings, describe_host(dsn))
+        db._progress_dsn = dsn
         try:
             db._prepare()
         except TrialError:
@@ -499,10 +555,13 @@ class TrialDatabase:
         _require_select(select_sql)
         if analyze:
             text = "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + select_sql
-            return _explain_output(self._execute_read_only(text, self.settings.statement_timeout_ms))
-        text = ("EXPLAIN (GENERIC_PLAN, FORMAT JSON) " if generic else "EXPLAIN (FORMAT JSON) ") + select_sql
-        check_read_only(text)
-        return _explain_output(self._execute(text))
+            output = _explain_output(self._execute_read_only(text, self.settings.statement_timeout_ms))
+        else:
+            text = ("EXPLAIN (GENERIC_PLAN, FORMAT JSON) " if generic else "EXPLAIN (FORMAT JSON) ") + select_sql
+            check_read_only(text)
+            output = _explain_output(self._execute(text))
+        self.plan_indexes.update(index_names(build_tree(output["Plan"])))
+        return output
 
     def lock(self) -> bool:
         rows = self._execute(LOCK_SQL)
@@ -519,11 +578,18 @@ class TrialDatabase:
         name = TRIAL_PREFIX + secrets.token_hex(4)
         statement = candidate.statement(name, schema)
         self._created.add(name)
+        self.last_build_wait = None
+        watch = BuildWait(self._progress_dsn, self._conn.info.backend_pid).start() \
+            if self._progress_dsn and self._conn is not None else None
         try:
             self._write(statement)
         except BaseException:
+            if watch is not None:
+                watch.stop()
             self._drop_quietly(name)
             raise
+        if watch is not None:
+            self.last_build_wait = watch.stop()
         return name
 
     def drop_trial_index(self, name: str) -> None:
@@ -538,8 +604,13 @@ class TrialDatabase:
         return [str(r["name"]) for r in self.query(LEFTOVERS_SQL) if _TRIAL_NAME.fullmatch(str(r["name"]))]
 
     def existing_index(self, candidate: Candidate) -> str | None:
-        rows = self.query(sql.SQL(EXISTING_SQL).format(name=sql.Literal(candidate.regclass_text)))
-        return equivalent_index(rows, candidate)
+        return equivalent_index(self.table_indexes(candidate.regclass_text), candidate)
+
+    def table_indexes(self, regclass: str) -> list[dict]:
+        """The table's valid indexes on the trial database, trial indexes left out; read once per table."""
+        if regclass not in self._indexes:
+            self._indexes[regclass] = self.query(sql.SQL(EXISTING_SQL).format(name=sql.Literal(regclass)))
+        return self._indexes[regclass]
 
     def index_size(self, name: str) -> int | None:
         rows = self.query(sql.SQL(INDEX_SIZE_SQL).format(name=sql.Literal(name)))
@@ -650,6 +721,55 @@ def check_trial_write(text: str) -> None:
     created or dropped, and ANALYZE of one table."""
     if not any(shape.fullmatch(text) for shape in _WRITE_SHAPES):
         raise UnsafeQueryError("refusing to send a statement that is not a trial index or trial statistics")
+
+
+class BuildWait:
+    """Polls pg_stat_progress_create_index for the backend building a trial index, from a second read-only
+    connection, about every PROGRESS_POLL_S seconds. `stop` gives the seconds spent in its "waiting for …" phases, or
+    None when polling could not run."""
+
+    def __init__(self, dsn: str, pid: int, poll: float = PROGRESS_POLL_S):
+        self._dsn, self._pid, self._poll = dsn, pid, poll
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self.samples: list[tuple[float, str | None]] = []
+        self.failed = False
+
+    def start(self) -> "BuildWait":
+        self._thread.start()
+        return self
+
+    def _run(self) -> None:
+        text = PROGRESS_SQL.format(pid=int(self._pid))
+        try:
+            check_read_only(text)
+            with psycopg.connect(self._dsn, autocommit=True, connect_timeout=5) as conn:
+                conn.execute("SET application_name = 'mirqab-trial-progress'")
+                conn.execute("SET default_transaction_read_only = on")
+                while not self._stop.is_set():
+                    row = conn.execute(text).fetchone()
+                    self.samples.append((time.monotonic(), str(row[0]) if row and row[0] else None))
+                    self._stop.wait(self._poll)
+        except Exception:
+            self.failed = True
+
+    def stop(self) -> float | None:
+        end = time.monotonic()
+        self._stop.set()
+        self._thread.join(timeout=10)
+        samples = [s for s in self.samples if s[0] <= end]
+        if self.failed or not samples:
+            return None
+        return waiting_seconds(samples, end)
+
+
+def waiting_seconds(samples: list[tuple[float, str | None]], end: float) -> float:
+    """Seconds between polls that saw a "waiting for …" phase, each counted until the next poll or `end`."""
+    total = 0.0
+    for (at, phase), until in zip(samples, [at for at, _ in samples[1:]] + [end], strict=True):
+        if phase and phase.startswith("waiting"):
+            total += max(0.0, until - at)
+    return total
 
 
 def open_trial(dsn: str, settings: TrialSettings) -> TrialDatabase:
@@ -791,6 +911,7 @@ class Samples:
     joint: list[tuple[str, list[str]]] = field(default_factory=list)
     joint_values: int = 0
     unjoined: list[tuple[str, list[str]]] = field(default_factory=list)
+    missing_columns: dict[int, str] = field(default_factory=dict)
 
     def describe(self) -> str:
         if not self.sampled:
@@ -837,6 +958,8 @@ def sample_values(db: TrialDatabase, select_sql: str, types: dict, rows_per_call
         value = _sample(db, use, stats, samples)
         if value is None:
             samples.missing.append(n)
+            if use is not None and use.table and use.column:
+                samples.missing_columns[n] = f"{use.table}.{use.column}"
         else:
             samples.values[n] = value
     without_stats = sorted({uses[n].table for n in samples.missing if uses[n] is not None and uses[n].table}
@@ -1061,6 +1184,7 @@ def trial_finding(db: TrialDatabase, f: Finding, check: TrialCheck) -> TrialResu
     samples = sample_values(db, select, types, f.statement.rows_per_call, str(table["schema"]))
     result.sample_values = samples.describe()
     result.missing_samples = samples.missing
+    result.missing_columns = samples.missing_columns
     result.unanalyzed_tables = samples.unanalyzed
     measured_sql = apply_values(select, samples.values) if not samples.missing else None
     generic = check.version_num >= 160000
@@ -1083,6 +1207,7 @@ def trial_finding(db: TrialDatabase, f: Finding, check: TrialCheck) -> TrialResu
         start = time.monotonic()
         name = db.create_trial_index(f.candidate_index or "")
         result.build_seconds = time.monotonic() - start
+        result.build_wait_seconds = db.last_build_wait
         result.index_bytes = db.index_size(name)
         result.plan_after = summarize_plan(db.explain(plan_sql, generic=generic), candidate.table, name)
         used = result.plan_after.uses_trial_index
@@ -1195,10 +1320,11 @@ def trial_statistics(db: TrialDatabase, f: Finding, check: TrialCheck) -> Statis
     samples = sample_values(db, select, types, f.statement.rows_per_call, str(table["schema"]))
     result.sample_values = samples.describe()
     result.missing_samples = samples.missing
+    result.missing_columns = samples.missing_columns
+    result.unanalyzed_tables = samples.unanalyzed
     if samples.missing:
-        names = ", ".join(f"${n}" for n in samples.missing)
-        result.reason = (f"no sample value for {names} in the trial database's statistics, so the estimate cannot be "
-                         "compared with the actual rows")
+        result.reason = (f"{fmt.missing_samples(samples.missing, samples.missing_columns, samples.unanalyzed)}, so the "
+                         "estimate cannot be compared with the actual rows")
         return result
     measured_sql = apply_values(select, samples.values)
     result.measured_before, before = measure_plans(db, measured_sql, db.settings.runs)
@@ -1296,7 +1422,8 @@ def _run_trials(review: Review, cfg: Config, source: Source) -> TrialSummary:
     candidates = [f for f in review.findings if f.candidate_index or f.statistics is not None]
     summary = TrialSummary(host=describe_host(cfg.trial_dsn),
                            candidates=sum(1 for f in candidates if f.candidate_index),
-                           statistics=sum(1 for f in candidates if f.statistics is not None))
+                           statistics=sum(1 for f in candidates if f.statistics is not None),
+                           statistics_distinct=len({f.statistics.sql for f in candidates if f.statistics is not None}))
     review.trial = summary
     if not candidates:
         summary.reason = "no finding has a candidate index or statistics candidate"
@@ -1331,6 +1458,7 @@ def _run_trials(review: Review, cfg: Config, source: Source) -> TrialSummary:
                                         "earlier run.")
             for f in candidates:
                 if f.candidate_index:
+                    db.plan_indexes = set()
                     try:
                         f.trial = trial_finding(db, f, check)
                     except Exception as exc:
@@ -1338,7 +1466,9 @@ def _run_trials(review: Review, cfg: Config, source: Source) -> TrialSummary:
                                               database=check.database)
                     if f.trial.tested:
                         summary.tested += 1
+                        f.trial.schema_difference = schema_difference(db, f)
                 if f.statistics is not None:
+                    db.plan_indexes = set()
                     try:
                         f.statistics.trial = trial_statistics(db, f, check)
                     except Exception as exc:
@@ -1346,6 +1476,7 @@ def _run_trials(review: Review, cfg: Config, source: Source) -> TrialSummary:
                                                              reason=redact(str(exc) or type(exc).__name__, hidden))
                     if f.statistics.trial.tested:
                         summary.statistics_tested += 1
+                        f.statistics.trial.schema_difference = schema_difference(db, f)
     except Exception as exc:
         summary.reason = redact(str(exc) or type(exc).__name__, hidden)
     finally:

@@ -146,6 +146,7 @@
                    "flags", "candidate_index", "plan_note", "statement", "explained", "hypothetical", "trial"],
       "properties": {
         "rank": {"type": "integer", "minimum": 1},
+        "new": {"type": ["boolean", "null"], "description": "true: the statement was not among the previous review's findings; null without a previous review. Absent in documents of earlier engines."},
         "label": {"type": "string"},
         "kind": {"type": "string", "description": "SELECT, UPDATE, DELETE, INSERT, …"},
         "tables": {"type": "array", "items": {"type": "string"}},
@@ -228,7 +229,11 @@
         "rows_estimate_before": {"$ref": "#/$defs/nullableNumber", "description": "Statistics: the production planner's estimate for the driving scan today."},
         "rows_estimate_after": {"$ref": "#/$defs/nullableNumber", "description": "Index: rows read through the index per call. Statistics: the production planner's estimate with the statistics."},
         "reason": {"$ref": "#/$defs/nullableString"},
-        "counted": {"type": "boolean", "description": "false: an index estimate left out of the review's total, because staging's planner did not use the index and the production planner gave no answer (hypopg not run, or its answer unproven). Always true for statistics and options."},
+        "counted": {"type": "boolean", "description": "false: an index estimate left out of the review's total, for not_counted_reason. Always true for statistics and options."},
+        "not_counted_reason": {
+          "enum": ["staging_not_used", "staging_no_gain", "underestimated_rows", "untested", null],
+          "description": "Why an index estimate is not counted; null when it is. staging_not_used: staging's planner did not use the index and the production planner gave no answer. staging_no_gain: staging used it, measured at least 10 blocks per call before the index, and blocks did not fall. underestimated_rows: the planner's row estimate for the scan is known to be too low and no dependency-corrected count exists, so blocks_per_call_after is the low end and blocks_per_call_before the high end. untested: neither the production planner nor staging showed the index in use. A client that meets a value it does not know reads it as unknown. Absent in documents of earlier engines."
+        },
         "sentence": {"type": "string"}
       }
     },
@@ -245,6 +250,7 @@
         "ceiling_hours_per_day": {"type": "number", "minimum": 0},
         "findings_estimated": {"type": "integer", "minimum": 0},
         "findings_with_ceiling": {"type": "integer", "minimum": 0},
+        "not_counted": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}, "description": "Findings whose index estimate is not counted, by not_counted_reason. Absent in documents of earlier engines."},
         "sentence": {"$ref": "#/$defs/nullableString"}
       }
     },
@@ -281,7 +287,7 @@
       "additionalProperties": false,
       "required": ["status", "reason", "statements"],
       "properties": {
-        "status": {"enum": ["safe_to_drop", "keep", "not_used", "untested", "not_run"], "description": "safe_to_drop: every busiest statement that used it switches to another plan without its cost more than doubling; keep: one falls back to a Seq Scan or its cost more than doubles; not_used: none of the busiest statements on the table use it."},
+        "status": {"enum": ["safe_to_drop", "keep", "not_used", "untested", "not_run"], "description": "safe_to_drop: every busiest statement that used it switches to another plan without its cost rising by more than a quarter; keep: one falls back to a Seq Scan or its cost more than doubles; not_used: none of the busiest statements on the table use it."},
         "reason": {"$ref": "#/$defs/nullableString", "description": "Why it is not_used, untested or not_run."},
         "statements": {
           "type": "array",
@@ -319,6 +325,7 @@
         "trial_rows": {"$ref": "#/$defs/nullableInteger"},
         "production_rows": {"$ref": "#/$defs/nullableInteger"},
         "build_ms": {"$ref": "#/$defs/nullableNumber"},
+        "build_wait_s": {"$ref": "#/$defs/nullableNumber", "description": "Seconds of build_ms spent waiting for other transactions on the trial database to finish, from pg_stat_progress_create_index; null when it could not be polled. Absent in documents of earlier engines."},
         "index_bytes": {"$ref": "#/$defs/nullableInteger"},
         "blocks_before": {"$ref": "#/$defs/nullableNumber"},
         "blocks_after": {"$ref": "#/$defs/nullableNumber"},
@@ -331,7 +338,21 @@
         "existing_index": {"$ref": "#/$defs/nullableString", "description": "Set with status already_present."},
         "existing_index_used": {"type": ["boolean", "null"]},
         "missing_samples": {"type": "array", "items": {"type": "integer"}},
-        "unanalyzed_tables": {"type": "array", "items": {"type": "string"}}
+        "unanalyzed_tables": {"type": "array", "items": {"type": "string"}},
+        "schema_difference": {"oneOf": [{"$ref": "#/$defs/schemaDifference"}, {"type": "null"}], "description": "Absent in documents of earlier engines."}
+      }
+    },
+    "schemaDifference": {
+      "type": "object",
+      "description": "The valid indexes of the statement's tables on the trial database against production's, compared by definition (for a plain btree: key columns, included columns and condition), not by name.",
+      "additionalProperties": false,
+      "required": ["tables", "staging_only", "production_only", "plan_uses", "sentence"],
+      "properties": {
+        "tables": {"type": "array", "items": {"type": "string"}},
+        "staging_only": {"type": "array", "items": {"type": "string"}, "description": "Indexes only the trial database has."},
+        "production_only": {"type": "array", "items": {"type": "string"}, "description": "Indexes only production has."},
+        "plan_uses": {"type": "array", "items": {"type": "string"}, "description": "Indexes only the trial database has that a staging plan of the statement used."},
+        "sentence": {"$ref": "#/$defs/nullableString"}
       }
     },
     "statistics": {
@@ -375,6 +396,8 @@
         "trial_rows": {"$ref": "#/$defs/nullableInteger"},
         "production_rows": {"$ref": "#/$defs/nullableInteger"},
         "missing_samples": {"type": "array", "items": {"type": "integer"}},
+        "unanalyzed_tables": {"type": "array", "items": {"type": "string"}, "description": "Absent in documents of earlier engines."},
+        "schema_difference": {"oneOf": [{"$ref": "#/$defs/schemaDifference"}, {"type": "null"}], "description": "Absent in documents of earlier engines."},
         "dependencies": {
           "type": "array",
           "description": "The functional dependencies ANALYZE measured on the trial database: the columns fix column in degree (0 to 1) of the rows. Absent in documents of earlier engines.",
@@ -420,6 +443,7 @@
         "queryid": {"type": "string"},
         "previous_rank": {"type": "integer", "minimum": 1},
         "previous_review_at": {"$ref": "#/$defs/timestamp", "description": "When the previous review was made."},
+        "current_rank": {"$ref": "#/$defs/nullableInteger", "description": "The statement's rank in this review; null when it is no longer among the findings. Absent in documents of earlier engines."},
         "status": {
           "enum": ["applied", "declined", "in_progress", "stopped", "open"],
           "description": "applied: an equivalent index exists now and did not at the previous review. declined / in_progress: from `mirqab decide`. stopped: the statement no longer runs. open: none of these."
@@ -442,10 +466,11 @@
         },
         "result": {
           "enum": ["improved", "worse", "mixed", "too_early", "no_clear_change", null],
-          "description": "Per-call numbers of the previous review against this period: mixed when one metric got worse while the other fell by at least 25%, too_early when this period has less than 3 days of data for the statement; null when the statement no longer runs."
+          "description": "Per-call numbers of the previous review against this period: mixed when one metric got worse while the other fell by at least 25%, too_early when the window since after_since has less than 3 days of data for the statement, no_clear_change when neither improved (a fall of at least 50%) nor any of the others; null when the statement no longer runs."
         },
         "before": {"oneOf": [{"$ref": "#/$defs/perCall"}, {"type": "null"}], "description": "The previous review's numbers."},
-        "after": {"oneOf": [{"$ref": "#/$defs/perCall"}, {"type": "null"}], "description": "This period's numbers, or null."},
+        "after": {"oneOf": [{"$ref": "#/$defs/perCall"}, {"type": "null"}], "description": "The numbers since after_since, or null."},
+        "after_since": {"$ref": "#/$defs/nullableTimestamp", "description": "Start of the window `after` covers: the end of the previous review's period when a snapshot from then counts from the same pg_stat_statements reset, else the start of this period. Absent in documents of earlier engines."},
         "writes_slower": {"type": "boolean", "description": "With status applied: the other writes on the table got slower."},
         "read_ms_saved_per_day": {
           "$ref": "#/$defs/nullableNumber",
@@ -474,6 +499,7 @@
         "candidates": {"type": "integer", "minimum": 0},
         "statistics_tested": {"type": "integer", "minimum": 0, "description": "Absent in documents of earlier engines."},
         "statistics": {"type": "integer", "minimum": 0, "description": "Statistics candidates. Absent in documents of earlier engines."},
+        "statistics_distinct": {"type": "integer", "minimum": 0, "description": "Statistics candidates with different SQL. Absent in documents of earlier engines."},
         "reason": {"$ref": "#/$defs/nullableString", "description": "Why the trial did not run; null when it ran."},
         "warnings": {"type": "array", "items": {"type": "string"}}
       }

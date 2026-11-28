@@ -19,10 +19,15 @@ from mirqab.models import (
     HYPO_NOT_RUN,
     HYPO_WOULD_NOT_USE,
     HYPO_WOULD_USE,
+    NOT_COUNTED_STAGING_NO_GAIN,
+    NOT_COUNTED_STAGING_NOT_USED,
+    NOT_COUNTED_UNDERESTIMATED,
+    NOT_COUNTED_UNTESTED,
     PROJECTION_INDEX,
     PROJECTION_OPTION,
     PROJECTION_STATISTICS,
     TRIAL_ALREADY_PRESENT,
+    TRIAL_CHEAP_LIMIT,
     TRIAL_CONFIRMED,
     TRIAL_NOT_USED,
     TRIAL_SMALL_GAIN,
@@ -62,6 +67,9 @@ BASIS_STATISTICS = "production statistics only"
 BASIS_PLANNER_REFUSES = "production planner"
 BASIS_DEPENDENCIES = "staging dependencies + production statistics"
 BASIS_SHARE = "statement share"
+ROWS_PLANNER = "production planner"
+ROWS_STATISTICS = "production statistics"
+ROWS_CORRECTED = "production statistics corrected by staging dependencies"
 NO_CODE_TEST = "Mirqab cannot apply or test a code change."
 CONFIRMED_LATER = "confirmed by the first review after it is deployed"
 
@@ -368,8 +376,13 @@ def project_index(f: Finding) -> Projection | None:
     pred_sel, pred_known = predicate_selectivity(parts.predicate, stat_of, reltuples)
     if planner:
         rows_loop, loops, cap = h.plan_rows, h.loops, h.row_cap
+        source = ROWS_PLANNER
     else:
         rows_loop, loops, cap = _statistics_rows(parts, scan, table, stat_of, pred_sel, pred_known, notes)
+        source = ROWS_STATISTICS
+    corrected = _corrected_rows(f, parts, scan, table, stat_of, pred_sel)
+    if corrected is not None and corrected > rows_loop:
+        rows_loop, source = corrected, ROWS_CORRECTED
     rows = rows_loop * loops
     if cap is not None and loops <= 1 and rows > cap:
         rows = cap
@@ -404,15 +417,69 @@ def project_index(f: Finding) -> Projection | None:
             low.append("neither the production planner nor staging measured it")
     after = rows * per_row + descent * loops
     saved, hours = _saved(f, 1.0 - after / today if today > 0 else 0.0)
-    counted = not (f.trial is not None and f.trial.status == TRIAL_NOT_USED
-                   and not (h is not None and h.status == HYPO_WOULD_USE))
-    notes[:0] = _evidence(f, planner, counted)
+    why = _not_counted(f, underestimated=corrected is None and _underestimated(f, parts))
+    notes[:0] = _evidence(f, planner, why)
     if low:
         notes.append("Low confidence: " + _and(low) + ".")
-    return Projection(PROJECTION_INDEX, saved, hours, basis,
+    return Projection(PROJECTION_INDEX, saved, hours, f"{basis}; rows: {source}",
                       confidence=CONFIDENCE_LOW if low else CONFIDENCE_NORMAL, blocks_per_call_before=today,
                       blocks_per_call_after=after, blocks_per_row=per_row, rows_estimate_after=rows,
-                      reason=" ".join(notes), counted=counted)
+                      reason=" ".join(notes), counted=why is None, not_counted_reason=why)
+
+
+def _corrected_rows(f: Finding, parts, scan, table: TableInfo | None, stat_of, pred_sel: float) -> float | None:
+    """Rows per loop with the dependency degrees the statistics trial measured on the same table applied to the
+    scan's equality columns, and the range and partial-index factors on top; None without measured degrees."""
+    c = f.statistics
+    if c is None or c.trial is None or not c.trial.dependencies or table is None or scan is None \
+            or not scan.equality or bare(c.table) != bare(parts.table):
+        return None
+    selectivities = {col: eq_selectivity(stat_of(col), table.reltuples) for col in scan.equality}
+    combined, _ = dependency_selectivity(selectivities, c.trial.dependencies)
+    if scan.range_column and scan.range_column in parts.columns:
+        combined *= range_selectivity(scan.range_two_sided)
+    return max(1.0, table.reltuples * combined * pred_sel)
+
+
+def _underestimated(f: Finding, parts) -> bool:
+    """The finding says the planner's estimate for this table's scan multiplies independent selectivities."""
+    c = f.statistics
+    return c is not None and c.estimated_rows is not None and bare(c.table) == bare(parts.table)
+
+
+def bare(name: str) -> str:
+    return name.rsplit(".", 1)[-1]
+
+
+def _planner_silent(f: Finding) -> bool:
+    h = f.hypothetical
+    return h is None or h.status != HYPO_WOULD_USE
+
+
+def _staging_no_gain(f: Finding) -> bool:
+    t = f.trial
+    if t is None or not _staging_used(f) or not t.measured:
+        return False
+    before, after = t.measured_before.blocks, t.measured_after.blocks
+    if before < TRIAL_CHEAP_LIMIT:
+        return False
+    return after >= before
+
+
+def _not_counted(f: Finding, underestimated: bool) -> str | None:
+    """Why the index estimate is left out of the total, or None when it counts: the production planner or staging
+    must show the index is used, staging must not have measured it without a gain, and the rows must not rest on an
+    estimate known to be too low."""
+    t = f.trial
+    if t is not None and t.status == TRIAL_NOT_USED and _planner_silent(f):
+        return NOT_COUNTED_STAGING_NOT_USED
+    if _staging_no_gain(f):
+        return NOT_COUNTED_STAGING_NO_GAIN
+    if underestimated:
+        return NOT_COUNTED_UNDERESTIMATED
+    if _planner_silent(f) and not _staging_used(f):
+        return NOT_COUNTED_UNTESTED
+    return None
 
 
 def _statistics_rows(parts, scan, table: TableInfo, stat_of, pred_sel: float, pred_known: bool,
@@ -439,30 +506,45 @@ def _statistics_rows(parts, scan, table: TableInfo, stat_of, pred_sel: float, pr
     return max(1.0, reltuples * selectivity * pred_sel), scan.loops, scan.row_cap
 
 
-NOT_COUNTED_CLAUSE = "Not counted: staging did not use the index."
+NOT_COUNTED_CLAUSES = {
+    NOT_COUNTED_STAGING_NOT_USED: "Not counted: staging did not use the index.",
+    NOT_COUNTED_STAGING_NO_GAIN: "Not counted: staging measured no gain.",
+    NOT_COUNTED_UNDERESTIMATED: "Not counted: the row estimate is known to be too low.",
+    NOT_COUNTED_UNTESTED: "Not counted: neither the production planner nor staging tested the index.",
+}
+NOT_COUNTED_CLAUSE = NOT_COUNTED_CLAUSES[NOT_COUNTED_STAGING_NOT_USED]
+NOT_COUNTED_SHORT = {
+    NOT_COUNTED_STAGING_NOT_USED: "staging did not use the index",
+    NOT_COUNTED_STAGING_NO_GAIN: "staging measured no gain",
+    NOT_COUNTED_UNDERESTIMATED: "the row estimate is known to be too low",
+    NOT_COUNTED_UNTESTED: "neither the production planner nor staging tested the index",
+}
+UNDERESTIMATED_SENTENCE = ("the planner's row estimate for this scan is known to be too low, so the saving cannot be "
+                           "estimated yet")
 
 
-def _evidence(f: Finding, planner: bool, counted: bool) -> list[str]:
+def _evidence(f: Finding, planner: bool, why: str | None) -> list[str]:
     """Which evidence the projection rests on, when the production planner or staging did not confirm the index."""
     h, t = f.hypothetical, f.trial
-    if not counted:
+    if why == NOT_COUNTED_STAGING_NOT_USED:
         if h is not None and h.status == HYPO_WOULD_NOT_USE:
             return ["Staging's planner did not use it, and through Metabase the production planner's answer cannot be "
                     "proven; a direct connection with hypopg lets the production planner decide."]
         return ["Staging's planner did not use it; installing hypopg lets the production planner decide."]
     out = []
+    if why == NOT_COUNTED_STAGING_NO_GAIN:
+        pair = fmt.change(t.measured_before.blocks, t.measured_after.blocks, "block per call", "blocks per call")
+        out.append(f"Staging measured no gain ({pair}).")
     if not planner:
         if h is None or h.status == HYPO_NOT_RUN:
             reason = f" ({h.reason})" if h is not None and h.reason else ""
-            out.append(f"The production planner was not asked{reason}; rows come from production statistics.")
+            out.append(f"The production planner was not asked{reason}.")
         elif h.status == HYPO_WOULD_NOT_USE:
-            out.append("Through Metabase the production planner's answer cannot be proven; rows come from production "
-                       "statistics.")
+            out.append("Through Metabase the production planner's answer cannot be proven.")
         elif h.status == HYPO_WOULD_USE:
-            out.append("The production planner would use it but gave no row estimate; rows come from production "
-                       "statistics.")
+            out.append("The production planner would use it but gave no row estimate.")
         else:
-            out.append("The production planner could not be asked; rows come from production statistics.")
+            out.append("The production planner could not be asked.")
     if t is not None and t.status == TRIAL_NOT_USED:
         out.append("Staging did not use the index; this assumes production would.")
     return out
@@ -552,6 +634,13 @@ def not_counted(f: Finding) -> bool:
     return f.index_projection is not None and not f.index_projection.counted
 
 
+def not_counted_clause(f: Finding) -> str:
+    p = f.index_projection
+    if p is None or p.counted:
+        return ""
+    return NOT_COUNTED_CLAUSES.get(p.not_counted_reason or "", NOT_COUNTED_CLAUSE)
+
+
 def total(review: Review) -> ProjectionTotal:
     """Per finding the largest counted estimate (its suggestions overlap on one statement, so they are not added),
     and separately what the largest ceiling adds above it."""
@@ -564,6 +653,9 @@ def total(review: Review) -> ProjectionTotal:
             out.estimated += 1
             out.share_saved_pct += saved
             out.hours_per_day_saved += hours
+        if not_counted(f):
+            why = f.index_projection.not_counted_reason or NOT_COUNTED_STAGING_NOT_USED
+            out.not_counted[why] = out.not_counted.get(why, 0) + 1
         if ceiling is not None and ceiling.share_saved_pct > saved:
             out.ceilings += 1
             out.ceiling_share_pct += ceiling.share_saved_pct - saved
@@ -577,9 +669,9 @@ def apply(review: Review) -> None:
         review.projection = None
         return
     for f in review.findings:
-        f.index_projection = project_index(f)
         if f.statistics is not None:
             f.statistics.projection = project_statistics(f)
+        f.index_projection = project_index(f)
         f.option_projection = project_option(f)
     review.projection = total(review)
 

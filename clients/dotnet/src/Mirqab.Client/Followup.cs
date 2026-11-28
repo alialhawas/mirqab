@@ -19,6 +19,12 @@ public sealed record Followup
     /// <summary>When the previous review was made (UTC).</summary>
     public required DateTimeOffset PreviousReviewAt { get; init; }
 
+    /// <summary>
+    /// The statement's rank in this review; <c>null</c> when it is no longer among the findings, and in documents of
+    /// older engines.
+    /// </summary>
+    public int? CurrentRank { get; init; }
+
     /// <summary>What happened to the finding.</summary>
     public required FollowupStatus Status { get; init; }
 
@@ -37,8 +43,14 @@ public sealed record Followup
     /// <summary>The previous review's numbers.</summary>
     public required PerCall? Before { get; init; }
 
-    /// <summary>This period's numbers, or <c>null</c> when the statement no longer runs.</summary>
+    /// <summary>The numbers since <see cref="AfterSince"/>, or <c>null</c> when the statement no longer runs.</summary>
     public required PerCall? After { get; init; }
+
+    /// <summary>
+    /// Start of the window <see cref="After"/> covers: the end of the previous review's period when a snapshot from
+    /// then counts from the same reset, else the start of this period; <c>null</c> in documents of older engines.
+    /// </summary>
+    public DateTimeOffset? AfterSince { get; init; }
 
     /// <summary><c>true</c> when the other writes on the indexed table got slower.</summary>
     public required bool WritesSlower { get; init; }

@@ -408,3 +408,22 @@ def test_reviewed_database_refuses_statistics_writes(server):
                     'DROP STATISTICS IF EXISTS "public"."mirqab_trial_0123abcd"', 'ANALYZE "public"."orders"'):
             with pytest.raises(UnsafeQueryError):
                 source.query(bad)
+
+
+def test_build_wait_counts_the_time_spent_behind_an_open_writer(server):
+    import threading
+
+    holder = server.admin("staging")
+    holder.autocommit = False
+    holder.execute("LOCK TABLE orders IN ROW EXCLUSIVE MODE")
+    release = threading.Timer(2.0, holder.commit)
+    release.start()
+    try:
+        with TrialDatabase.connect(server.staging, TrialSettings(confirmed_not_production=True)) as db:
+            name = db.create_trial_index(candidate_index_sql("orders", ["note"]))
+            db.drop_trial_index(name)
+        assert db.last_build_wait is not None and db.last_build_wait >= 1.0, db.last_build_wait
+        assert trial_indexes(server, "staging") == []
+    finally:
+        release.join()
+        holder.close()

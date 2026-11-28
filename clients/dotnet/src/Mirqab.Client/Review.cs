@@ -225,6 +225,9 @@ public sealed record TrialSummary
     /// <summary>Number of statistics candidates the review proposed (0 in documents of older engines).</summary>
     public int Statistics { get; init; }
 
+    /// <summary>Number of statistics candidates with different SQL (0 in documents of older engines).</summary>
+    public int StatisticsDistinct { get; init; }
+
     /// <summary>Why the trial did not run, or <c>null</c> when it ran.</summary>
     public required string? Reason { get; init; }
 

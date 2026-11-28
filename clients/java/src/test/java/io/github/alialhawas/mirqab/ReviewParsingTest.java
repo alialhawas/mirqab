@@ -52,7 +52,7 @@ class ReviewParsingTest {
         assertEquals(new Thresholds(1000, 1.0), review.thresholds());
 
         assertEquals(new LlmInfo("fixture-model", "Two statements take most of the database time."), review.llm());
-        assertEquals(new TrialSummary("staging", "staging.internal:5432", "mirqab_trial", 2, 2, 0, 0, null, List.of()),
+        assertEquals(new TrialSummary("staging", "staging.internal:5432", "mirqab_trial", 2, 2, 0, 0, null, List.of(), 0),
                 review.trial());
         assertEquals(new SlackDelivery(true, 11, null), review.slack());
         assertEquals(new Hypopg("1.4.5", "1.4.5", true, null, null), review.hypopg());
@@ -589,7 +589,7 @@ class ReviewParsingTest {
         assertNull(refused.blocksPerCallAfter());
 
         Projection index = review.findings().get(1).indexProjection();
-        assertEquals("production planner + staging calibration", index.basis());
+        assertEquals("production planner + staging calibration; rows: production planner", index.basis());
         assertEquals(ProjectionConfidence.NORMAL, index.confidence());
         assertFalse(index.ceiling());
         assertEquals(25000.0, index.blocksPerCallBefore());
@@ -622,6 +622,75 @@ class ReviewParsingTest {
         assertEquals(0, statistics.projection().findingsEstimated());
 
         assertNull(MirqabClient.parse(Fixtures.text("review-stopped.json")).projection());
+    }
+
+    @Test
+    void readsWhyAnEstimateIsNotCountedTheSchemaDifferenceAndTheBuildWait() {
+        Review review = review();
+        assertNull(review.findings().get(1).indexProjection().notCountedReason());
+        assertEquals(java.util.Map.of(), review.projection().notCounted());
+
+        Trial trial = review.findings().get(1).trial();
+        assertEquals(1.5, trial.buildWaitS());
+        SchemaDifference orders = trial.schemaDifference();
+        assertEquals(List.of("orders"), orders.tables());
+        assertEquals(List.of(), orders.stagingOnly());
+        assertEquals(2, orders.productionOnly().size());
+        assertEquals("Indexes on orders: 0 only on staging, 2 only on production.", orders.sentence());
+        assertEquals(List.of("IX_UserPresenceSessions_ConnectionId_Open"),
+                review.findings().get(0).trial().schemaDifference().planUses());
+
+        Review statistics = MirqabClient.parse(Fixtures.text("review-statistics.json"));
+        assertEquals(NotCountedReason.STAGING_NOT_USED, statistics.findings().get(1).indexProjection().notCountedReason());
+        assertEquals(java.util.Map.of("staging_not_used", 1), statistics.projection().notCounted());
+        StatisticsTrial statisticsTrial = statistics.findings().get(0).statistics().trial();
+        assertEquals(List.of(), statisticsTrial.unanalyzedTables());
+        assertEquals(List.of("CallContactSuggestions", "Calls"), statisticsTrial.schemaDifference().tables());
+        assertEquals(2, statistics.trial().statisticsDistinct());
+
+        for (NotCountedReason reason : NotCountedReason.values()) {
+            if (reason != NotCountedReason.UNKNOWN) {
+                assertEquals(reason, NotCountedReason.fromJson(reason.jsonValue()));
+            }
+        }
+        ObjectNode newer = Fixtures.tree("review-statistics.json");
+        ((ObjectNode) newer.get("findings").get(1).get("index_projection")).put("not_counted_reason", "a_newer_reason");
+        assertEquals(NotCountedReason.UNKNOWN,
+                MirqabClient.parse(newer.toString()).findings().get(1).indexProjection().notCountedReason());
+
+        ObjectNode older = Fixtures.tree("review.json");
+        ((ObjectNode) older.get("projection")).remove("not_counted");
+        ((ObjectNode) older.get("trial")).remove("statistics_distinct");
+        for (JsonNode finding : older.get("findings")) {
+            ((ObjectNode) finding).remove("new");
+            if (finding.get("index_projection") instanceof ObjectNode projection) {
+                projection.remove("not_counted_reason");
+            }
+            if (finding.get("trial") instanceof ObjectNode olderTrial) {
+                olderTrial.remove(List.of("build_wait_s", "schema_difference"));
+            }
+        }
+        for (JsonNode followup : older.get("followups")) {
+            ((ObjectNode) followup).remove(List.of("current_rank", "after_since"));
+        }
+        Review parsed = MirqabClient.parse(older.toString());
+        assertEquals(java.util.Map.of(), parsed.projection().notCounted());
+        assertEquals(0, parsed.trial().statisticsDistinct());
+        assertTrue(parsed.findings().stream().allMatch(f -> f.isNew() == null));
+        assertNull(parsed.findings().get(1).trial().buildWaitS());
+        assertNull(parsed.findings().get(1).trial().schemaDifference());
+        assertTrue(parsed.followups().stream().allMatch(f -> f.currentRank() == null && f.afterSince() == null));
+    }
+
+    @Test
+    void readsNewFindingsAndTheFollowupWindow() {
+        Review review = review();
+        assertEquals(Boolean.FALSE, review.findings().get(0).isNew());
+        assertEquals(Boolean.TRUE, review.findings().get(4).isNew());
+        assertEquals(1, review.followups().get(0).currentRank());
+        assertEquals(Instant.parse("2026-11-08T06:00:00Z"), review.followups().get(0).afterSince());
+        assertNull(review.followups().get(3).currentRank());
+        assertNull(review.followups().get(3).afterSince());
     }
 
     @Test

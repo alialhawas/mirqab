@@ -22,6 +22,30 @@ result:
 
 The sentence each status adds to the Slack summary is listed under [Slack](setup.md#slack).
 
+The summary of the trial counts the candidates, for example "2 candidate indexes · 2 tested · 6 statistics
+candidates (4 distinct) · 5 tested". Statistics candidates are distinct when their `CREATE STATISTICS` differs;
+several findings on one table often share one.
+
+**Build time.** A `CREATE INDEX CONCURRENTLY` waits for transactions on the trial database that are older than its
+own phases. While the index builds, a second read-only connection polls `pg_stat_progress_create_index` about twice
+a second, and the time spent in its "waiting for …" phases is reported when it is at least a second: "built in 4.2 s
+(3.1 s of it waiting for other transactions on the trial database to finish)". The JSON gives it as `build_wait_s`,
+`null` when polling could not run.
+
+## Staging and production indexes
+
+A staging database built from migrations often has indexes production does not, or lacks some it has, which changes
+how staging plans a statement. For each tested finding Mirqab compares the valid indexes of the statement's tables on
+the trial database with production's index list, by definition, not by name: for a btree without expressions its
+key columns, included columns and partial-index condition (normalised as below); for any other index its definition
+without the name. When they differ, the trial block says so, and names an index only staging has that a staging plan
+of the statement used:
+
+"Staging's plan uses IX_Calls_WorkspaceId_ChannelId, which production does not have, so staging plans this
+statement differently. Indexes on Calls: 1 only on staging, 0 only on production."
+
+The JSON gives it as `schema_difference`. Mirqab's own trial index is not counted.
+
 ## An equivalent index already exists
 
 Before building, Mirqab compares the candidate with the valid indexes of
@@ -54,7 +78,9 @@ One finding at a time, never two trial indexes at once:
    last bound, `LIMIT` the statement's rows per call, `OFFSET` 0, a bare condition `true`. Values are quoted by psycopg
    and cast to the column type. The report names the kind of value ("the most common values on the trial database")
    but never the values themselves. If any `$n` has no sample, nothing is measured and only the plans are compared;
-   the report says which parameters had none. When a sample is missing because a table has never been analysed on
+   the report says which parameters had none and the column each one is compared with, for example "no sample value
+   for $3 and $4 (Orders.CreatedAt) in the trial database's statistics; Orders has no statistics on the trial
+   database". When a sample is missing because a table has never been analysed on
    the trial database (no `pg_stats` rows, and not known to be empty), the report says so: "Table X has no
    statistics on the trial database. Run ANALYZE "X" there and try again." Mirqab never runs `ANALYZE` itself.
 4. Before: the plan (`EXPLAIN (GENERIC_PLAN)` on PostgreSQL 16+, placeholder values below 16), then

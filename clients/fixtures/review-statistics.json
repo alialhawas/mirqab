@@ -20,10 +20,13 @@
     "ceiling_hours_per_day": 0.3,
     "findings_estimated": 0,
     "findings_with_ceiling": 2,
-    "sentence": "Suggestions Mirqab cannot estimate (code or schema changes, new statistics) could save up to 100% (~18 min/day)."
+    "not_counted": {
+      "staging_not_used": 1
+    },
+    "sentence": "No saving can be counted yet: staging did not use the index (1 finding); see each finding. Suggestions Mirqab cannot estimate (code or schema changes, new statistics) could save up to 100% (~18 min/day)."
   },
   "notes": [
-    "first run: figures cover 14 days since the statistics were last reset (2026-11-08, from pg_stat_statements_info.stats_reset)",
+    "first run: figures cover 14 days since the statement statistics (pg_stat_statements) were last reset (2026-11-08, from pg_stat_statements_info.stats_reset)",
     "A statement that stopped running since the reset can still appear below. Run again after 30 minutes or more and those are filtered out."
   ],
   "roles": {
@@ -40,6 +43,7 @@
   "findings": [
     {
       "rank": 1,
+      "new": null,
       "label": "SELECT on CallContactSuggestions, Calls",
       "kind": "SELECT",
       "tables": [
@@ -92,6 +96,20 @@
           "trial_rows": 900000,
           "production_rows": 9000000,
           "missing_samples": [],
+          "unanalyzed_tables": [],
+          "schema_difference": {
+            "tables": [
+              "CallContactSuggestions",
+              "Calls"
+            ],
+            "staging_only": [],
+            "production_only": [
+              "IX_CallContactSuggestions_CallId",
+              "IX_Calls_WorkspaceId_ChannelId_UserId"
+            ],
+            "plan_uses": [],
+            "sentence": "Indexes on CallContactSuggestions and Calls: 0 only on staging, 2 only on production."
+          },
           "dependencies": [
             {
               "columns": [
@@ -123,6 +141,7 @@
           "rows_estimate_after": 18.75,
           "reason": null,
           "counted": true,
+          "not_counted_reason": null,
           "sentence": "up to 67% of database time (~12 min/day), the statement's share; confirmed by the first review after it is deployed · basis: staging dependencies + production statistics. With these statistics the production planner would estimate ~19 rows instead of 2."
         }
       },
@@ -148,12 +167,14 @@
           "rows_estimate_after": null,
           "reason": "Mirqab cannot apply or test a code change.",
           "counted": true,
+          "not_counted_reason": null,
           "sentence": "up to 67% of database time (~12 min/day): the statement's whole share. Mirqab cannot apply or test a code change."
         }
       }
     },
     {
       "rank": 2,
+      "new": null,
       "label": "SELECT on WhatsAppMessages",
       "kind": "SELECT",
       "tables": [
@@ -204,6 +225,18 @@
           "trial_rows": 4000000,
           "production_rows": 40000000,
           "missing_samples": [],
+          "unanalyzed_tables": [],
+          "schema_difference": {
+            "tables": [
+              "WhatsAppMessages"
+            ],
+            "staging_only": [],
+            "production_only": [
+              "IX_WhatsAppMessages_InboundLookup"
+            ],
+            "plan_uses": [],
+            "sentence": "Indexes on WhatsAppMessages: 0 only on staging, 1 only on production."
+          },
           "dependencies": [
             {
               "columns": [
@@ -228,6 +261,7 @@
           "rows_estimate_after": 2700.0,
           "reason": null,
           "counted": true,
+          "not_counted_reason": null,
           "sentence": "up to 33% of database time (~6 min/day), the statement's share; confirmed by the first review after it is deployed · basis: staging dependencies + production statistics. With these statistics the production planner would estimate ~2,700 rows instead of 3."
         }
       },
@@ -249,6 +283,7 @@
         "trial_rows": 4000000,
         "production_rows": 40000000,
         "build_ms": 250.0,
+        "build_wait_s": null,
         "index_bytes": 2200000,
         "blocks_before": 4200.0,
         "blocks_after": 4200.0,
@@ -261,23 +296,35 @@
         "existing_index": null,
         "existing_index_used": null,
         "missing_samples": [],
-        "unanalyzed_tables": []
+        "unanalyzed_tables": [],
+        "schema_difference": {
+          "tables": [
+            "WhatsAppMessages"
+          ],
+          "staging_only": [],
+          "production_only": [
+            "IX_WhatsAppMessages_InboundLookup"
+          ],
+          "plan_uses": [],
+          "sentence": "Indexes on WhatsAppMessages: 0 only on staging, 1 only on production."
+        }
       },
       "index_projection": {
         "kind": "index",
-        "share_saved_pct": 33.301,
-        "hours_per_day_saved": 0.1,
+        "share_saved_pct": 32.766,
+        "hours_per_day_saved": 0.098,
         "ceiling": false,
-        "basis": "production statistics only",
+        "basis": "production statistics only; rows: production statistics corrected by staging dependencies",
         "confidence": "low",
         "blocks_per_call_before": 4200.0,
-        "blocks_per_call_after": 4.075,
+        "blocks_per_call_after": 71.545,
         "blocks_per_row": 0.0071,
         "rows_estimate_before": null,
-        "rows_estimate_after": 10.582,
+        "rows_estimate_after": 9523.81,
         "reason": "Staging's planner did not use it; installing hypopg lets the production planner decide. The range on CreationTime uses the planner's default for an unknown range (one third of the rows). Terms of the partial-index condition without production statistics are not counted. Blocks per row: the default for an index-only scan. Low confidence: neither the production planner nor staging measured it.",
         "counted": false,
-        "sentence": "not counted. If production used it: ~33% of database time (~6 min/day) · blocks per call 4,200 → ~4.1 · basis: production statistics only. Staging's planner did not use it; installing hypopg lets the production planner decide. The range on CreationTime uses the planner's default for an unknown range (one third of the rows). Terms of the partial-index condition without production statistics are not counted. Blocks per row: the default for an index-only scan. Low confidence: neither the production planner nor staging measured it."
+        "not_counted_reason": "staging_not_used",
+        "sentence": "not counted. If production used it: ~33% of database time (~6 min/day) · blocks per call 4,200 → ~72 · basis: production statistics only; rows: production statistics corrected by staging dependencies. Staging's planner did not use it; installing hypopg lets the production planner decide. The range on CreationTime uses the planner's default for an unknown range (one third of the rows). Terms of the partial-index condition without production statistics are not counted. Blocks per row: the default for an index-only scan. Low confidence: neither the production planner nor staging measured it."
       },
       "option": null
     }
@@ -290,7 +337,7 @@
       "kind": "reset",
       "since": "2026-09-16T06:00:00Z",
       "days": 67.0,
-      "sentence": "Index usage counts cover 67 days, since the statistics reset on 2026-09-16 06:00 UTC."
+      "sentence": "Index usage counts cover 67 days, since the index usage statistics (pg_stat_database) were reset on 2026-09-16 06:00 UTC."
     },
     "unused": [],
     "duplicates": [],
@@ -314,6 +361,7 @@
     "candidates": 1,
     "statistics_tested": 2,
     "statistics": 2,
+    "statistics_distinct": 2,
     "reason": null,
     "warnings": []
   },

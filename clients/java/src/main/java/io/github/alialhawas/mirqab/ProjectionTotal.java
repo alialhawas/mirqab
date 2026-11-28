@@ -1,5 +1,7 @@
 package io.github.alialhawas.mirqab;
 
+import java.util.Map;
+
 /**
  * The review's expected saving: per finding the largest estimate of its suggestions (they overlap, so they are not
  * added), summed; and separately what the ceilings of suggestions Mirqab cannot estimate could add above that.
@@ -11,6 +13,8 @@ package io.github.alialhawas.mirqab;
  * @param findingsEstimated findings with an estimate
  * @param findingsWithCeiling findings whose ceiling is above their estimate
  * @param sentence the sentence the report shows, or {@code null}
+ * @param notCounted findings whose index estimate is not counted, by {@code not_counted_reason} (empty in documents
+ *     of older engines)
  */
 public record ProjectionTotal(
         double shareSavedPct,
@@ -19,5 +23,11 @@ public record ProjectionTotal(
         double ceilingHoursPerDay,
         int findingsEstimated,
         int findingsWithCeiling,
-        String sentence) {
+        String sentence,
+        Map<String, Integer> notCounted) {
+
+    /** Copies the map so it cannot be changed. */
+    public ProjectionTotal {
+        notCounted = notCounted == null ? Map.of() : Map.copyOf(notCounted);
+    }
 }

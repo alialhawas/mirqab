@@ -377,3 +377,17 @@ def test_the_flow_reports_not_reproduced_when_staging_estimates_well(stats_trial
     assert t.status == STATS_NOT_REPRODUCED and t.tested
     assert "Statistics trial: staging does not show the misestimate." in render_markdown(review)
     assert export.review_to_dict(review)["findings"][0]["statistics"]["trial"]["status"] == "not_reproduced"
+
+
+def test_missing_samples_name_the_columns_and_the_table_without_statistics(stats_trial):
+    from fakes import TRIAL_STATS
+
+    stats = [r for r in TRIAL_STATS if r["table_name"] != "orders"]
+    review, summary, _ = run(stats_trial, stats_finding(), stats_finding(), responses={"trial_stats": stats})
+    t = review.findings[0].statistics.trial
+    assert t.status == STATS_UNTESTED and t.unanalyzed_tables == ["orders"]
+    assert t.reason == ("no sample value for $1 (orders.customer_id) and $2 (orders.status) in the trial database's "
+                        "statistics; orders has no statistics on the trial database, so the estimate cannot be "
+                        "compared with the actual rows")
+    assert (summary.statistics, summary.statistics_distinct) == (2, 1)
+    assert export.review_to_dict(review)["findings"][0]["statistics"]["trial"]["unanalyzed_tables"] == ["orders"]

@@ -21,6 +21,8 @@ from mirqab.models import (
 from mirqab.sources.base import Source, SourceError
 from mirqab.state import StateStore, compute_period, pick_baseline, pick_previous, pick_previous_review
 
+SNAPSHOT_MATCH_S = 60
+
 PSS_HELP = ("pg_stat_statements is not installed in this database. Enable it: add pg_stat_statements to "
             "shared_preload_libraries (managed services: the parameter group / server flags), restart, "
             "then run CREATE EXTENSION pg_stat_statements; in this database.")
@@ -72,8 +74,9 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
     if baseline is None:
         days = (snap.taken_at - info.stats_reset).total_seconds() / 86400 if info.stats_reset else 0
         older = [m for m in candidates if info.stats_reset and m.taken_at < info.stats_reset]
-        prefix = "no snapshot since the statistics were last reset" if older else "first run"
-        reason = f"{prefix}: figures cover {fmt.duration(days)} since the statistics were last reset"
+        prefix = "no snapshot since the statement statistics were last reset" if older else "first run"
+        reason = (f"{prefix}: figures cover {fmt.duration(days)} since the statement statistics (pg_stat_statements) "
+                  "were last reset")
     period = compute_period(snap, baseline, reason=reason)
     review.period = period
     if reason:
@@ -141,7 +144,10 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
     planned = [(stmt, collect.plan_statement(source, info, stmt.query, column_types, stmt.rows_per_call))
                for stmt in scope.candidates]
     planner_stats = _planner_stats(source, [plan for _, plan in planned], review)
-    facts = ProductionFacts(dict(tindex.by_name_first()), planner_stats.columns)
+    by_table: dict[str, list[IndexInfo]] = {}
+    for ix in index_list:
+        by_table.setdefault(ix.table_name, []).append(ix)
+    facts = ProductionFacts(dict(tindex.by_name_first()), planner_stats.columns, by_table)
     for rank, (stmt, plan) in enumerate(planned, start=1):
         if plan.plan is None:
             plan_failures += 1
@@ -197,11 +203,32 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
         review.previous_review = store.load_review(previous.id)
         review.reset_since_previous = F.stats_reset_since(review.previous_review, period, info.stats_reset,
                                                           info.postmaster_start)
-        review.followups = F.follow_up(review.previous_review, store.decisions(snap.source_key), period.statements,
-                                       frozenset(expected), indexes, writes, review.reset_since_previous)
+        statements, since = period.statements, period.start
+        if period.start < review.previous_review.period_end:
+            at = _snapshot_at(store, candidates, review.previous_review.period_end, snap.stats_reset)
+            if at is not None:
+                statements, since = compute_period(snap, at).statements, at.taken_at
+                review.followup_since = at.taken_at
+        review.followups = F.follow_up(review.previous_review, store.decisions(snap.source_key), statements,
+                                       frozenset(expected), indexes, writes, review.reset_since_previous, since)
+        ranks = {(f.statement.rolname, f.statement.queryid): f.rank for f in review.findings}
+        for fu in review.followups:
+            fu.current_rank = ranks.get((fu.rolname, fu.queryid))
+        earlier = {(f.rolname, f.queryid) for f in review.previous_review.findings}
+        for f in review.findings:
+            f.new = (f.statement.rolname, f.statement.queryid) not in earlier
     if remember:
         store.save_review(snap.source_key, review, writes, indexes)
     return review
+
+
+def _snapshot_at(store: StateStore, candidates: list, at: datetime, stats_reset: datetime | None) -> Snapshot | None:
+    """The stored snapshot taken when the previous review's period ended, counting from the same pg_stat_statements
+    reset as the current one."""
+    for meta in candidates:
+        if abs((meta.taken_at - at).total_seconds()) <= SNAPSHOT_MATCH_S and meta.stats_reset == stats_reset:
+            return store.load(meta.id)
+    return None
 
 
 def _planner_stats(source: Source, plans: list, review: Review) -> S.PlannerStats:

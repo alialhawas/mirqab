@@ -25,7 +25,8 @@ public sealed record Projection
     /// The evidence: <c>production planner + staging calibration</c>, <c>production planner only</c>,
     /// <c>production statistics + staging calibration</c>, <c>production statistics only</c>,
     /// <c>production planner</c> (it would not use the index), <c>staging dependencies + production statistics</c> or
-    /// <c>statement share</c>.
+    /// <c>statement share</c>. An index estimate that has rows adds which: <c>; rows: production planner</c>,
+    /// <c>; rows: production statistics</c> or <c>; rows: production statistics corrected by staging dependencies</c>.
     /// </summary>
     public required string Basis { get; init; }
 
@@ -54,10 +55,17 @@ public sealed record Projection
     public required string? Reason { get; init; }
 
     /// <summary>
-    /// <c>false</c>: an index estimate left out of the review's total, because staging's planner did not use the
-    /// index and the production planner gave no answer. Always <c>true</c> for statistics and options.
+    /// <c>false</c>: an index estimate left out of the review's total, for <see cref="NotCountedReason"/>. Always
+    /// <c>true</c> for statistics and options.
     /// </summary>
     public required bool Counted { get; init; }
+
+    /// <summary>
+    /// Why an index estimate is not counted; <c>null</c> when it is, and in documents of older engines. With
+    /// <see cref="Client.NotCountedReason.UnderestimatedRows"/> the blocks per call after lie between
+    /// <see cref="BlocksPerCallAfter"/> and <see cref="BlocksPerCallBefore"/>.
+    /// </summary>
+    public NotCountedReason? NotCountedReason { get; init; }
 
     /// <summary>The sentence the reports show after "Expected on production:".</summary>
     public required string Sentence { get; init; }
@@ -78,6 +86,32 @@ public enum ProjectionKind
 
     /// <summary>A code or schema change Mirqab cannot apply or test (<c>option</c>).</summary>
     Option,
+}
+
+/// <summary>Why an index estimate is left out of the review's total.</summary>
+[JsonConverter(typeof(NotCountedReasonConverter))]
+public enum NotCountedReason
+{
+    /// <summary>A value this version of the library does not know.</summary>
+    Unknown = 0,
+
+    /// <summary>Staging's planner did not use the index and the production planner gave no answer (<c>staging_not_used</c>).</summary>
+    StagingNotUsed,
+
+    /// <summary>
+    /// Staging used the index and measured at least 10 blocks per call on either side, and blocks did not fall
+    /// (<c>staging_no_gain</c>).
+    /// </summary>
+    StagingNoGain,
+
+    /// <summary>
+    /// The planner's row estimate for the scan is known to be too low and no dependency-corrected count exists
+    /// (<c>underestimated_rows</c>).
+    /// </summary>
+    UnderestimatedRows,
+
+    /// <summary>Neither the production planner nor staging tested the index (<c>untested</c>).</summary>
+    Untested,
 }
 
 /// <summary>How far a <see cref="Projection"/> can be trusted.</summary>
@@ -127,6 +161,14 @@ public sealed record ProjectionTotal
 
     /// <summary>Findings whose ceiling is above their estimate.</summary>
     public required int FindingsWithCeiling { get; init; }
+
+    /// <summary>
+    /// Findings whose index estimate is not counted, by <c>not_counted_reason</c> (empty in documents of older
+    /// engines).
+    /// </summary>
+    public IReadOnlyDictionary<string, int> NotCounted { get => _notCounted; init => _notCounted = value ?? new Dictionary<string, int>(); }
+
+    private readonly IReadOnlyDictionary<string, int> _notCounted = new Dictionary<string, int>();
 
     /// <summary>The sentence the report shows, or <c>null</c>.</summary>
     public required string? Sentence { get; init; }

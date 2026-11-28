@@ -509,7 +509,7 @@ class FakeTrialDatabase(TrialDatabase):
                  existing_indexes: dict[str, list[dict]] | None = None,
                  stale_statistics: list[tuple[str, str]] | None = None,
                  statistics_plans: tuple[dict, dict] | dict[str, tuple[dict, dict]] | None = None,
-                 index_rows: float | None = 20.0):
+                 index_rows: float | None = 20.0, build_wait: float | None = None):
         super().__init__(None, settings or TrialSettings(confirmed_not_production=True), "staging.internal:5432")
         self.responses = {
             "trial_server": [{"version_num": 170002, "version": "17.2", "database": "staging",
@@ -527,6 +527,7 @@ class FakeTrialDatabase(TrialDatabase):
         }
         self.before, self.after, self.cost, self.use_index = before, after, cost, use_index
         self.index_rows = index_rows
+        self.build_wait = build_wait
         self.fail = fail or {}
         self.existing_indexes = existing_indexes or {}
         self.existing: set[str] = set(leftovers or [])
@@ -542,6 +543,11 @@ class FakeTrialDatabase(TrialDatabase):
         self.statistics_plans = statistics_plans
         self.joint_samples: list[str] = []
         self.closed = False
+
+    def create_trial_index(self, candidate_sql: str) -> str:
+        name = super().create_trial_index(candidate_sql)
+        self.last_build_wait = self.build_wait
+        return name
 
     def _maybe_fail(self, key: str) -> None:
         if key in self.fail:

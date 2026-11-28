@@ -19,7 +19,6 @@ from mirqab.models import (
 )
 from mirqab.report_markdown import (
     EXPECTED_LABEL,
-    FOLLOWUP_TITLES,
     HYPOTHETICAL_LABEL,
     LLM_LABEL,
     REVERT_TEXT,
@@ -28,6 +27,7 @@ from mirqab.report_markdown import (
     followup_intro,
     followup_label,
     followup_sentence,
+    followup_title,
     hide_check_text,
     hide_checks_ran,
     hide_counts,
@@ -152,7 +152,8 @@ def render_summary(review: Review) -> str:
     if review.findings:
         lines.append("")
     for f in review.findings:
-        lines += [bold(f"{f.rank}. {esc(short_label(f))} · {fmt.pct(f.share_pct)}"), esc(summary_reason(f))]
+        new = " · new" if f.new else ""
+        lines += [bold(f"{f.rank}. {esc(short_label(f))} · {fmt.pct(f.share_pct)}{new}"), esc(summary_reason(f))]
     tail = [""]
     if review.inactive:
         tail.append(f"Not ranked: {fmt.plural(len(review.inactive), 'statement')} that stopped running since "
@@ -203,7 +204,7 @@ def render_followups(review: Review) -> str | None:
     if note := reset_note(review):
         lines += ["", italic(esc(note))]
     for fu in review.followups:
-        lines += ["", bold(f"{esc(fu.label)} · {FOLLOWUP_TITLES[fu.status]}")]
+        lines += ["", bold(f"{esc(fu.label)} · {followup_title(fu)}")]
         lines += [f"• {label}: {esc(text)}" if label else f"• {esc(text)}" for label, text in followup_bullets(fu)]
         if fu.revert_sql:
             lines += [italic(REVERT_TEXT), f"{FENCE}{esc(fu.revert_sql)}{FENCE}", esc(revert_note(fu))]
@@ -215,8 +216,8 @@ def first_run_clause(review: Review) -> str:
     if p is None or not p.first_run:
         return ""
     if p.reason.startswith("no snapshot"):
-        return "No reading since the statistics reset: totals since then."
-    return "First run: totals since the statistics reset."
+        return "No reading since the pg_stat_statements reset: totals since then."
+    return "First run: totals since the pg_stat_statements reset."
 
 
 def index_line(review: Review) -> str:

@@ -310,6 +310,9 @@ class TrialResult:
     existing_used: bool | None = None
     index_rows: float | None = None
     index_loops: float | None = None
+    build_wait_seconds: float | None = None
+    missing_columns: dict[int, str] = field(default_factory=dict)
+    schema_difference: "SchemaDifference | None" = None
 
     @property
     def tested(self) -> bool:
@@ -343,10 +346,23 @@ class StatisticsTrial:
     production_rows: float | None = None
     dependencies: list["Dependency"] = field(default_factory=list)
     staging_distinct: dict[str, float] = field(default_factory=dict)
+    missing_columns: dict[int, str] = field(default_factory=dict)
+    unanalyzed_tables: list[str] = field(default_factory=list)
+    schema_difference: "SchemaDifference | None" = None
 
     @property
     def tested(self) -> bool:
         return self.status != STATS_UNTESTED
+
+
+@dataclass
+class SchemaDifference:
+    """The valid indexes of the statement's tables on the trial database against production's, compared by
+    definition. `plan_uses`: indexes only staging has that a staging plan of the statement used."""
+    tables: list[str] = field(default_factory=list)
+    staging_only: list[str] = field(default_factory=list)
+    production_only: list[str] = field(default_factory=list)
+    plan_uses: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -363,14 +379,20 @@ PROJECTION_STATISTICS = "statistics"
 PROJECTION_OPTION = "option"
 CONFIDENCE_NORMAL = "normal"
 CONFIDENCE_LOW = "low"
+NOT_COUNTED_STAGING_NOT_USED = "staging_not_used"
+NOT_COUNTED_STAGING_NO_GAIN = "staging_no_gain"
+NOT_COUNTED_UNDERESTIMATED = "underestimated_rows"
+NOT_COUNTED_UNTESTED = "untested"
+NOT_COUNTED_REASONS = (NOT_COUNTED_STAGING_NOT_USED, NOT_COUNTED_STAGING_NO_GAIN, NOT_COUNTED_UNDERESTIMATED,
+                       NOT_COUNTED_UNTESTED)
 
 
 @dataclass
 class Projection:
     """What one suggestion is expected to save on production. `ceiling`: `share_saved_pct` is an upper bound (the
-    statement's share), not an estimate. `counted` false: an index estimate left out of the review's total, because
-    staging's planner did not use the index and the production planner gave no answer. Blocks are per call; rows are
-    the planner's estimate for the scan."""
+    statement's share), not an estimate. `counted` false: an index estimate left out of the review's total, for
+    `not_counted_reason`. With `underestimated_rows` the blocks per call after lie between `blocks_per_call_after` and
+    `blocks_per_call_before`. Blocks are per call; rows are the planner's estimate for the scan."""
     kind: str
     share_saved_pct: float
     hours_per_day_saved: float
@@ -384,6 +406,7 @@ class Projection:
     rows_estimate_after: float | None = None
     reason: str = ""
     counted: bool = True
+    not_counted_reason: str | None = None
 
 
 @dataclass
@@ -396,6 +419,7 @@ class ProjectionTotal:
     ceiling_hours_per_day: float = 0.0
     estimated: int = 0
     ceilings: int = 0
+    not_counted: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -424,6 +448,7 @@ class TrialSummary:
     tested: int = 0
     statistics: int = 0
     statistics_tested: int = 0
+    statistics_distinct: int = 0
     reason: str = ""
     warnings: list[str] = field(default_factory=list)
 
@@ -514,6 +539,7 @@ class ProductionFacts:
     (table, column). Read from statistics views only; never exported."""
     tables: dict[str, TableInfo] = field(default_factory=dict)
     columns: dict[tuple[str, str], ColumnStat] = field(default_factory=dict)
+    indexes: dict[str, list[IndexInfo]] | None = None
 
     def table(self, name: str | None) -> TableInfo | None:
         if not name:
@@ -522,6 +548,12 @@ class ProductionFacts:
 
     def column(self, table: str, column: str) -> ColumnStat | None:
         return self.columns.get((table.rsplit(".", 1)[-1], column))
+
+    def table_indexes(self, name: str) -> list[IndexInfo] | None:
+        """Production's valid indexes of a table; None when the index list was not kept."""
+        if self.indexes is None:
+            return None
+        return self.indexes.get(name.rsplit(".", 1)[-1], [])
 
 
 @dataclass
@@ -551,6 +583,7 @@ class Finding:
     facts: ProductionFacts | None = None
     index_projection: Projection | None = None
     option_projection: Projection | None = None
+    new: bool | None = None
 
     @property
     def label(self) -> str:
@@ -595,6 +628,7 @@ class VacuumStatus:
     table: TableInfo
     flagged: bool
     reason: str
+    dead_threshold: float = 0.0
 
 
 USAGE_SINCE_RESET = "reset"
@@ -786,6 +820,8 @@ class Followup:
     notes: list[str] = field(default_factory=list)
     after_days: float | None = None
     reset_at: datetime | None = None
+    current_rank: int | None = None
+    after_since: datetime | None = None
 
     @property
     def revert_suggested(self) -> bool:
@@ -836,6 +872,7 @@ class Review:
     hypopg: HypopgSummary | None = None
     trial: TrialSummary | None = None
     previous_review: StoredReview | None = None
+    followup_since: datetime | None = None
     reset_since_previous: StatsReset | None = None
     followups: list[Followup] = field(default_factory=list)
     delivery: Delivery = field(default_factory=Delivery)

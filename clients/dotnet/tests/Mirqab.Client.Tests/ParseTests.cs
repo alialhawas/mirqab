@@ -572,7 +572,7 @@ public class ParseTests
         Assert.Null(refused.BlocksPerCallAfter);
 
         var index = Assert.IsType<Projection>(review.Findings[1].IndexProjection);
-        Assert.Equal("production planner + staging calibration", index.Basis);
+        Assert.Equal("production planner + staging calibration; rows: production planner", index.Basis);
         Assert.Equal(ProjectionConfidence.Normal, index.Confidence);
         Assert.False(index.Ceiling);
         Assert.Equal(25000.0, index.BlocksPerCallBefore);
@@ -601,12 +601,101 @@ public class ParseTests
         Assert.Equal("StoreId", dependency.Column);
         Assert.Equal(1.0, dependency.Degree);
         Assert.Equal(ProjectionConfidence.Low, statistics.Findings[1].IndexProjection?.Confidence);
-        Assert.Equal("production statistics only", statistics.Findings[1].IndexProjection?.Basis);
+        Assert.Equal("production statistics only; rows: production statistics corrected by staging dependencies", statistics.Findings[1].IndexProjection?.Basis);
         Assert.False(statistics.Findings[1].IndexProjection?.Counted);
         Assert.StartsWith("not counted. If production used it: ~33%", statistics.Findings[1].IndexProjection?.Sentence);
         Assert.Equal(0, statistics.Projection?.FindingsEstimated);
 
         Assert.Null(MirqabClient.Parse(Fixtures.Read(Fixtures.Stopped)).Projection);
+    }
+
+    [Fact]
+    public void Parses_why_an_estimate_is_not_counted_the_schema_difference_and_the_build_wait()
+    {
+        var review = MirqabClient.Parse(Fixtures.Read(Fixtures.Review));
+        Assert.Null(review.Findings[1].IndexProjection?.NotCountedReason);
+        Assert.Empty(review.Projection!.NotCounted);
+
+        var trial = review.Findings[1].Trial!;
+        Assert.Equal(1.5, trial.BuildWaitSeconds);
+        var orders = Assert.IsType<SchemaDifference>(trial.SchemaDifference);
+        Assert.Equal(["orders"], orders.Tables);
+        Assert.Empty(orders.StagingOnly);
+        Assert.Equal(2, orders.ProductionOnly.Count);
+        Assert.Empty(orders.PlanUses);
+        Assert.Equal("Indexes on orders: 0 only on staging, 2 only on production.", orders.Sentence);
+        var presence = review.Findings[0].Trial!.SchemaDifference!;
+        Assert.Equal(["IX_CheckoutSessions_ConnectionId_Open"], presence.PlanUses);
+        Assert.StartsWith("Staging's plan uses IX_CheckoutSessions_ConnectionId_Open, which production does not have", presence.Sentence);
+
+        var statistics = MirqabClient.Parse(Fixtures.Read(Fixtures.Statistics));
+        Assert.Equal(NotCountedReason.StagingNotUsed, statistics.Findings[1].IndexProjection?.NotCountedReason);
+        Assert.Equal(1, statistics.Projection!.NotCounted["staging_not_used"]);
+        Assert.StartsWith("No saving can be counted yet: staging did not use the index (1 finding)", statistics.Projection.Sentence);
+        var statisticsTrial = statistics.Findings[0].Statistics!.Trial!;
+        Assert.Empty(statisticsTrial.UnanalyzedTables);
+        Assert.Equal(["SaleItems", "Sales"], statisticsTrial.SchemaDifference?.Tables);
+        Assert.Equal(2, statistics.Trial?.StatisticsDistinct);
+
+        foreach (var (value, expected) in new[]
+                 {
+                     ("staging_no_gain", NotCountedReason.StagingNoGain),
+                     ("underestimated_rows", NotCountedReason.UnderestimatedRows),
+                     ("untested", NotCountedReason.Untested),
+                     ("a_newer_reason", NotCountedReason.Unknown),
+                 })
+        {
+            var json = Fixtures.Modified(Fixtures.Statistics, root => root["findings"]![1]!["index_projection"]!["not_counted_reason"] = value);
+            Assert.Equal(expected, MirqabClient.Parse(json).Findings[1].IndexProjection?.NotCountedReason);
+        }
+
+        var older = Fixtures.Modified(Fixtures.Review, root =>
+        {
+            root["projection"]!.AsObject().Remove("not_counted");
+            root["trial"]!.AsObject().Remove("statistics_distinct");
+            foreach (var finding in root["findings"]!.AsArray())
+            {
+                var item = finding!.AsObject();
+                item.Remove("new");
+                item["index_projection"]?.AsObject().Remove("not_counted_reason");
+                item["trial"]?.AsObject().Remove("build_wait_s");
+                item["trial"]?.AsObject().Remove("schema_difference");
+            }
+        });
+        var parsed = MirqabClient.Parse(older);
+        Assert.Empty(parsed.Projection!.NotCounted);
+        Assert.Equal(0, parsed.Trial?.StatisticsDistinct);
+        Assert.All(parsed.Findings, finding => Assert.Null(finding.New));
+        Assert.Null(parsed.Findings[1].Trial!.BuildWaitSeconds);
+        Assert.Null(parsed.Findings[1].Trial!.SchemaDifference);
+    }
+
+    [Fact]
+    public void Parses_new_findings_and_the_followup_window()
+    {
+        var review = MirqabClient.Parse(Fixtures.Read(Fixtures.Review));
+        Assert.False(review.Findings[0].New);
+        Assert.True(review.Findings[4].New);
+
+        var since = new DateTimeOffset(2026, 11, 8, 6, 0, 0, TimeSpan.Zero);
+        Assert.Equal(1, review.Followups[0].CurrentRank);
+        Assert.Equal(since, review.Followups[0].AfterSince);
+        Assert.Null(review.Followups[3].CurrentRank);
+        Assert.Null(review.Followups[3].AfterSince);
+
+        var older = Fixtures.Modified(Fixtures.Review, root =>
+        {
+            foreach (var followup in root["followups"]!.AsArray())
+            {
+                followup!.AsObject().Remove("current_rank");
+                followup!.AsObject().Remove("after_since");
+            }
+        });
+        Assert.All(MirqabClient.Parse(older).Followups, followup =>
+        {
+            Assert.Null(followup.CurrentRank);
+            Assert.Null(followup.AfterSince);
+        });
     }
 
     [Fact]

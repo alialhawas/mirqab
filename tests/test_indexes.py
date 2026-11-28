@@ -111,3 +111,25 @@ def test_vacuum_status_flags_dead_rows_and_low_visibility():
 
 def test_index_row_columns_are_json():
     assert json.loads(index_row(1, 1, "t", "n", ["a"])["columns"]) == ["a"]
+
+
+def test_vacuum_threshold_and_dead_row_share_in_the_table():
+    from mirqab.report_markdown import VACUUM_RULE, dead_rows_text, render_markdown
+
+    big = TableInfo(**table_row(3, "big", 34_000_000))
+    tiny = TableInfo(**table_row(4, "ShippingZones", 2, n_dead_tup=19))
+    over = TableInfo(**table_row(5, "churned", 5_000, n_live_tup=1_000, n_dead_tup=3_000))
+    plain = TableInfo(**table_row(6, "plain", 50_000, n_dead_tup=5_000))
+    h = build_hygiene([], [big, tiny, over, plain], [], SETTINGS, NOW, True, [big, tiny, over, plain])
+    status = {v.table.name: v for v in h.vacuum}
+    assert status["big"].dead_threshold == 6_800_000 and status["ShippingZones"].dead_threshold == 100_000
+    assert not any(v.flagged for v in h.vacuum)
+    assert (dead_rows_text(tiny), dead_rows_text(over), dead_rows_text(plain)) == ("19", "3,000", "5,000 (10%)")
+    from client_fixtures import full_review
+
+    review = full_review()
+    review.hygiene = h
+    markdown = render_markdown(review)
+    assert VACUUM_RULE in markdown
+    assert "| big | 34.0M | 0 (0%) | 100% | " in markdown and "| ok: under 6.8M dead rows |" in markdown
+    assert "| ShippingZones | 2 | 19 | " in markdown and "| ok: under 100k dead rows |" in markdown

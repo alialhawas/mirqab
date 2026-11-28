@@ -119,3 +119,25 @@ def test_unparseable_statement_falls_back_to_untyped_values():
 
 def test_text_without_params_is_unchanged():
     assert substitute_params("SELECT 1", {}).sql == "SELECT 1"
+
+
+def test_arithmetic_with_an_integer_makes_the_parameter_an_integer():
+    types = {**CONTACTS, ("Buyers", "PhoneNumber"): "text", ("Buyers", "AdditionalPhoneNumbers"): "text[]",
+             ("Buyers", "Score"): "bigint"}
+    sql = ('SELECT c."Id" FROM "Buyers" AS c WHERE NOT (c."IsDeleted") AND c."StoreId" = $1 AND '
+           '((c."PhoneNumber" LIKE $2 AND strpos(c."PhoneNumber", $3) - $6 >= $7) OR '
+           '(cardinality(c."AdditionalPhoneNumbers") > $8 AND array_to_string(c."AdditionalPhoneNumbers", $9, $10) '
+           'LIKE $4)) AND c."Score" + $11 > 5 AND length(c."PhoneNumber") * $12 < 9')
+    result = substitute_params(sql, types)
+    assert 'strpos(c."PhoneNumber", (SELECT NULL)) - (SELECT NULL::integer) >= (SELECT NULL::integer)' in result.sql
+    assert result.replacements[8] == "(SELECT NULL::integer)"
+    assert result.replacements[11] == "(SELECT NULL::bigint)"
+    assert result.replacements[12] == "(SELECT NULL::integer)"
+    assert result.untyped == [3, 4, 9, 10]
+    assert no_params_left(result.sql)
+
+
+def test_arithmetic_without_a_known_integer_stays_untyped():
+    result = substitute_params("SELECT 1 FROM t WHERE t.x - $1 > $2 AND t.y / $3 = 1", {("t", "x"): "numeric"},
+                               untyped_fallback=False)
+    assert result.untyped == [1, 2, 3]

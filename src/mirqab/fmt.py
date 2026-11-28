@@ -95,3 +95,21 @@ def rows(value: float) -> str:
     if value >= 10_000:
         return f"{value / 1000:,.0f}k"
     return f"{value:,.0f}"
+
+
+def and_(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + f" and {items[-1]}"
+
+
+def missing_samples(missing: list[int], columns: dict[int, str], unanalyzed: list[str] = ()) -> str:
+    """For example "no sample value for $3 and $4 (Orders.CreatedAt) in the trial database's statistics; Orders has
+    no statistics on the trial database"."""
+    groups: dict[str, list[str]] = {}
+    for n in missing:
+        groups.setdefault(columns.get(n, ""), []).append(f"${n}")
+    names = [and_(params) + (f" ({column})" if column else "") for column, params in groups.items()]
+    text = f"no sample value for {and_(names)} in the trial database's statistics"
+    if unanalyzed:
+        verb = "has" if len(unanalyzed) == 1 else "have"
+        text += f"; {and_(list(unanalyzed))} {verb} no statistics on the trial database"
+    return text

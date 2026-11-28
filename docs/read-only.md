@@ -103,6 +103,9 @@ at a time there, a candidate index or a candidate statistics object, and creates
   concurrent build leaves an invalid index; that is dropped too). A session starts by dropping any `mirqab_trial_…`
   index or statistics object a crashed run left behind, and holds an advisory lock so two Mirqab runs never test on
   the same database at once. Closing the trial connection drops anything still tracked.
+- While a trial index builds, a second connection to the trial database, read-only from the start, polls
+  `SELECT phase FROM pg_stat_progress_create_index WHERE pid = <the build's backend>` about twice a second, to
+  report how long the build waited for other transactions. It passes the same guard and closes when the build ends.
 - Before every session Mirqab checks that the trial database is not a standby and is not the reviewed database
   ([same-instance guard](staging-trial.md#same-instance-guard)).
 

@@ -89,3 +89,16 @@ internal sealed class HideCheckStatusConverter : StringEnumConverter<HideCheckSt
 
     protected override IReadOnlyDictionary<string, HideCheckStatus> Values => Map;
 }
+
+internal sealed class NotCountedReasonConverter : StringEnumConverter<NotCountedReason>
+{
+    private static readonly Dictionary<string, NotCountedReason> Map = new()
+    {
+        ["staging_not_used"] = NotCountedReason.StagingNotUsed,
+        ["staging_no_gain"] = NotCountedReason.StagingNoGain,
+        ["underestimated_rows"] = NotCountedReason.UnderestimatedRows,
+        ["untested"] = NotCountedReason.Untested,
+    };
+
+    protected override IReadOnlyDictionary<string, NotCountedReason> Values => Map;
+}

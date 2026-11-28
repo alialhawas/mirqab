@@ -42,9 +42,10 @@ def test_summary_is_short_and_numbered(review):
     lines = summary.splitlines()
     assert lines[0] == "*Mirqab review: shop* · 14 days to 2026-11-22"
     assert lines[1] == (f"{len(review.findings)} findings cover 98% of database time. "
-                        "First run: totals since the statistics reset.")
+                        "First run: totals since the pg_stat_statements reset.")
     assert lines[2] == projection_total_text(review.projection, short=True)
-    assert lines[2].startswith("Expected if all are applied: ~")
+    assert lines[2] == ("No saving can be counted yet: neither the production planner nor staging tested the index; "
+                        "see each finding. Up to 23% from options Mirqab cannot test.")
     numbered = [i for i, line in enumerate(lines) if re.match(r"\*\d+\. ", line)]
     assert len(numbered) == len(review.findings)
     assert numbered == list(range(4, 4 + 2 * len(review.findings), 2))
@@ -444,7 +445,7 @@ def test_summary_of_eight_real_shaped_findings_is_short():
     assert len(summary) < 1300
     assert summary.splitlines()[:5] == [
         "*Mirqab review: Shop* · 46 days to 2026-11-24",
-        "8 findings cover 25% of database time. First run: totals since the statistics reset.",
+        "8 findings cover 25% of database time. First run: totals since the pg_stat_statements reset.",
         "",
         "*1. SELECT on ShipmentEvents +3 · 6.6%*",
         "Index scan reads 17,883 blocks per call to return 0.77 rows.",
@@ -527,7 +528,7 @@ def test_review_without_findings_still_reports():
     report = render_slack(shop_review(findings=[], inactive=[], hygiene=Hygiene()))
     assert report.summary_message() == (
         "*Mirqab review: Shop* · 46 days to 2026-11-24\n"
-        "No statement passed the thresholds this period. First run: totals since the statistics reset.\n\n"
+        "No statement passed the thresholds this period. First run: totals since the pg_stat_statements reset.\n\n"
         "Indexes: nothing to report.\n_Full detail in the thread._")
     assert [d.split("\n", 1)[0] for d in report.details] == ["*Report details*"]
 

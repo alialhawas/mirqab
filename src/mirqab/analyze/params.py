@@ -19,6 +19,12 @@ _PARAM = re.compile(r"(?<![\w$])\$(\d+)(?!\w)")
 _TYPED_LITERAL = re.compile(r"\b(timestamptz|timestamp|date|time|interval)\s+\$(\d+)(?!\w)", re.IGNORECASE)
 _COMPARISONS = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Like, exp.ILike)
 _BOOLEAN_PARENTS = (exp.Where, exp.And, exp.Or, exp.Not, exp.Having)
+_ARITHMETIC = (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod)
+_INTEGER_TYPES = {"smallint": "smallint", "int2": "smallint", "integer": "integer", "int": "integer",
+                  "int4": "integer", "bigint": "bigint", "int8": "bigint"}
+_INTEGER_FUNCTIONS = (exp.StrPosition, exp.Length, exp.ArraySize)
+_INTEGER_ANONYMOUS = {"cardinality", "array_length", "char_length", "character_length", "octet_length",
+                      "bit_length", "strpos", "length", "position"}
 MAX_LIMIT = 1000
 DEFAULT_LIMIT = 50
 
@@ -149,6 +155,32 @@ def _climb(node: exp.Expression) -> tuple[exp.Expression, exp.Expression | None]
     return node, parent
 
 
+def _integer_type(node: exp.Expression, resolver: "_Resolver") -> str | None:
+    """The integer type an expression returns: an integer column, literal or function, or arithmetic on those and
+    parameters; None when it is not known to be an integer."""
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.Cast):
+        return _INTEGER_TYPES.get(node.to.sql(dialect="postgres").lower())
+    if isinstance(node, exp.Literal):
+        return "integer" if not node.is_string and node.this.isdigit() else None
+    if isinstance(node, _INTEGER_FUNCTIONS) or (isinstance(node, exp.Anonymous)
+                                                 and str(node.this).lower() in _INTEGER_ANONYMOUS):
+        return "integer"
+    if isinstance(node, exp.Column):
+        return _INTEGER_TYPES.get((resolver.column_type(node) or "").lower())
+    if isinstance(node, _ARITHMETIC) and not isinstance(node, exp.Div):
+        sides = [node.this, node.expression]
+        types = [_integer_type(side, resolver) for side in sides]
+        if any(t is None and not isinstance(_strip(side), exp.Parameter) for t, side in zip(types, sides, strict=True)):
+            return None
+        known = [t for t in types if t]
+        if not known:
+            return None
+        return "bigint" if "bigint" in known else "integer"
+    return None
+
+
 def _column_use(kind: str, column: exp.Expression, resolver: _Resolver, type_: str | None = None) -> ParamUse | None:
     target = _strip(column)
     if not isinstance(target, exp.Column):
@@ -172,6 +204,8 @@ def _compared(node: exp.Expression, parent: exp.Expression | None, resolver: _Re
             return _column_use(kind, other, resolver, other.to.sql(dialect="postgres"))
         if isinstance(_strip(other), exp.Column):
             return _column_use(kind, other, resolver)
+        if type_ := _integer_type(other, resolver):
+            return ParamUse("typed", type_)
         return ParamUse("unknown")
     if isinstance(parent, exp.Paren) and isinstance(parent.parent, exp.Any):
         comparison = parent.parent.parent
@@ -207,6 +241,10 @@ def _infer_use(param: exp.Parameter, resolver: _Resolver, limit_value: int) -> P
     use = _compared(node, parent, resolver)
     if use is not None:
         return use
+    if isinstance(parent, _ARITHMETIC):
+        other = parent.expression if node.arg_key == "this" else parent.this
+        if type_ := _integer_type(other, resolver):
+            return ParamUse("typed", type_)
     if isinstance(parent, exp.Tuple) and isinstance(parent.parent, exp.Values):
         insert = parent.parent.parent
         if isinstance(insert, exp.Insert):

@@ -17,7 +17,7 @@ import java.util.List;
  * @param decision the decision recorded with {@code mirqab decide}, or {@code null}
  * @param result how the per-call numbers moved, or {@code null} when the statement no longer runs
  * @param before the previous review's numbers
- * @param after this period's numbers, or {@code null} when the statement no longer runs
+ * @param after the numbers since {@link #afterSince()}, or {@code null} when the statement no longer runs
  * @param writesSlower {@code true} when the other writes on the indexed table got slower
  * @param readMsSavedPerDay with {@link FollowupStatus#APPLIED} and the statement running: milliseconds per day the
  *     statement's reads saved (negative when it got slower); otherwise {@code null}
@@ -27,6 +27,11 @@ import java.util.List;
  *     worse, or slowed the writes by more time per day than the reads saved; otherwise {@code null}. Mirqab never runs
  *     it
  * @param notes remarks, for example that an equivalent index already existed at the previous review
+ * @param currentRank the statement's rank in this review; {@code null} when it is no longer among the findings, and
+ *     in documents of older engines
+ * @param afterSince start of the window {@link #after()} covers: the end of the previous review's period when a
+ *     snapshot from then counts from the same reset, else the start of this period; {@code null} in documents of
+ *     older engines
  */
 public record Followup(
         String label,
@@ -43,7 +48,9 @@ public record Followup(
         Double readMsSavedPerDay,
         Double writeMsAddedPerDay,
         String revertSql,
-        List<String> notes) {
+        List<String> notes,
+        Integer currentRank,
+        Instant afterSince) {
 
     /** Copies the list so it cannot be changed. */
     public Followup {

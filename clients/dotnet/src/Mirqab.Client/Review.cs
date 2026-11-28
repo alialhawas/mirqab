@@ -149,7 +149,7 @@ public sealed record InactiveStatement
     /// <summary>Its share of the time in the previous reading, 0 to 100.</summary>
     public required double SharePct { get; init; }
 
-    /// <summary>Sales per day in the previous reading.</summary>
+    /// <summary>Calls per day in the previous reading.</summary>
     public required double CallsPerDay { get; init; }
 
     /// <summary>The calls expected in this period at the previous rate.</summary>
@@ -181,8 +181,8 @@ public sealed record HeavyStatement
     /// <summary>The statement text as <c>pg_stat_statements</c> stores it.</summary>
     public required string Statement { get; init; }
 
-    /// <summary>Sales in the period.</summary>
-    public required long Sales { get; init; }
+    /// <summary>Calls in the period.</summary>
+    public required long Calls { get; init; }
 
     /// <summary>Mean time per call in milliseconds.</summary>
     public required double MeanMs { get; init; }
@@ -224,6 +224,9 @@ public sealed record TrialSummary
 
     /// <summary>Number of statistics candidates the review proposed (0 in documents of older engines).</summary>
     public int Statistics { get; init; }
+
+    /// <summary>Number of statistics candidates with different SQL (0 in documents of older engines).</summary>
+    public int StatisticsDistinct { get; init; }
 
     /// <summary>Why the trial did not run, or <c>null</c> when it ran.</summary>
     public required string? Reason { get; init; }

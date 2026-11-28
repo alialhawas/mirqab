@@ -288,7 +288,7 @@ def test_usage_window_since_reset_lower_bound_or_unknown():
     reset = now - timedelta(days=12)
     w = usage_window(ixs, reset, now, True)
     assert (w.kind, round(w.days)) == (USAGE_SINCE_RESET, 12)
-    assert "since the statistics reset on" in usage_window_text(w)
+    assert "since the index usage statistics (pg_stat_database) were reset on" in usage_window_text(w)
     assert "treat the unused list as provisional" in usage_window_text(w, 30)
     assert "provisional" not in usage_window_text(usage_window(ixs, now - timedelta(days=40), now, True), 30)
     assert usage_window(ixs, None, now, False).kind == USAGE_UNKNOWN

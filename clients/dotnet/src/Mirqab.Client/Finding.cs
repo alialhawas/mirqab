@@ -9,6 +9,12 @@ public sealed record Finding
     /// <summary>Position in the report, starting at 1.</summary>
     public required int Rank { get; init; }
 
+    /// <summary>
+    /// <c>true</c> when the statement was not among the previous review's findings; <c>null</c> without a previous
+    /// review and in documents of older engines.
+    /// </summary>
+    public bool? New { get; init; }
+
     /// <summary>A short name for the statement (an endpoint tag, a comment, or "UPDATE on table").</summary>
     public required string Label { get; init; }
 
@@ -44,10 +50,10 @@ public sealed record Finding
     /// <summary>Share of the reviewed roles' time, 0 to 100.</summary>
     public required double SharePct { get; init; }
 
-    /// <summary>Sales in the period.</summary>
-    public required long Sales { get; init; }
+    /// <summary>Calls in the period.</summary>
+    public required long Calls { get; init; }
 
-    /// <summary>Sales per day.</summary>
+    /// <summary>Calls per day.</summary>
     public required double CallsPerDay { get; init; }
 
     /// <summary>Mean time per call in milliseconds.</summary>
@@ -195,6 +201,14 @@ public sealed record StatisticsTrial
     /// <summary>Parameter numbers (<c>$n</c>) for which no sample value was found.</summary>
     public required IReadOnlyList<int> MissingSamples { get; init; }
 
+    /// <summary>Trial tables without planner statistics (empty in documents of older engines).</summary>
+    public IReadOnlyList<string> UnanalyzedTables { get => _unanalyzed; init => _unanalyzed = value ?? []; }
+
+    private readonly IReadOnlyList<string> _unanalyzed = [];
+
+    /// <summary>How the trial tables' indexes differ from production's, or <c>null</c>.</summary>
+    public SchemaDifference? SchemaDifference { get; init; }
+
     /// <summary>
     /// The functional dependencies <c>ANALYZE</c> measured on the trial database (empty in documents of older
     /// engines).
@@ -271,6 +285,13 @@ public sealed record Trial
     /// <summary>Time to build the index, in milliseconds.</summary>
     public required double? BuildMs { get; init; }
 
+    /// <summary>
+    /// Seconds of the build spent waiting for other transactions on the trial database to finish; <c>null</c> when it
+    /// could not be polled, and in documents of older engines.
+    /// </summary>
+    [JsonPropertyName("build_wait_s")]
+    public double? BuildWaitSeconds { get; init; }
+
     /// <summary>Size of the built index in bytes.</summary>
     public required long? IndexBytes { get; init; }
 
@@ -309,6 +330,31 @@ public sealed record Trial
 
     /// <summary>Trial tables without planner statistics.</summary>
     public required IReadOnlyList<string> UnanalyzedTables { get; init; }
+
+    /// <summary>How the trial tables' indexes differ from production's, or <c>null</c>.</summary>
+    public SchemaDifference? SchemaDifference { get; init; }
+}
+
+/// <summary>
+/// The valid indexes of the statement's tables on the trial database against production's, compared by definition
+/// (for a plain btree: key columns, included columns and condition), not by name.
+/// </summary>
+public sealed record SchemaDifference
+{
+    /// <summary>The statement's tables.</summary>
+    public required IReadOnlyList<string> Tables { get; init; }
+
+    /// <summary>Indexes only the trial database has.</summary>
+    public required IReadOnlyList<string> StagingOnly { get; init; }
+
+    /// <summary>Indexes only production has.</summary>
+    public required IReadOnlyList<string> ProductionOnly { get; init; }
+
+    /// <summary>Indexes only the trial database has that a staging plan of the statement used.</summary>
+    public required IReadOnlyList<string> PlanUses { get; init; }
+
+    /// <summary>The sentence the reports show, or <c>null</c> when the indexes match.</summary>
+    public required string? Sentence { get; init; }
 }
 
 /// <summary>The outcome of a staging trial.</summary>

@@ -121,16 +121,26 @@ def fks_without_index(fks: list[ForeignKeyInfo], indexes: list[IndexInfo], table
     return out
 
 
+DEAD_ROWS_MIN = 100_000
+DEAD_ROWS_SHARE = 0.2
+
+
+def dead_rows_threshold(t: TableInfo) -> float:
+    """The dead rows at which a table is flagged: at least DEAD_ROWS_MIN and DEAD_ROWS_SHARE of its live rows."""
+    return max(DEAD_ROWS_MIN, DEAD_ROWS_SHARE * max(t.n_live_tup, 1))
+
+
 def vacuum_status(tables: list[TableInfo], settings: ReviewSettings) -> list[VacuumStatus]:
     out = []
     for t in tables:
         reasons = []
-        if t.n_dead_tup >= 100_000 and t.n_dead_tup >= 0.2 * max(t.n_live_tup, 1):
+        threshold = dead_rows_threshold(t)
+        if t.n_dead_tup >= threshold:
             reasons.append(f"{t.n_dead_tup:,} dead rows ({t.dead_ratio:.0%} of live rows)")
         visible = t.all_visible_ratio
         if visible is not None and visible < 0.5 and t.reltuples >= settings.big_table_rows:
             reasons.append(f"only {visible:.0%} of pages are all-visible (index-only scans must visit the table)")
-        out.append(VacuumStatus(t, bool(reasons), "; ".join(reasons)))
+        out.append(VacuumStatus(t, bool(reasons), "; ".join(reasons), threshold))
     return out
 
 

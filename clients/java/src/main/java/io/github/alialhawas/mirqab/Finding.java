@@ -1,5 +1,6 @@
 package io.github.alialhawas.mirqab;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.List;
 
 /**
@@ -39,6 +40,8 @@ import java.util.List;
  *     documents of older engines)
  * @param option a suggestion that needs a code or schema change, with its ceiling, or {@code null} (also in
  *     documents of older engines)
+ * @param isNew {@code true} when the statement was not among the previous review's findings; {@code null} without a
+ *     previous review and in documents of older engines (JSON {@code new})
  */
 public record Finding(
         int rank,
@@ -67,7 +70,8 @@ public record Finding(
         Trial trial,
         Statistics statistics,
         Projection indexProjection,
-        FindingOption option) {
+        FindingOption option,
+        @JsonProperty("new") Boolean isNew) {
 
     /** Copies the lists so they cannot be changed. */
     public Finding {

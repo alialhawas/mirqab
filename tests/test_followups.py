@@ -426,6 +426,7 @@ def test_verdict_constants_for_mixed_and_too_early():
 
 
 def followup(before, after, result, status=FOLLOWUP_OPEN, **kw):
+    kw.setdefault("current_rank", 1)
     return Followup("x", "1", "app", 1, NOW, status, result=result, before=PerCall(*before), after=PerCall(*after),
                     **kw)
 
@@ -442,7 +443,14 @@ def followup(before, after, result, status=FOLLOWUP_OPEN, **kw):
     (followup((44.0, 0.0), (45.0, 0.0), RESULT_NO_CLEAR_CHANGE),
      "no clear change: time per call 44 → 45 ms (+2.3%); blocks per call 0 → 0"),
     (followup((44.0, 6_254.0), (19.0, 8_201.0), RESULT_TOO_EARLY, after_days=2.5),
-     "too early to judge: 2.5 days of data; time per call 44 → 19 ms (−57%); blocks per call 6,254 → 8,201 (+31%)"),
+     "too early to judge: 2.5 days of data, less than the 3 days needed; time per call 44 → 19 ms (−57%); blocks "
+     "per call 6,254 → 8,201 (+31%)"),
+    (followup((44.0, 6_254.0), (19.0, 8_201.0), RESULT_TOO_EARLY, after_days=2.7, after_since=NOW),
+     "too early to judge: 2.7 days of data since the previous review, less than the 3 days needed; time per call "
+     "44 → 19 ms (−57%); blocks per call 6,254 → 8,201 (+31%)"),
+    (followup((100.0, 400.0), (58.0, 300.0), RESULT_NO_CLEAR_CHANGE),
+     "no clear change: time per call 100 → 58 ms (−42%); blocks per call 400 → 300 (−25%); improved needs a fall "
+     "of at least 50%"),
 ])
 def test_result_text_puts_the_deciding_metric_first(fu, text):
     assert result_text(fu) == text
@@ -464,7 +472,8 @@ def test_too_early_without_a_reset_says_only_how_much_data_there_is():
     statement = PeriodStatement("app", "101", 10_000, 10_000 * 36.0, 10_000, 5_070_000, 0, 0.0, "UPDATE x", 2.0)
     (item,) = F.follow_up(previous, {}, [statement], frozenset(), [], [], None)
     assert item.result == RESULT_TOO_EARLY and item.after_days == 2.0 and item.reset_at is None
-    assert result_text(item).startswith("too early to judge: 2 days of data; time per call 12 → 36 ms (+200%)")
+    assert result_text(item).startswith("too early to judge: 2 days of data, less than the 3 days needed; time per "
+                                        "call 12 → 36 ms (+200%)")
     long = PeriodStatement("app", "101", 10_000, 10_000 * 36.0, 10_000, 5_070_000, 0, 0.0, "UPDATE x", 3.0)
     assert F.follow_up(previous, {}, [long], frozenset(), [], [], None)[0].result == RESULT_WORSE
 
@@ -533,7 +542,7 @@ def test_slack_summary_shows_up_to_three_when_there_is_room():
     store = StateStore(":memory:")
     remember_previous(store, previous)
     cfg = Config(source_type="postgres", postgres_dsn="x")
-    cfg.review.max_findings = 2
+    cfg.review.max_findings = 1
     summary = render_slack(build_review(demo_source(), cfg, store)).summary
     block = summary.split("*Since the last review*\n", 1)[1].split("\n\n", 1)[0].splitlines()
     assert block == [
@@ -624,15 +633,16 @@ def test_too_early_after_a_reset_keeps_the_status_and_suggests_no_revert():
                                                    FOLLOWUP_OPEN, FOLLOWUP_IN_PROGRESS, FOLLOWUP_OPEN]
     assert not any(f.revert_suggested for f in review.followups)
     assert followup_sentence(fu[1]) == (
-        "index applied, too early to judge: 22 hours of data since the statistics were reset on 2026-11-21 08:00 UTC; "
-        "time per call 12 → 36 ms (+200%); blocks per call 480 → 507 (+5.6%).")
+        "index applied, too early to judge: 22 hours of data since the statement statistics were reset on 2026-11-21 "
+        "08:00 UTC, less than the 3 days needed; time per call 12 → 36 ms (+200%); blocks per call 480 → 507 (+5.6%).")
     assert review.reset_since_previous == StatsReset(RESET, pytest.approx(22 / 24), True, False)
 
 
 def test_a_reset_after_the_previous_review_adds_one_note_to_the_section():
     review = review_after_reset()
-    note = ("The statistics were reset on 2026-11-21 08:00 UTC, after the previous review's period ended, so this "
-            "comparison uses 22 hours of data since then. Results are judged once at least 3 days have accumulated.")
+    note = ("The statement statistics (pg_stat_statements) were reset on 2026-11-21 08:00 UTC, after the previous "
+            "review's period ended, so this comparison uses 22 hours of data since then. Results are judged once at "
+            "least 3 days have accumulated.")
     assert reset_note(review) == note
     section = render_markdown(review).split("## Since the last review\n", 1)[1].split("\n## ", 1)[0]
     assert section.count(note) == 1 and section.index(note) < section.index("### ")
@@ -648,24 +658,26 @@ def test_a_reset_after_the_previous_review_adds_one_note_to_the_section():
 def test_the_note_says_the_server_restarted_when_it_started_at_the_reset():
     restarted = review_after_reset(postmaster_start=RESET + timedelta(minutes=2))
     assert reset_note(restarted).startswith(
-        "The server restarted and the statistics were reset on 2026-11-21 08:00 UTC")
+        "The server restarted and the statement statistics (pg_stat_statements) were reset on 2026-11-21 08:00 UTC")
     assert restarted.reset_since_previous.server_restarted
     later = review_after_reset(postmaster_start=RESET + timedelta(minutes=10))
-    assert reset_note(later).startswith("The statistics were reset on")
+    assert reset_note(later).startswith("The statement statistics (pg_stat_statements) were reset on")
 
 
 def test_no_note_without_a_reset_after_the_previous_review():
     previous = previous_review(at=NOW - timedelta(days=DAYS - 1))
     review = review_with_history(previous=previous)[0]
     assert review.followups and review.reset_since_previous is None and reset_note(review) == ""
-    assert "statistics were reset" not in render_markdown(review).split("## Since the last review", 1)[1]
+    section = render_markdown(review).split("## Since the last review", 1)[1]
+    assert "statistics (pg_stat_statements) were reset" not in section
     assert "since_last_review_note" not in llm.evidence(review)
 
 
 def test_a_reset_note_with_enough_data_does_not_hold_the_results_back():
     review = review_with_history()[0]
-    assert reset_note(review) == ("The statistics were reset on 2026-11-08 06:00 UTC, after the previous review's "
-                                  "period ended, so this comparison uses 14 days of data since then.")
+    assert reset_note(review) == ("The statement statistics (pg_stat_statements) were reset on 2026-11-08 06:00 UTC, "
+                                  "after the previous review's period ended, so this comparison uses 14 days of data "
+                                  "since then.")
     assert RESULT_TOO_EARLY not in {f.result for f in review.followups}
 
 
@@ -694,7 +706,8 @@ def test_the_report_prints_utc_for_a_server_clock_ahead_of_utc():
     assert followup_intro(review).startswith("What happened to the findings of the review of 2026-11-06 "
                                              "(2026-10-23 to 2026-11-06).")
     assert "- Previous review: finding 1 on 2026-11-06, queryid 101" in markdown
-    assert reset_note(review).startswith("The statistics were reset on 2026-11-07 22:30 UTC")
+    assert reset_note(review).startswith("The statement statistics (pg_stat_statements) were reset on 2026-11-07 "
+                                         "22:30 UTC")
     assert render_slack(review).summary.startswith("*Mirqab review: shop* · 14 days to 2026-11-21")
     assert llm.evidence(review)["period"]["start"] == "2026-11-07"
 
@@ -715,11 +728,11 @@ def test_json_followups(history):
     first = doc["followups"][0]
     assert first == {
         "label": "UPDATE on CheckoutSessions", "queryid": "101", "previous_rank": 1,
-        "previous_review_at": "2026-11-07T06:00:00Z", "status": "applied",
+        "previous_review_at": "2026-11-07T06:00:00Z", "current_rank": 1, "status": "applied",
         "index": "IX_CheckoutSessions_ConnectionId",
         "decision": {"kind": "pr", "reason": None, "pr_url": PRESENCE_PR}, "result": "worse",
         "before": {"mean_ms": 12.0, "blocks_per_call": 480.0}, "after": {"mean_ms": 36.0, "blocks_per_call": 507.0},
-        "writes_slower": False,
+        "after_since": "2026-11-08T06:00:00Z", "writes_slower": False,
         "read_ms_saved_per_day": first["read_ms_saved_per_day"], "write_ms_added_per_day": 4150.0,
         "revert_sql": 'DROP INDEX CONCURRENTLY IF EXISTS "public"."IX_CheckoutSessions_ConnectionId";',
         "notes": [],
@@ -874,3 +887,62 @@ def test_a_recorded_decision_shows_in_the_next_review(env, monkeypatch):
     assert result.exit_code == 0, result.output
     assert "*Since the last review*" in result.output
     assert f"- Decision: pull request {PRESENCE_PR}" in (tmp / "r.md").read_text()
+
+
+# --- a previous review whose period overlaps this one -------------------------------------------------------------
+
+
+OVERLAP_RESET = NOW - timedelta(days=3.6)
+OVERLAP_PREVIOUS = OVERLAP_RESET + timedelta(hours=22)
+
+
+def overlapping_reviews():
+    store = StateStore(":memory:")
+    first = build_review(demo_source(OVERLAP_PREVIOUS, scale=22 / 24 / DAYS, stats_reset=OVERLAP_RESET), CFG, store)
+    review = build_review(demo_source(NOW, scale=3.6 / DAYS, stats_reset=OVERLAP_RESET), CFG, store)
+    return first, review
+
+
+def test_an_overlapping_previous_review_is_compared_with_the_window_since_it():
+    _, review = overlapping_reviews()
+    assert review.period.first_run and review.period.start == OVERLAP_RESET
+    assert review.previous_review.period_end == OVERLAP_PREVIOUS
+    assert review.followup_since == OVERLAP_PREVIOUS
+    running = [fu for fu in review.followups if fu.after is not None]
+    assert running and {fu.result for fu in running} == {RESULT_TOO_EARLY}
+    assert all(fu.after_since == OVERLAP_PREVIOUS and fu.after_days == pytest.approx(3.6 - 22 / 24) for fu in running)
+    assert result_text(running[0]).startswith("too early to judge: 2.7 days of data since the previous review, less "
+                                              "than the 3 days needed;")
+    assert followup_intro(review).endswith(
+        f"that review's period ({fmt.when(OVERLAP_RESET)} to {fmt.when(OVERLAP_PREVIOUS)}), then since that review "
+        f"({fmt.when(OVERLAP_PREVIOUS)} to {fmt.when(NOW)}).")
+    review.followup_since = None
+    assert followup_intro(review).endswith(f"then this period ({fmt.when(OVERLAP_RESET)} to {fmt.when(NOW)}), which "
+                                           "includes it.")
+    doc = export.review_to_dict(review)
+    jsonschema.Draft202012Validator(SCHEMA_DOC).validate(json.loads(json.dumps(doc)))
+    assert {f["after_since"] for f in doc["followups"] if f["after"]} == {export._iso(OVERLAP_PREVIOUS)}
+
+
+def test_followups_name_their_rank_in_this_review_and_new_findings_are_marked():
+    _, review = overlapping_reviews()
+    ranks = {(f.statement.rolname, f.statement.queryid): f.rank for f in review.findings}
+    for fu in review.followups:
+        assert fu.current_rank == ranks.get((fu.rolname, fu.queryid))
+    earlier = {(f.rolname, f.queryid) for f in review.previous_review.findings}
+    assert all(f.new == ((f.statement.rolname, f.statement.queryid) not in earlier) for f in review.findings)
+    gone = Followup("SELECT on x", "999", "app", 7, NOW, FOLLOWUP_OPEN, result=RESULT_NO_CLEAR_CHANGE,
+                    before=PerCall(10.0, 100.0), after=PerCall(9.0, 90.0))
+    assert followup_sentence(gone) == "no longer among the top findings, no clear change."
+    assert ("This review", "no longer among the top findings; its current numbers are in the result") \
+        in followup_bullets(gone)
+    gone.current_rank = 3
+    assert followup_sentence(gone) == "still open, no clear change."
+    assert ("This review", "finding 3") in followup_bullets(gone)
+    with_new = review_with_history()[0]
+    marked = [f for f in with_new.findings if f.new]
+    assert marked and all(f.new is not None for f in with_new.findings)
+    markdown = render_markdown(with_new)
+    assert f"{marked[0].rank}. **{marked[0].label}** (new) — " in markdown
+    assert f"*{marked[0].rank}. " in render_slack(with_new).summary and " · new*" in render_slack(with_new).summary
+    assert build_review(demo_source(), CFG, StateStore(":memory:")).findings[0].new is None

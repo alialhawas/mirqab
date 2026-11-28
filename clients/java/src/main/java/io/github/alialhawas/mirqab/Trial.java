@@ -28,6 +28,9 @@ import java.util.List;
  * @param existingIndexUsed whether the planner uses {@link #existingIndex()}, or {@code null}
  * @param missingSamples the placeholder numbers ({@code $n}) for which no sample value was found
  * @param unanalyzedTables tables on the trial database that have no planner statistics
+ * @param buildWaitS seconds of the build spent waiting for other transactions on the trial database to finish, or
+ *     {@code null} when it could not be polled (also in documents of older engines)
+ * @param schemaDifference how the trial tables' indexes differ from production's, or {@code null}
  */
 public record Trial(
         TrialStatus status,
@@ -48,7 +51,9 @@ public record Trial(
         String existingIndex,
         Boolean existingIndexUsed,
         List<Integer> missingSamples,
-        List<String> unanalyzedTables) {
+        List<String> unanalyzedTables,
+        Double buildWaitS,
+        SchemaDifference schemaDifference) {
 
     /** Copies the lists so they cannot be changed. */
     public Trial {

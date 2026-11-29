@@ -225,6 +225,7 @@ def _finding(f: Finding, review: Review) -> dict:
         "trial": _trial(f.trial),
         "index_projection": _projection(f.index_projection),
         "option": {"text": f.option, "projection": _projection(f.option_projection)} if f.option else None,
+        "rewrite": {"reason": f.rewrite.reason, "detail": f.rewrite.detail} if f.rewrite else None,
     }
 
 

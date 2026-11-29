@@ -543,8 +543,9 @@ def limit_sorts(root: PlanNode) -> list[tuple[PlanNode, PlanNode]]:
     return found
 
 
-def rewrite_as_select(sql: str) -> str | None:
-    """Turn a simple UPDATE/DELETE into a SELECT with the same scan, for readers without write privileges."""
+def rewrite_as_select(sql: str, *, renumber: bool = True) -> str | None:
+    """Turn a simple UPDATE/DELETE into a SELECT with the same scan, for readers without write privileges. With
+    `renumber`, the remaining $n are numbered from $1 again, as a plan without values needs."""
     _, body, _ = split_comments(sql)
     masked = mask_sql(body)
     depth0 = _depth_zero_keywords(masked)
@@ -573,7 +574,7 @@ def rewrite_as_select(sql: str) -> str | None:
     if not target or (where and re.match(r"CURRENT\s+OF\b", where, re.I)):
         return None
     sql_out = f"SELECT 1 FROM {target}" + (f", {extra}" if extra else "") + (f" WHERE {where}" if where else "")
-    return renumber_params(sql_out)
+    return renumber_params(sql_out) if renumber else sql_out
 
 
 def _depth_zero_keywords(masked: str) -> list[tuple[int, str]]:

@@ -20,6 +20,8 @@ from mirqab.analyze.sqltext import (
 from mirqab.config import ReviewSettings
 from mirqab.models import (
     PLACEHOLDER_PLAN,
+    REWRITE_REPEATED_LOOKUP,
+    REWRITE_START_FROM_FILTERED_TABLE,
     CandidateScan,
     ColumnStat,
     Consequences,
@@ -29,6 +31,7 @@ from mirqab.models import (
     OtherUser,
     PeriodStatement,
     PlanResult,
+    RewriteCandidate,
     RoleSummary,
     StatementRef,
     StatementStat,
@@ -205,6 +208,7 @@ class Diagnosis:
     statistics: StatisticsCandidate | None = None
     option: str | None = None
     candidate_scan: CandidateScan | None = None
+    rewrite: RewriteCandidate | None = None
 
 
 @dataclass
@@ -246,6 +250,10 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
             return Diagnosis("repeated_subquery",
                              f"The plan runs the same lookup on {sig[0]} {n} times ({lookup}). {REWRITE_OPTION}",
                              n=n, option=REWRITE_OPTION,
+                             rewrite=RewriteCandidate(
+                                 REWRITE_REPEATED_LOOKUP,
+                                 f"The plan runs the same lookup on {bare_name(sig[0])} {n} times per call; one join "
+                                 "or one subquery reads it once."),
                              reason=_fit(f"Runs the same lookup on {bare_name(sig[0])} {n} times per call.",
                                          f"Runs the same lookup {n} times per call."))
         for node in root.walk():
@@ -291,7 +299,8 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                                          reason=f"Filters after a row-by-row join: "
                                                 f"{_count(stmt.blocks_per_call, 'block')} per call for "
                                                 f"{_rows(stmt.rows_per_call)}.", statistics=statistics,
-                                         option=_capital(option) if option else None)
+                                         option=_capital(option) if option else None,
+                                         rewrite=_start_from_filtered(node, option))
                     if unique:
                         continue
                 shape = P.candidate_shape(idx_cond, filt_cond, extra_terms=_used_predicates(node, indexes))
@@ -352,6 +361,15 @@ REWRITE_OPTION = "Rewrite the query (one join or one subquery); no index needed.
 SORT_OPTION = ("An index that matches the WHERE columns followed by the ORDER BY columns lets it stop "
                "early.")
 FEWER_CALLS_OPTION = "Reduce the number of calls: cache the result, poll less often, or batch."
+
+
+def _start_from_filtered(node: P.PlanNode, option: str | None) -> RewriteCandidate | None:
+    """The rewrite the join_then_filter option names, when it names one (not when it suggests copying a column)."""
+    if not option or "rewrite the query" not in option:
+        return None
+    return RewriteCandidate(REWRITE_START_FROM_FILTERED_TABLE,
+                            f"Start the query from {node.relation}, where the filter is, instead of looking up one "
+                            f"{node.relation} row per outer row; this helps when the filter is selective.")
 
 
 def _capital(text: str) -> str:
@@ -700,4 +718,5 @@ def make_finding(rank: int, stmt: PeriodStatement, diag: Diagnosis, share_pct: f
                    caller=extract_caller(stmt.query), share_pct=share_pct, diagnosis=diag.code,
                    headline=headline, explanation=diag.explanation, reason=diag.reason,
                    candidate_index=diag.candidate_index, statistics=diag.statistics,
-                   flags=flags, plan_note=plan_note, option=diag.option, candidate_scan=diag.candidate_scan)
+                   flags=flags, plan_note=plan_note, option=diag.option, candidate_scan=diag.candidate_scan,
+                   rewrite=diag.rewrite)

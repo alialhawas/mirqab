@@ -1,0 +1,170 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Mirqab rewrite check",
+  "description": "The document `mirqab compare --json` prints to stdout (schema version 1): either a comparison or an error.",
+  "oneOf": [
+    {"$ref": "#/$defs/comparison"},
+    {"$ref": "#/$defs/error"}
+  ],
+  "$defs": {
+    "nullableString": {"type": ["string", "null"]},
+    "nullableNumber": {"type": ["number", "null"]},
+    "nullableBoolean": {"type": ["boolean", "null"]},
+    "error": {
+      "type": "object",
+      "description": "A failure before a comparison existed (configuration, connection, read-only check, input that cannot be compared); the exit code is 1.",
+      "additionalProperties": false,
+      "required": ["schema", "error"],
+      "properties": {
+        "schema": {"const": 1},
+        "error": {"type": "string"}
+      }
+    },
+    "statement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sql", "kind", "origin", "parameters"],
+      "properties": {
+        "sql": {"type": "string", "description": "The statement without leading and trailing comments, with $n in place of values."},
+        "kind": {"enum": ["SELECT", "UPDATE", "DELETE"]},
+        "origin": {"enum": ["pg_stat_statements", "file"]},
+        "parameters": {"type": "array", "items": {"type": "integer", "minimum": 1}, "description": "The $n numbers the statement uses."}
+      }
+    },
+    "plan": {
+      "type": "object",
+      "description": "A plan without its conditions, which could hold sample values.",
+      "additionalProperties": false,
+      "required": ["top_node", "cost", "scans", "indexes", "text"],
+      "properties": {
+        "top_node": {"type": "string"},
+        "cost": {"$ref": "#/$defs/nullableNumber", "description": "The planner's estimated total cost."},
+        "scans": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["node", "relation", "index"],
+            "properties": {
+              "node": {"type": "string"},
+              "relation": {"type": "string"},
+              "index": {"$ref": "#/$defs/nullableString"}
+            }
+          }
+        },
+        "indexes": {"type": "array", "items": {"type": "string"}},
+        "text": {"type": "string", "description": "The node tree, one node per line."}
+      }
+    },
+    "nullablePlan": {"oneOf": [{"$ref": "#/$defs/plan"}, {"type": "null"}]},
+    "measurement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["blocks_per_call", "ms_per_call", "runs", "timed_out", "plan"],
+      "properties": {
+        "blocks_per_call": {"$ref": "#/$defs/nullableNumber", "description": "Shared blocks (hit + read) of the top node; the median of the runs on staging."},
+        "ms_per_call": {"$ref": "#/$defs/nullableNumber", "description": "Execution time in milliseconds; the median of the runs on staging."},
+        "runs": {"type": "integer", "minimum": 0},
+        "timed_out": {"type": "boolean"},
+        "plan": {"$ref": "#/$defs/nullablePlan"}
+      }
+    },
+    "nullableMeasurement": {"oneOf": [{"$ref": "#/$defs/measurement"}, {"type": "null"}]},
+    "answerSet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "description", "equivalent", "rows_before", "rows_after", "order_checked", "order_matches", "reason"],
+      "properties": {
+        "kind": {"type": "string", "description": "most_common or histogram. A newer engine may add kinds."},
+        "description": {"type": "string", "description": "What kind of sample values were used; never the values."},
+        "equivalent": {"$ref": "#/$defs/nullableBoolean", "description": "null: not compared (timeout, error)."},
+        "rows_before": {"type": ["integer", "null"]},
+        "rows_after": {"type": ["integer", "null"]},
+        "order_checked": {"type": "boolean"},
+        "order_matches": {"$ref": "#/$defs/nullableBoolean"},
+        "reason": {"$ref": "#/$defs/nullableString"}
+      }
+    },
+    "comparison": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "kind", "mirqab_version", "database", "source", "server_version", "generated_at",
+                   "queryid", "verdict", "sentence", "before", "after", "production", "equivalence", "staging",
+                   "production_plan", "production_run", "not_tested", "report_path"],
+      "properties": {
+        "schema": {"const": 1},
+        "kind": {"const": "compare"},
+        "mirqab_version": {"type": "string"},
+        "database": {"type": "string"},
+        "source": {"type": "string", "description": "The reviewed source, without credentials."},
+        "server_version": {"type": "string"},
+        "generated_at": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"},
+        "queryid": {"type": "string"},
+        "verdict": {"enum": ["improved", "not_improved", "not_equivalent", "untested"]},
+        "sentence": {"type": "string"},
+        "before": {"$ref": "#/$defs/statement"},
+        "after": {"$ref": "#/$defs/statement"},
+        "production": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mean_ms", "calls"],
+          "properties": {
+            "mean_ms": {"$ref": "#/$defs/nullableNumber", "description": "The original's mean time per call in pg_stat_statements; null when the queryid is not there."},
+            "calls": {"type": ["integer", "null"]}
+          }
+        },
+        "equivalence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["equivalent", "reason", "compares", "ordered", "sets"],
+          "properties": {
+            "equivalent": {"$ref": "#/$defs/nullableBoolean", "description": "true: the same results with every set of sample values; false: a difference; null: unknown."},
+            "reason": {"$ref": "#/$defs/nullableString"},
+            "compares": {"enum": ["rows", "target_rows"], "description": "rows: the SELECT's result as a multiset; target_rows: the rows of the target table an UPDATE or DELETE changes."},
+            "ordered": {"type": "boolean", "description": "The original has a top-level ORDER BY, so the order is compared too."},
+            "sets": {"type": "array", "items": {"$ref": "#/$defs/answerSet"}}
+          }
+        },
+        "staging": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["measured", "reason", "database", "host", "runs", "sample_values", "before", "after"],
+          "properties": {
+            "measured": {"type": "boolean"},
+            "reason": {"$ref": "#/$defs/nullableString"},
+            "database": {"$ref": "#/$defs/nullableString"},
+            "host": {"$ref": "#/$defs/nullableString"},
+            "runs": {"type": "integer", "minimum": 0},
+            "sample_values": {"$ref": "#/$defs/nullableString"},
+            "before": {"$ref": "#/$defs/nullableMeasurement"},
+            "after": {"$ref": "#/$defs/nullableMeasurement"}
+          }
+        },
+        "production_plan": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["method", "reason", "before", "after"],
+          "properties": {
+            "method": {"enum": ["generic", "sample_values", "placeholders", null]},
+            "reason": {"$ref": "#/$defs/nullableString"},
+            "before": {"$ref": "#/$defs/nullablePlan"},
+            "after": {"$ref": "#/$defs/nullablePlan"}
+          }
+        },
+        "production_run": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "reason", "before", "after"],
+          "properties": {
+            "status": {"enum": ["measured", "skipped", "failed", "off"]},
+            "reason": {"$ref": "#/$defs/nullableString"},
+            "before": {"$ref": "#/$defs/nullableMeasurement"},
+            "after": {"$ref": "#/$defs/nullableMeasurement"}
+          }
+        },
+        "not_tested": {"type": "array", "items": {"type": "string"}},
+        "report_path": {"$ref": "#/$defs/nullableString"}
+      }
+    }
+  }
+}

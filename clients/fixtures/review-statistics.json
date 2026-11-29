@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "mirqab_version": "0.5.0",
+  "mirqab_version": "0.6.0",
   "database": "shop",
   "source": "fake://demo",
   "server_version": "17.2",
@@ -170,7 +170,8 @@
           "not_counted_reason": null,
           "sentence": "up to 67% of database time (~12 min/day): the statement's whole share. Mirqab cannot apply or test a code change."
         }
-      }
+      },
+      "rewrite": null
     },
     {
       "rank": 2,
@@ -326,7 +327,8 @@
         "not_counted_reason": "staging_not_used",
         "sentence": "not counted. If production used it: ~33% of database time (~6 min/day) · blocks per call 4,200 → ~72 · basis: production statistics only; rows: production statistics corrected by staging dependencies. Staging's planner did not use it; installing hypopg lets the production planner decide. The range on CreationTime uses the planner's default for an unknown range (one third of the rows). Terms of the partial-index condition without production statistics are not counted. Blocks per row: the default for an index-only scan. Low confidence: neither the production planner nor staging measured it."
       },
-      "option": null
+      "option": null,
+      "rewrite": null
     }
   ],
   "inactive": [],

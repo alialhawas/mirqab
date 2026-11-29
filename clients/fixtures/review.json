@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "mirqab_version": "0.5.0",
+  "mirqab_version": "0.6.0",
   "database": "shop",
   "source": "fake://demo",
   "server_version": "17.2",
@@ -148,7 +148,8 @@
         "not_counted_reason": null,
         "sentence": "saves nothing · basis: production planner. It would not use the index."
       },
-      "option": null
+      "option": null,
+      "rewrite": null
     },
     {
       "rank": 2,
@@ -244,7 +245,8 @@
         "not_counted_reason": null,
         "sentence": "saves ~20% of database time (~21 min/day) · blocks per call 25,000 → ~47 · basis: production planner + staging calibration; rows: production planner."
       },
-      "option": null
+      "option": null,
+      "rewrite": null
     },
     {
       "rank": 3,
@@ -295,7 +297,8 @@
           "not_counted_reason": null,
           "sentence": "up to 8.4% of database time (~9 min/day): the statement's whole share. Mirqab cannot apply or test a code change."
         }
-      }
+      },
+      "rewrite": null
     },
     {
       "rank": 4,
@@ -347,6 +350,10 @@
           "not_counted_reason": null,
           "sentence": "up to 7.5% of database time (~8 min/day): the statement's whole share. Mirqab cannot apply or test a code change."
         }
+      },
+      "rewrite": {
+        "reason": "repeated_lookup",
+        "detail": "The plan runs the same lookup on order_items 3 times per call; one join or one subquery reads it once."
       }
     },
     {
@@ -379,7 +386,8 @@
       "hypothetical": null,
       "trial": null,
       "index_projection": null,
-      "option": null
+      "option": null,
+      "rewrite": null
     },
     {
       "rank": 6,
@@ -411,7 +419,8 @@
       "hypothetical": null,
       "trial": null,
       "index_projection": null,
-      "option": null
+      "option": null,
+      "rewrite": null
     }
   ],
   "inactive": [

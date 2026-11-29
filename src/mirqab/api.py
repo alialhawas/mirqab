@@ -13,13 +13,16 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from mirqab import compare as compare_mod
 from mirqab import config as config_mod
 from mirqab import fmt, readonly
 from mirqab import llm as llm_mod
 from mirqab import trial as trial_mod
+from mirqab.compare_report import comparison_to_dict as _comparison_to_dict
+from mirqab.compare_report import render_comparison as _render_comparison
 from mirqab.config import Config, ConfigError, default_state_path, redact
 from mirqab.export import review_to_dict as _review_to_dict
-from mirqab.models import Review, TrialSummary
+from mirqab.models import Comparison, Review, TrialSummary
 from mirqab.pipeline import build_review
 from mirqab.readonly import ReadOnlyReport
 from mirqab.report_markdown import render_markdown as _render_markdown
@@ -151,3 +154,39 @@ def render_slack(review: Review) -> SlackReport:
 def review_to_dict(review: Review) -> dict[str, Any]:
     """The review as the JSON document `mirqab run --json` prints (docs/review.schema.json)."""
     return _review_to_dict(review)
+
+
+def run_compare(config: Config, queryid: str, after_sql: str, *, before_sql: str | None = None,
+                production_analyze: bool | None = None, progress: Progress | None = None,
+                source: Source | None = None) -> Comparison:
+    """Check a rewrite of the statement `queryid` names: the same answer on the staging trial database, blocks per
+    call there, the production planner's estimate, and (unless turned off) one EXPLAIN (ANALYZE, BUFFERS) of each
+    plain SELECT on production. See docs/compare.md.
+
+    after_sql: the rewritten statement, with the original's $n numbers (it may use fewer of them).
+    before_sql: the original instead of its text in pg_stat_statements.
+    production_analyze: None follows `[compare] production_analyze`; False never runs a statement on production.
+    source: an open source to read instead of the configured one; the caller closes it.
+
+    Raises ConfigError, SourceError, ReadOnlyError as `run_review` does, and mirqab.CompareError when the input
+    cannot be compared.
+    """
+    if source is None:
+        with make_source(config) as opened:
+            return run_compare(config, queryid, after_sql, before_sql=before_sql,
+                               production_analyze=production_analyze, progress=progress, source=opened)
+    report = check_read_only(source)
+    if not report.ok:
+        raise ReadOnlyError(report)
+    return compare_mod.compare(config, source, queryid, after_sql, before_sql,
+                               production_analyze=production_analyze, progress=progress)
+
+
+def comparison_to_dict(comparison: Comparison) -> dict[str, Any]:
+    """The comparison as the JSON document `mirqab compare --json` prints (docs/compare.schema.json)."""
+    return _comparison_to_dict(comparison)
+
+
+def render_comparison(comparison: Comparison) -> str:
+    """The comparison as Markdown for a pull request description."""
+    return _render_comparison(comparison)

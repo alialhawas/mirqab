@@ -47,7 +47,10 @@ The Slack summary; each finding's detail follows in the thread.
   can write, create objects or own tables.
 - Every query passes a guard: only `SELECT`, `WITH`, `EXPLAIN` and `SHOW`, one statement at a time, nothing that
   changes server state.
-- Plans come from `EXPLAIN` without `ANALYZE`, so the reviewed statements are never executed.
+- `mirqab run` plans with `EXPLAIN` without `ANALYZE`, so the reviewed statements are never executed.
+  `mirqab compare` runs a rewrite and its original once each on production, with `EXPLAIN (ANALYZE, BUFFERS)`.
+  It does this only for one plain `SELECT` that passes a separate guard, under a mean-time ceiling, and you can turn
+  it off ([details](https://github.com/alialhawas/mirqab/blob/dev/docs/read-only.md#the-one-place-mirqab-runs-a-statement-on-the-reviewed-database)).
 - A direct connection also runs with `default_transaction_read_only = on` and a 60-second statement timeout.
 - When hypopg is installed, Mirqab asks the production planner about each candidate with a hypothetical index, and
   about each duplicate and unused index by hiding it: both live only in Mirqab's session, affect only plain
@@ -96,6 +99,10 @@ stores the counters and should run daily. See [Set-up](https://github.com/alialh
 | `heavy_read` | ≥ 1,000 blocks per call and no pattern matched; run `EXPLAIN (ANALYZE, BUFFERS)` yourself |
 | `review_manually` | listed for its share of time only |
 
+When the fix is a rewrite rather than an index (`repeated_subquery`, and `join_then_filter` when the filter is
+selective), check the rewritten query with
+[`mirqab compare`](https://github.com/alialhawas/mirqab/blob/dev/docs/compare.md) before it ships.
+
 A candidate index is a candidate: test it before applying. The
 [staging trial](https://github.com/alialhawas/mirqab/blob/dev/docs/staging-trial.md) does the first part of that test.
 Thresholds and what each candidate touches: [What a finding says](https://github.com/alialhawas/mirqab/blob/dev/docs/how-it-works.md#what-a-finding-says).
@@ -106,6 +113,7 @@ Thresholds and what each candidate touches: [What a finding says](https://github
 - [Read-only guarantee](https://github.com/alialhawas/mirqab/blob/dev/docs/read-only.md): the query guard, the read-only check, the reader role and Metabase access.
 - [How it works](https://github.com/alialhawas/mirqab/blob/dev/docs/how-it-works.md): the two-week window, application roles, plans, diagnoses, endpoint names and limitations.
 - [Staging trial](https://github.com/alialhawas/mirqab/blob/dev/docs/staging-trial.md): testing candidate indexes on a non-production database.
+- [Checking a rewrite](https://github.com/alialhawas/mirqab/blob/dev/docs/compare.md): `mirqab compare` checks that a rewritten query gives the same answer, reads less on staging, and how production plans and runs it.
 - [Reading and optimizing a slow query](https://github.com/alialhawas/mirqab/blob/dev/docs/optimizing-queries.md): how to read the numbers and the plan, what to change first, and how to verify on production.
 - [JSON output and Python library](https://github.com/alialhawas/mirqab/blob/dev/docs/json-and-library.md): `mirqab run --json`, its fields, and `import mirqab`.
 - [Development](https://github.com/alialhawas/mirqab/blob/dev/CONTRIBUTING.md): running the tests and regenerating fixtures.

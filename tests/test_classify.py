@@ -20,7 +20,16 @@ from mirqab.analyze.plans import build_tree, normalize_plan, parse_condition, re
 from mirqab.analyze.statements import TableIndex, build_consequences, diagnose, select_scope
 from mirqab.collect import to_list
 from mirqab.config import ReviewSettings
-from mirqab.models import PLACEHOLDER_PLAN, IndexInfo, PeriodStatement, PlanResult, TableInfo
+from mirqab.models import (
+    PLACEHOLDER_PLAN,
+    REWRITE_REPEATED_LOOKUP,
+    REWRITE_START_FROM_FILTERED_TABLE,
+    IndexInfo,
+    PeriodStatement,
+    PlanResult,
+    RewriteCandidate,
+    TableInfo,
+)
 
 SETTINGS = ReviewSettings()
 DAYS = 14.0
@@ -96,6 +105,14 @@ def test_repeated_subquery():
     assert d.code == "repeated_subquery"
     assert d.n == 3
     assert d.candidate_index is None
+    assert d.rewrite == RewriteCandidate(REWRITE_REPEATED_LOOKUP, "The plan runs the same lookup on order_items 3 "
+                                         "times per call; one join or one subquery reads it once.")
+
+
+def test_only_rewrite_advice_becomes_a_rewrite_candidate():
+    assert run(ORDERS_SEQ, stmt(ORDERS_SEQ, 9_000, 140.0, 25_000), plan("orders_seq_scan.json")).rewrite is None
+    d = run(STAGES_UPDATE, stmt(STAGES_UPDATE, 150, 1454.0, 30), plan("stages_update.json"))
+    assert d.code == "lock_wait" and d.rewrite is None
 
 
 def test_single_subplan_is_not_repeated():
@@ -224,6 +241,8 @@ def test_join_lookup_by_primary_key_is_join_then_filter():
     assert d.code == "join_then_filter"
     assert d.candidate_index is None and d.candidate_table is None
     assert d.explanation == JOIN_EXPLANATION
+    assert d.rewrite.reason == REWRITE_START_FROM_FILTERED_TABLE
+    assert d.rewrite.detail.startswith("Start the query from Tickets, where the filter is")
 
 
 def test_join_lookup_on_unknown_index_falls_back_to_plan_rows():

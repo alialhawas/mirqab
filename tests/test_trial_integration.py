@@ -427,3 +427,72 @@ def test_build_wait_counts_the_time_spent_behind_an_open_writer(server):
     finally:
         release.join()
         holder.close()
+
+
+COMPARE_BEFORE = "SELECT id, note FROM orders WHERE id::numeric = $1"
+COMPARE_AFTER = "SELECT id, note FROM orders WHERE id = $1"
+
+
+def compare_queryid(srv: Server) -> str:
+    with srv.admin() as conn:
+        for k in range(20):
+            conn.execute(COMPARE_BEFORE.replace("$1", "%s"), (1000 + k,))
+        row = conn.execute("SELECT queryid::text AS id FROM pg_stat_statements WHERE query = %s",
+                           (COMPARE_BEFORE,)).fetchone()
+    assert row is not None
+    return row["id"]
+
+
+def test_compare_end_to_end_runs_reads_only_and_judges(server, tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+
+    import jsonschema
+
+    schema = json.loads((Path(__file__).resolve().parent.parent / "docs" / "compare.schema.json").read_text())
+    queryid = compare_queryid(server)
+    before = checksums(server)
+    config = tmp_path / "config.toml"
+    save_config(Config(source_type="postgres", trial=TrialSettings(confirmed_not_production=True)), config)
+    monkeypatch.setenv("MIRQAB_POSTGRES_DSN", server.reader)
+    monkeypatch.setenv("MIRQAB_TRIAL_DSN", server.staging)
+    (tmp_path / "after.sql").write_text(COMPARE_AFTER + ";\n")
+    args = ["compare", "--config", str(config), "--queryid", queryid, "--after", str(tmp_path / "after.sql")]
+    result = CliRunner().invoke(cli.app, [*args, "--json", "--output", str(tmp_path / "r.md")])
+    print("\n" + (tmp_path / "r.md").read_text() if (tmp_path / "r.md").exists() else result.output)
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)
+    jsonschema.Draft202012Validator(schema).validate(doc)
+    assert doc["verdict"] == "improved", doc["sentence"]
+    assert doc["before"]["origin"] == "pg_stat_statements" and doc["before"]["sql"] == COMPARE_BEFORE
+    assert doc["equivalence"]["equivalent"] is True and doc["equivalence"]["sets"]
+    assert doc["staging"]["database"] == "staging"
+    assert doc["staging"]["before"]["blocks_per_call"] > 1000 > doc["staging"]["after"]["blocks_per_call"]
+    assert doc["production_plan"]["method"] == "generic"
+    assert doc["production_run"]["status"] == "measured"
+    assert doc["production_run"]["after"]["plan"]["indexes"] == ["orders_pkey"]
+    assert "owner" not in result.stdout.replace("staging_owner", "") and "reader" not in result.stdout
+
+    (tmp_path / "wrong.sql").write_text("SELECT id, note FROM orders WHERE id = $1 + 1")
+    result = CliRunner().invoke(cli.app, [*args[:-1], str(tmp_path / "wrong.sql"), "--json"])
+    assert result.exit_code == 2, result.output
+    doc = json.loads(result.stdout)
+    assert doc["verdict"] == "not_equivalent" and doc["equivalence"]["equivalent"] is False
+    assert doc["production_run"]["status"] == "skipped"
+    assert checksums(server) == before
+    assert trial_indexes(server, "staging") == [] and trial_indexes(server, "postgres") == []
+
+
+def test_the_measured_entry_point_runs_in_a_read_only_transaction(server):
+    from mirqab.production_run import MEASURED_PREFIX
+    from mirqab.sources.base import SourceError, UnsafeQueryError
+
+    with PostgresSource(server.reader) as source:
+        with pytest.raises(UnsafeQueryError):
+            source.query_measured(MEASURED_PREFIX + "SELECT * FROM orders FOR UPDATE")
+        with pytest.raises(SourceError, match="read-only transaction"):
+            source._execute_measured("CREATE TEMP TABLE mirqab_x AS SELECT 1", 5_000)
+        with pytest.raises(SourceError, match="statement timeout"):
+            source._execute_measured("SELECT pg_sleep(1)", 50)
+        rows = source.query_measured(MEASURED_PREFIX + "SELECT count(*) FROM orders WHERE id = 5")
+        assert rows and source.query("SHOW transaction_read_only") == [{"transaction_read_only": "on"}]

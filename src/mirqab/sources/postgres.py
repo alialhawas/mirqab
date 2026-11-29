@@ -46,6 +46,16 @@ class PostgresSource(Source):
         except psycopg.Error as exc:
             raise SourceError(_message(exc)) from None
 
+    def _execute_measured(self, sql: str, timeout_ms: int) -> list[dict]:
+        try:
+            with self._conn.transaction(force_rollback=True), self._conn.cursor() as cur:
+                cur.execute("SET TRANSACTION READ ONLY")
+                cur.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
+                cur.execute(sql)
+                return list(cur.fetchall())
+        except psycopg.Error as exc:
+            raise SourceError(_message(exc)) from None
+
     def close(self) -> None:
         self._conn.close()
 

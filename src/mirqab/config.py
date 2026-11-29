@@ -62,6 +62,15 @@ class TrialSettings:
 
 
 @dataclass
+class CompareSettings:
+    production_analyze: bool = True
+    max_production_mean_ms: float = 2000.0
+    max_cost_ratio: float = 10.0
+    min_block_reduction_pct: float = 50.0
+    production_timeout_ms: int = 10_000
+
+
+@dataclass
 class Config:
     source_type: str = ""
     metabase_url: str = ""
@@ -79,6 +88,7 @@ class Config:
     trial_dsn: str = ""
     review: ReviewSettings = field(default_factory=ReviewSettings)
     trial: TrialSettings = field(default_factory=TrialSettings)
+    compare: CompareSettings = field(default_factory=CompareSettings)
 
     def secrets(self) -> list[str]:
         return [s for s in (self.metabase_api_key, self.postgres_dsn, self.slack_token,
@@ -127,6 +137,10 @@ def load_config(path: Path | None = None, *, env: dict[str, str] | None = None) 
     unknown = sorted(set(trial_raw) - set(TrialSettings.__dataclass_fields__))
     if unknown:
         raise ConfigError(f"unknown [trial] settings in {path}: {', '.join(unknown)}")
+    compare_raw = raw.get("compare", {})
+    unknown = sorted(set(compare_raw) - set(CompareSettings.__dataclass_fields__))
+    if unknown:
+        raise ConfigError(f"unknown [compare] settings in {path}: {', '.join(unknown)}")
     provider = llm.get("provider", "")
     if provider and provider not in LLM_PROVIDERS:
         raise ConfigError(f"[llm] provider in {path} must be one of {', '.join(LLM_PROVIDERS)}")
@@ -147,6 +161,7 @@ def load_config(path: Path | None = None, *, env: dict[str, str] | None = None) 
         trial_dsn=trial_dsn,
         review=ReviewSettings(**review_raw),
         trial=TrialSettings(**trial_raw),
+        compare=CompareSettings(**compare_raw),
     )
     for attr, var in ENV_SECRETS.items():
         if env.get(var):
@@ -190,6 +205,8 @@ def to_toml(cfg: Config, *, include_secrets: bool = True) -> str:
     doc["review"] = asdict(cfg.review)
     if cfg.trial.confirmed_not_production:
         doc["trial"] = _drop_empty({"dsn": keep(cfg.trial_dsn), **asdict(cfg.trial)})
+    if cfg.compare != CompareSettings():
+        doc["compare"] = asdict(cfg.compare)
     return tomli_w.dumps(doc)
 
 

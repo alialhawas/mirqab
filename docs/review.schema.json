@@ -206,6 +206,21 @@
             {"type": "null"}
           ],
           "description": "Absent in documents of earlier engines."
+        },
+        "rewrite": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["reason", "detail"],
+              "properties": {
+                "reason": {"type": "string", "description": "repeated_lookup or start_from_filtered_table. A newer engine may add codes."},
+                "detail": {"type": "string"}
+              }
+            },
+            {"type": "null"}
+          ],
+          "description": "Set when the fix is rewriting the statement rather than an index; check a rewrite with mirqab compare. Absent in documents of earlier engines."
         }
       }
     },

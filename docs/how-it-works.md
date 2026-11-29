@@ -208,6 +208,11 @@ Each finding has one diagnosis:
 | `heavy_read` | ≥ 1,000 blocks per call and no pattern matched; run `EXPLAIN (ANALYZE, BUFFERS)` yourself |
 | `review_manually` | listed for its share of time only |
 
+A `repeated_subquery` finding, and a `join_then_filter` finding whose option is to start the query from the filtered
+table, carry a rewrite candidate (`findings[].rewrite` in the [JSON](json-and-library.md#json-output)): no index
+fixes them, a rewrite does. Check the rewrite with [`mirqab compare`](compare.md): it compares the answers on the
+staging trial database, measures both statements there and asks the production planner.
+
 ### Candidate indexes
 
 A candidate index is built from the plan's own conditions on the scanned table:
@@ -359,6 +364,8 @@ degrees the projection is the statement's share, with basis `statement share`.
 Options Mirqab cannot apply or test (rewrite the query, reduce the calls, copy a column, an index for a sort) get a
 ceiling only: "Up to X% of database time (~Y/day): the statement's whole share. Mirqab cannot apply or test a code
 change."
+
+A rewrite you write yourself can be tested with [`mirqab compare`](compare.md).
 
 ### The total
 

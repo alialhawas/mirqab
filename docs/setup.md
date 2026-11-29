@@ -30,7 +30,8 @@ mirqab schedule             # prints a crontab and a GitHub Actions workflow
 
 Other commands: `mirqab check` (connection, read-only access, privileges, Slack, LLM, hypothetical indexes and
 staging trial settings),
-`mirqab snapshot` (store counters; run daily), `mirqab decide <finding> --declined "reason" | --pr <url> | --clear`
+`mirqab snapshot` (store counters; run daily), `mirqab compare --queryid <id> --after <file>` (check a rewritten
+query; see [Checking a rewrite](compare.md)), `mirqab decide <finding> --declined "reason" | --pr <url> | --clear`
 (record what was decided about a finding of the configured database; see [Since the last review](how-it-works.md#since-the-last-review)). Every command runs without prompts when the config
 file or the environment provides what it needs; `mirqab init --yes` accepts defaults.
 
@@ -146,6 +147,18 @@ See [Staging trial](staging-trial.md) for what the trial does and the role it ne
 | `runs` | 3 | measured runs per statement, after one warm-up; the median is reported |
 | `statement_timeout_ms` | 30000 | limit for each read on the trial database |
 | `build_timeout_s` | 600 | limit for building (and dropping) one trial index |
+
+## Rewrite check (`[compare]` in the config)
+
+See [Checking a rewrite](compare.md) for what `mirqab compare` does.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `production_analyze` | true | run each plain `SELECT` once on production with `EXPLAIN (ANALYZE, BUFFERS)`; `--no-production-analyze` turns it off for one call |
+| `max_production_mean_ms` | 2000 | skip the production run when the original's production mean time is above this |
+| `max_cost_ratio` | 10 | skip the production run when the rewrite's production estimated cost is more than this times the original's |
+| `min_block_reduction_pct` | 50 | how much staging blocks per call must fall for the verdict `improved` |
+| `production_timeout_ms` | 10000 | `statement_timeout` of each production run (direct connection only) |
 
 ## Slack
 

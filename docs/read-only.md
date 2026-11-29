@@ -16,6 +16,10 @@ The guard is a second line of defence. The first is a reader role that cannot wr
 checks it every time ([Read-only check](#read-only-check)). Nothing on this page changes when the staging trial is
 turned on.
 
+`mirqab run`, `check` and `snapshot` never execute a reviewed statement. `mirqab compare` does, once per statement,
+under the separate guard described in
+[The one place Mirqab runs a statement on the reviewed database](#the-one-place-mirqab-runs-a-statement-on-the-reviewed-database).
+
 ## The one exception on the reviewed database: hypothetical and hidden indexes
 
 When the reviewed database has hypopg installed, Mirqab sends five statements the guard above refuses, through a
@@ -64,6 +68,53 @@ SELECT pg_backend_pid() AS pid, CASE WHEN pg_backend_pid() = <pid> THEN <schema>
   Mirqab stops hiding indexes for the rest of the review.
 
 Turn it off with `[review] hypothetical_indexes = "off"` or `mirqab run --no-hypothetical`.
+
+## The one place Mirqab runs a statement on the reviewed database
+
+[`mirqab compare`](compare.md) checks a rewritten query. With `[compare] production_analyze = true` (the default)
+and unless `--no-production-analyze` is given, it runs `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` of the original and
+of the rewritten statement **once each** on the reviewed database, with sample values taken from production's
+`pg_stats`. `EXPLAIN ANALYZE` executes the statement, so this is the one place Mirqab runs a statement there. It
+goes through a separate entry point, `Source.query_measured`, and the guard above still refuses `EXPLAIN ANALYZE`
+everywhere else.
+
+What `query_measured` accepts (`check_measured` and `check_production_select` in `mirqab.production_run`):
+
+- the text starts with exactly `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) `, and what follows passes the guard above;
+- what follows starts with `SELECT` or `WITH`, and sqlglot (PostgreSQL dialect) parses it as exactly one statement,
+  which is a `SELECT` (a `UNION` or other set operation is refused);
+- the parse tree holds no `INSERT`, `UPDATE`, `DELETE` or `MERGE` (so no data-modifying CTE), no `INTO`, no row lock
+  (`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`), and no DDL, `COPY`, `GRANT` or transaction
+  control;
+- every function call, found by a scan of the text outside literals and comments, is unqualified or qualified with
+  `pg_catalog`, and is either on an allowlist of read-only built-ins (aggregates, window functions, `coalesce`,
+  string, math, date, array, JSON and text-search functions, type names) or found in `pg_proc` only in `pg_catalog`
+  and only as immutable or stable (Mirqab reads `pg_proc` through the source to check this). Functions that run the
+  SQL text they are given (`query_to_xml`, `cursor_to_xml`, `ts_stat`, `ts_rewrite`, …) and every function the
+  guard above refuses are refused either way.
+
+When it runs (see [Production run](compare.md#production-run-the-one-statement-mirqab-executes-on-production)):
+
+- only when both statements were originally plain `SELECT`s. An `UPDATE` or `DELETE` never runs on production,
+  not even as its `SELECT` form;
+- not when they gave different answers on staging, when the original's production mean time is unknown or above
+  `max_production_mean_ms` (2,000 ms), or when the rewrite's estimated cost is more than `max_cost_ratio` (10) times
+  the original's. Each skip is reported with its reason.
+
+On a direct connection each statement runs in its own transaction that starts with `SET TRANSACTION READ ONLY` and
+`SET LOCAL statement_timeout` (`production_timeout_ms`, 10,000 ms), and that is rolled back at the end. The session's
+`default_transaction_read_only = on` and the reader role apply as well. A data-modifying statement that got past
+the guard would fail there.
+
+Through Metabase, Mirqab cannot open a transaction or set a timeout: Metabase runs the text on one of its own
+connections, under its own query timeout. There the protection is the static guard above plus the role of
+Metabase's database connection, which the [read-only check](#read-only-check) verifies has no write privileges.
+The guard cannot see inside views or operators. A view or a user-defined operator that calls a volatile function
+with side effects would run it. Through Metabase, nothing but the role then stops such a function from writing.
+Turn the production run off with `production_analyze = false` if that matters for your database.
+
+The single run reads the same data the original statement reads every day in production, once. It takes the same
+locks a plain `SELECT` takes (`ACCESS SHARE`) and writes nothing.
 
 ## The one place Mirqab writes: the optional trial database
 
@@ -117,7 +168,7 @@ statistics trial, Mirqab changes nothing else.
 
 ## Read-only check
 
-`mirqab init`, `check`, `run` and `snapshot` first run one query that inspects the current role.
+`mirqab init`, `check`, `run`, `snapshot` and `compare` first run one query that inspects the current role.
 Mirqab stops, and `init` writes no config, when the role:
 
 - is a superuser, or has `CREATEDB`, `CREATEROLE`, `REPLICATION` or `BYPASSRLS`;

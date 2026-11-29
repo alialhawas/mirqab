@@ -17,6 +17,8 @@ from mirqab import llm as llm_mod
 from mirqab import trial as trial_mod
 from mirqab.analyze import statements as S
 from mirqab.analyze.sqltext import short_query
+from mirqab.compare import CompareError
+from mirqab.compare_report import write_comparison
 from mirqab.config import (
     ENV_SECRETS,
     LLM_PROVIDERS,
@@ -31,7 +33,7 @@ from mirqab.config import (
     save_config,
     to_toml,
 )
-from mirqab.models import DECISION_DECLINED, DECISION_PR, Decision, Review
+from mirqab.models import COMPARE_IMPROVED, DECISION_DECLINED, DECISION_PR, Comparison, Decision, Review
 from mirqab.pipeline import source_key, take_snapshot
 from mirqab.readonly import ReadOnlyReport
 from mirqab.report_markdown import write_markdown
@@ -360,6 +362,75 @@ def _print_dry_run(report: SlackReport, cfg: Config, path: Path, say) -> None:
         say(f"----- Slack message {i + 1} of {len(messages)} ({label}, {len(text)} chars) -----")
         say(text)
     say(f"----- end of dry run; nothing was sent. Report: {path} -----")
+
+
+@app.command()
+def compare(
+    queryid: Annotated[str, typer.Option("--queryid", help="pg_stat_statements queryid of the original statement.")],
+    after: Annotated[str, typer.Option(
+        "--after", help="File with the rewritten SQL, or - for stdin. Same $n numbers as the original.")],
+    before: Annotated[Path | None, typer.Option(
+        "--before", help="File with the original SQL (default: its text in pg_stat_statements).")] = None,
+    json_out: Annotated[bool, typer.Option(
+        "--json", help="Print one JSON document to stdout (docs/compare.schema.json); everything else goes to "
+                       "stderr.")] = False,
+    output: Annotated[Path | None, typer.Option("--output", help="Write the Markdown report to this file.")] = None,
+    production_analyze: Annotated[bool | None, typer.Option(
+        "--production-analyze/--no-production-analyze",
+        help="Run each plain SELECT once on production with EXPLAIN (ANALYZE, BUFFERS). Default: [compare] "
+             "production_analyze (on).")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Check a rewritten statement: same answer and fewer blocks on staging, production plan and one production run.
+    Exit status 0 when improved, 2 when not improved, not equivalent or untested, 1 on error."""
+    try:
+        comparison, cfg = _compare(queryid, after, before, production_analyze, config)
+    except _Failure as exc:
+        if json_out:
+            typer.echo(export.dumps(export.error_to_dict(exc.message)))
+        raise
+    if output is not None:
+        comparison.report_path = str(output)
+        write_comparison(comparison, output)
+    hidden = cfg.secrets()
+    if json_out:
+        typer.echo(redact(export.dumps(api.comparison_to_dict(comparison)), hidden))
+    elif output is None:
+        typer.echo(redact(api.render_comparison(comparison), hidden))
+    else:
+        typer.echo(redact(comparison.sentence, hidden))
+        typer.echo(f"Report written to {output}")
+    raise typer.Exit(0 if comparison.verdict == COMPARE_IMPROVED else 2)
+
+
+def _read_sql(value: str, what: str) -> str:
+    if value == "-":
+        return typer.get_text_stream("stdin").read()
+    try:
+        return Path(value).read_text()
+    except OSError as exc:
+        _fail(f"could not read the {what} SQL from {value}: {exc.strerror or exc}")
+
+
+def _compare(queryid: str, after: str, before: Path | None, production_analyze: bool | None,
+             config: Path | None) -> tuple[Comparison, Config]:
+    after_sql = _read_sql(after, "rewritten")
+    before_sql = _read_sql(str(before), "original") if before is not None else None
+    cfg = _load(config)
+
+    def progress(text: str) -> None:
+        err.print(escape(redact(text, cfg.secrets())), soft_wrap=True)
+
+    with _source(cfg) as source:
+        try:
+            comparison = api.run_compare(cfg, queryid, after_sql, before_sql=before_sql,
+                                         production_analyze=production_analyze, progress=progress, source=source)
+        except api.ReadOnlyError as exc:
+            _print_guidance(exc.report, cfg)
+            _fail(str(exc), cfg)
+        except (CompareError, ConfigError, SourceError) as exc:
+            _fail(str(exc), cfg)
+    return comparison, cfg
 
 
 @app.command()

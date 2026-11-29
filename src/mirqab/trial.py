@@ -946,16 +946,20 @@ def _column_stats(db: TrialDatabase, tables: list[str], schema: str) -> dict[tup
 
 
 def sample_values(db: TrialDatabase, select_sql: str, types: dict, rows_per_call: float | None,
-                  schema: str = "public") -> Samples:
+                  schema: str = "public", *, joint: bool = True, prefer: str = "common") -> Samples:
+    """A value for each $n from `db`'s pg_stats. `joint` reads a bounded sample of rows for columns compared together
+    (see `_joint_samples`); `prefer="histogram"` takes the middle histogram bound for `=` before the most common
+    value."""
     uses = param_uses(select_sql, types, rows_per_call)
     tables = sorted({u.table for u in uses.values() if u is not None and u.column and u.table})
     stats = _column_stats(db, tables, schema)
     samples = Samples()
-    _joint_samples(db, select_sql, types, stats, schema, samples)
+    if joint:
+        _joint_samples(db, select_sql, types, stats, schema, samples)
     for n, use in uses.items():
         if n in samples.values:
             continue
-        value = _sample(db, use, stats, samples)
+        value = _sample(db, use, stats, samples, prefer)
         if value is None:
             samples.missing.append(n)
             if use is not None and use.table and use.column:
@@ -1030,7 +1034,8 @@ def _never_analyzed(db: TrialDatabase, tables: list[str]) -> list[str]:
     return [t for t in tables if t not in empty]
 
 
-def _sample(db: TrialDatabase, use: ParamUse | None, stats: dict, samples: Samples) -> str | None:
+def _sample(db: TrialDatabase, use: ParamUse | None, stats: dict, samples: Samples,
+            prefer: str = "common") -> str | None:
     if use is None:
         return None
     if use.kind == "fixed":
@@ -1042,7 +1047,13 @@ def _sample(db: TrialDatabase, use: ParamUse | None, stats: dict, samples: Sampl
     row = stats.get((use.table, use.column))
     if row is None:
         return None
-    if use.kind in ("equal", "any"):
+    if use.kind in ("equal", "any") and prefer == "histogram":
+        raw = row.get("middle_bound")
+        if raw is None:
+            raw = row.get("common_value")
+        else:
+            samples.from_histogram = True
+    elif use.kind in ("equal", "any"):
         raw = row.get("common_value")
         if raw is None and (raw := row.get("middle_bound")) is not None:
             samples.from_histogram = True

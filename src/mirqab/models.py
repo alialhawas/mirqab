@@ -556,6 +556,17 @@ class ProductionFacts:
         return self.indexes.get(name.rsplit(".", 1)[-1], [])
 
 
+REWRITE_REPEATED_LOOKUP = "repeated_lookup"
+REWRITE_START_FROM_FILTERED_TABLE = "start_from_filtered_table"
+
+
+@dataclass
+class RewriteCandidate:
+    """A finding whose fix is rewriting the statement rather than an index. `reason` is a short code."""
+    reason: str
+    detail: str
+
+
 @dataclass
 class Finding:
     rank: int
@@ -584,6 +595,7 @@ class Finding:
     index_projection: Projection | None = None
     option_projection: Projection | None = None
     new: bool | None = None
+    rewrite: RewriteCandidate | None = None
 
     @property
     def label(self) -> str:
@@ -881,3 +893,125 @@ class Review:
     @property
     def covered_share_pct(self) -> float:
         return sum(f.share_pct for f in self.findings)
+
+
+COMPARE_IMPROVED = "improved"
+COMPARE_NOT_IMPROVED = "not_improved"
+COMPARE_NOT_EQUIVALENT = "not_equivalent"
+COMPARE_UNTESTED = "untested"
+COMPARE_VERDICTS = (COMPARE_IMPROVED, COMPARE_NOT_IMPROVED, COMPARE_NOT_EQUIVALENT, COMPARE_UNTESTED)
+
+PLAN_GENERIC = "generic"
+PLAN_SAMPLE_VALUES = "sample_values"
+PLAN_PLACEHOLDERS = "placeholders"
+
+RUN_MEASURED = "measured"
+RUN_SKIPPED = "skipped"
+RUN_FAILED = "failed"
+RUN_OFF = "off"
+
+
+@dataclass
+class ScanOutline:
+    node: str
+    relation: str
+    index: str | None = None
+
+
+@dataclass
+class PlanOutline:
+    """A plan without its conditions (which can hold sample values): the top node, the estimated total cost, the
+    scans and the indexes used, and `text`, the node tree."""
+    top_node: str
+    cost: float | None
+    scans: list[ScanOutline] = field(default_factory=list)
+    indexes: list[str] = field(default_factory=list)
+    text: str = ""
+
+
+@dataclass
+class CompareStatement:
+    sql: str
+    kind: str
+    origin: str
+    parameters: list[int] = field(default_factory=list)
+
+
+@dataclass
+class AnswerSet:
+    """One set of sample values both statements ran with on the trial database, and whether their results matched."""
+    kind: str
+    description: str
+    equivalent: bool | None = None
+    rows_before: int | None = None
+    rows_after: int | None = None
+    order_checked: bool = False
+    order_matches: bool | None = None
+    reason: str = ""
+
+
+@dataclass
+class Equivalence:
+    equivalent: bool | None = None
+    reason: str = ""
+    compares: str = "rows"
+    ordered: bool = False
+    sets: list[AnswerSet] = field(default_factory=list)
+
+
+@dataclass
+class SideMeasurement:
+    blocks: float | None = None
+    ms: float | None = None
+    runs: int = 0
+    timed_out: bool = False
+    plan: PlanOutline | None = None
+
+
+@dataclass
+class StagingComparison:
+    measured: bool = False
+    reason: str = ""
+    database: str = ""
+    host: str = ""
+    runs: int = 0
+    sample_values: str = ""
+    before: SideMeasurement | None = None
+    after: SideMeasurement | None = None
+
+
+@dataclass
+class ProductionPlans:
+    method: str = ""
+    before: PlanOutline | None = None
+    after: PlanOutline | None = None
+    reason: str = ""
+
+
+@dataclass
+class ProductionRun:
+    status: str = RUN_OFF
+    reason: str = ""
+    before: SideMeasurement | None = None
+    after: SideMeasurement | None = None
+
+
+@dataclass
+class Comparison:
+    queryid: str
+    database: str
+    source_name: str
+    server_version: str
+    generated_at: datetime
+    before: CompareStatement
+    after: CompareStatement
+    production_mean_ms: float | None = None
+    production_calls: int | None = None
+    equivalence: Equivalence = field(default_factory=Equivalence)
+    staging: StagingComparison = field(default_factory=StagingComparison)
+    production_plan: ProductionPlans = field(default_factory=ProductionPlans)
+    production_run: ProductionRun = field(default_factory=ProductionRun)
+    verdict: str = COMPARE_UNTESTED
+    sentence: str = ""
+    not_tested: list[str] = field(default_factory=list)
+    report_path: str | None = None

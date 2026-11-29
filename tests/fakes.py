@@ -542,6 +542,7 @@ class FakeTrialDatabase(TrialDatabase):
         self.tables_analyzed: list[str] = []
         self.statistics_plans = statistics_plans
         self.joint_samples: list[str] = []
+        self.answers: list[str] = []
         self.closed = False
 
     def create_trial_index(self, candidate_sql: str) -> str:
@@ -647,6 +648,11 @@ class FakeTrialDatabase(TrialDatabase):
 
     def _execute_read_only(self, text: str, timeout_ms: int) -> list[dict]:
         self.statements.append(text)
+        if "/* mirqab:compare_answer */" in text:
+            self.answers.append(text)
+            self._maybe_fail("compare_answer")
+            rows = self.responses.get("compare_answer", [])
+            return [dict(r) for r in (rows(text) if callable(rows) else rows)]
         if "/* mirqab:trial_joint_sample */" in text:
             self.joint_samples.append(text)
             self._maybe_fail("trial_joint_sample")

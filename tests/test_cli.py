@@ -128,7 +128,7 @@ def test_init_interactive_writes_config(interactive):
     assert result.exit_code == 0, result.output
     assert "hunter2" not in result.output and TOKEN not in result.output
     assert "no (monitoring)" in result.output and "no (ad-hoc)" in result.output
-    for heading in ("1. Database", "2. Slack", "3. LLM", "4. Staging trial (optional)", "Review period"):
+    for heading in ("1/5 Database", "2/5 Slack", "3/5 LLM", "4/5 Staging trial (optional)", "5/5 Review period"):
         assert heading in result.output
     assert "CREATE ROLE mirqab_reader LOGIN PASSWORD '<choose a password>';" in result.output
     assert "Read-only access" in result.output and "cannot change data" in result.output

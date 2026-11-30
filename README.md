@@ -70,9 +70,14 @@ mirqab init                 # database, Slack, LLM; writes ~/.config/mirqab/conf
 mirqab run --dry-run        # prints the Slack messages and writes mirqab-YYYY-MM-DD.md; sends nothing
 mirqab run                  # collect, analyse, post
 mirqab schedule             # prints a crontab and a GitHub Actions workflow
+mirqab status               # what is set up, the snapshot history, and what to do next
 ```
 
-To run without installing, prefix any command with `uvx`, for example `uvx mirqab init`.
+To run without installing, prefix any command with `uvx`, for example `uvx mirqab init`. Run `mirqab` on its own
+the first time, in a terminal, and it explains these steps and offers to start `mirqab init`.
+
+The first full review needs `period_days` (14) days of daily snapshots; `mirqab status` shows how many are collected
+and the date of the first full review, and exits 1 while anything required is missing.
 
 `mirqab check` tests the connection, read-only access, Slack, LLM and staging trial settings; `mirqab snapshot`
 stores the counters and should run daily. See [Set-up](https://github.com/alialhawas/mirqab/blob/dev/docs/setup.md).

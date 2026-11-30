@@ -20,6 +20,7 @@ one closest to `period_days` ago (anything from half to twice the period is acce
 - Snapshots taken before the latest statistics reset are ignored.
 
 Run `mirqab snapshot` daily (see `mirqab schedule`) so a baseline of the right age exists.
+`mirqab status` shows how many days are collected and when the first full review is due.
 On GitHub Actions, the workflow keeps `state.db` in the Actions cache between runs.
 
 ## Who is "the application"?

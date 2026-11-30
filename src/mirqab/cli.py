@@ -10,7 +10,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from mirqab import __version__, api, export, fmt, readonly
+from mirqab import __version__, api, export, fmt, onboarding, readonly
 from mirqab import collect as collect_mod
 from mirqab import hypothetical as hypo_mod
 from mirqab import llm as llm_mod
@@ -33,7 +33,15 @@ from mirqab.config import (
     save_config,
     to_toml,
 )
-from mirqab.models import COMPARE_IMPROVED, DECISION_DECLINED, DECISION_PR, Comparison, Decision, Review
+from mirqab.models import (
+    COMPARE_IMPROVED,
+    DECISION_DECLINED,
+    DECISION_PR,
+    Comparison,
+    Decision,
+    HypopgSummary,
+    Review,
+)
 from mirqab.pipeline import source_key, take_snapshot
 from mirqab.readonly import ReadOnlyReport
 from mirqab.report_markdown import write_markdown
@@ -44,8 +52,7 @@ from mirqab.sources.base import Source, SourceError
 from mirqab.sources.postgres import build_dsn
 from mirqab.state import StateStore
 
-app = typer.Typer(add_completion=False, no_args_is_help=True,
-                  help="Read-only PostgreSQL performance review, posted to Slack.")
+app = typer.Typer(add_completion=False, help="Read-only PostgreSQL performance review, posted to Slack.")
 console = Console(highlight=False)
 err = Console(stderr=True, highlight=False)
 
@@ -96,12 +103,43 @@ def _print_guidance(report: ReadOnlyReport, cfg: Config) -> None:
     err.print(escape(redact(readonly.guidance(report, cfg.source_type), cfg.secrets())), soft_wrap=True)
 
 
+def _require_setup(config: Path | None, code: int = 1, prompt: bool = True) -> None:
+    path = config or default_config_path()
+    if onboarding.configured(path):
+        return
+    message = f"Mirqab is not set up: there is no config file at {path} and no MIRQAB_* environment variable."
+    err.print(f"[red]error:[/red] {escape(message)}", soft_wrap=True)
+    err.print(escape(onboarding.NOT_SET_UP_HINT), soft_wrap=True)
+    if prompt and onboarding.interactive() and typer.confirm("Run `mirqab init` now?", default=True):
+        init(config=config)
+        raise typer.Exit(0)
+    raise _Failure(code, message)
+
+
 def _require_read_only(source: Source, cfg: Config) -> ReadOnlyReport:
     report = _assess(source, cfg)
     if not report.ok:
         _print_guidance(report, cfg)
         _fail("refusing to continue: Mirqab needs access that cannot change data.", cfg)
     return report
+
+
+@app.callback(invoke_without_command=True)
+def main(ctx: typer.Context) -> None:
+    if ctx.invoked_subcommand is not None:
+        return
+    path = default_config_path()
+    if not onboarding.configured(path) and onboarding.interactive():
+        console.print(onboarding.welcome())
+        if typer.confirm("Start set-up now?", default=True):
+            init()
+        else:
+            console.print("Run `mirqab init` when you are ready.")
+        return
+    typer.echo(ctx.get_help(), nl=False)
+    if onboarding.configured(path):
+        console.print("Run `mirqab status` to see where you stand.")
+    raise typer.Exit(2)
 
 
 @app.command()
@@ -113,6 +151,7 @@ def version() -> None:
 @app.command()
 def check(config: ConfigOpt = None, state: StateOpt = None) -> None:
     """Test the database connection, privileges and Slack settings."""
+    _require_setup(config)
     cfg = _load(config)
     with _source(cfg) as source:
         try:
@@ -123,7 +162,7 @@ def check(config: ConfigOpt = None, state: StateOpt = None) -> None:
         except SourceError as exc:
             _fail(str(exc), cfg)
         access = _assess(source, cfg)
-        hypo_text, hypo_suggestion = _hypothetical_status(cfg, source, info)
+        hypo_text, hypo_suggestion, _ = _hypothetical_status(cfg, source, info)
         trial_text, trial_warnings = _trial_status(cfg, source)
     store = _store(state)
     snapshots = len(store.list(source_key(source, info)))
@@ -190,17 +229,17 @@ def _check_table(source: Source, info, hidden: int | None, cfg: Config | None, s
     return table
 
 
-def _hypothetical_status(cfg: Config, source: Source, info) -> tuple[str, str]:
-    """The `mirqab check` row and the suggestion to install (or update) hypopg, if any."""
+def _hypothetical_status(cfg: Config, source: Source, info) -> tuple[str, str, HypopgSummary | None]:
+    """The `mirqab check` row, the suggestion to install (or update) hypopg, if any, and what was detected."""
     enabled = cfg.review.hypothetical_enabled()
     try:
         summary = hypo_mod.detect(source)
     except SourceError as exc:
-        return f"[yellow]could not check whether hypopg is installed[/yellow]: {escape(str(exc))}", ""
+        return f"[yellow]could not check whether hypopg is installed[/yellow]: {escape(str(exc))}", "", None
     summary.enabled = enabled
     text = hypo_mod.suggestion(summary, info.database, hypo_mod.server_major(info.version_num))
     block = f"{hypo_mod.suggestion_title(summary)}\n\n{text}" if text else ""
-    return escape(hypo_mod.check_text(summary, info.database, enabled)), block
+    return escape(hypo_mod.check_text(summary, info.database, enabled)), block, summary
 
 
 def _print_suggestion(block: str) -> None:
@@ -242,8 +281,30 @@ def _llm_text(cfg: Config) -> str:
 
 
 @app.command()
+def status(
+    json_out: Annotated[bool, typer.Option("--json", help="Print one JSON document to stdout.")] = False,
+    config: ConfigOpt = None,
+    state: StateOpt = None,
+) -> None:
+    """Show what is set up and what to do next. Exit status 0 when nothing is marked ✗, 1 otherwise."""
+    path = config or default_config_path()
+    try:
+        cfg, problem = load_config(path), ""
+    except ConfigError as exc:
+        cfg, problem = None, str(exc)
+    found = onboarding.probe(cfg, make_source) if cfg else onboarding.Probe()
+    result = onboarding.build(path, state or default_state_path(), cfg, found, config_error=problem)
+    if json_out:
+        typer.echo(export.dumps(onboarding.to_dict(result)))
+    else:
+        console.print(onboarding.table(result))
+    raise typer.Exit(0 if result.ok else 1)
+
+
+@app.command()
 def snapshot(config: ConfigOpt = None, state: StateOpt = None) -> None:
     """Store a snapshot of pg_stat_statements counters (run daily)."""
+    _require_setup(config)
     cfg = _load(config)
     store = _store(state)
     with _source(cfg) as source:
@@ -300,6 +361,7 @@ def _run(dry_run: bool, period_days: int | None, output: Path | None, no_slack: 
     def progress(text: str) -> None:
         err.print(escape(text), soft_wrap=True)
 
+    _require_setup(config, code=1 if dry_run or no_slack else 2, prompt=not json_out)
     cfg = _load(config)
     if not (dry_run or no_slack) and not cfg.slack_configured():
         _fail("Slack is not configured: run `mirqab init`, set MIRQAB_SLACK_TOKEN and a channel, "
@@ -384,7 +446,7 @@ def compare(
     """Check a rewritten statement: same answer and fewer blocks on staging, production plan and one production run.
     Exit status 0 when improved, 2 when not improved, not equivalent or untested, 1 on error."""
     try:
-        comparison, cfg = _compare(queryid, after, before, production_analyze, config)
+        comparison, cfg = _compare(queryid, after, before, production_analyze, config, json_out)
     except _Failure as exc:
         if json_out:
             typer.echo(export.dumps(export.error_to_dict(exc.message)))
@@ -413,7 +475,8 @@ def _read_sql(value: str, what: str) -> str:
 
 
 def _compare(queryid: str, after: str, before: Path | None, production_analyze: bool | None,
-             config: Path | None) -> tuple[Comparison, Config]:
+             config: Path | None, json_out: bool = False) -> tuple[Comparison, Config]:
+    _require_setup(config, prompt=not json_out)
     after_sql = _read_sql(after, "rewritten")
     before_sql = _read_sql(str(before), "original") if before is not None else None
     cfg = _load(config)
@@ -639,7 +702,7 @@ def init(
     def offer(text: str) -> bool:
         return not yes and typer.confirm(text, default=True)
 
-    _step("1. Database")
+    _step("1/5 Database")
     cfg.source_type = source_type or ask("Read the database through [metabase] or a direct [postgres] "
                                          "connection?", default=cfg.source_type or "postgres")
     if cfg.source_type not in ("metabase", "postgres"):
@@ -678,7 +741,8 @@ def init(
         except SourceError as exc:
             _fail(str(exc), cfg)
         access = _assess(source, cfg)
-        _, hypo_suggestion = _hypothetical_status(cfg, source, info)
+        _, hypo_suggestion, hypo_summary = _hypothetical_status(cfg, source, info)
+    found = onboarding.Probe(info, access, hypo_summary, source.name)
     console.print(_check_table(source, info, hidden, None, None, access))
     if not access.ok:
         _print_guidance(access, cfg)
@@ -697,7 +761,7 @@ def init(
         or None)
     cfg.review.app_roles = [r.strip() for r in (chosen or "").split(",") if r.strip()]
 
-    _step("2. Slack")
+    _step("2/5 Slack")
     method = slack_method or ask("Post to Slack with a [bot] token, an incoming [webhook], or [none]?",
                                  default=cfg.slack_method or "bot")
     cfg.slack_method = "" if method == "none" else method
@@ -719,7 +783,7 @@ def init(
     if cfg.slack_method and offer("Send a test message now?"):
         _send_test(cfg)
 
-    _step("3. LLM")
+    _step("3/5 LLM")
     if not yes:
         console.print(escape(LLM_EXPLAINER), soft_wrap=True)
     previous = cfg.llm_provider
@@ -754,10 +818,10 @@ def init(
         else:
             console.print("The LLM answered.")
 
-    _step("4. Staging trial (optional)")
+    _step("4/5 Staging trial (optional)")
     trial_problem = _trial_step(cfg, yes, trial)
 
-    _step("Review period")
+    _step("5/5 Review period")
     cfg.review.period_days = period_days or ask("Review period in days", default=cfg.review.period_days,
                                                 type_=int)
     keep_secret = confirm("Store the secrets (database, Slack, LLM key, staging DSN) in the config file "
@@ -781,9 +845,25 @@ def init(
         console.print(f"{var} is read from the environment and was not written to the file.")
     for var in needed:
         console.print(f"Set {var} in the environment that runs mirqab.")
-    console.print("Next: `mirqab run --dry-run`, then `mirqab schedule`.")
+    _print_setup_summary(cfg, saved, found)
     if trial_problem:
         _fail(f"the staging trial was not saved: {trial_problem}", cfg)
+
+
+def _print_setup_summary(cfg: Config, path: Path, found: onboarding.Probe) -> None:
+    _step("Summary")
+    table = Table(show_header=False, box=None, pad_edge=False)
+    table.add_column(style="bold")
+    table.add_column()
+    for label, text in onboarding.summary_rows(cfg):
+        table.add_row(escape(label), escape(redact(text, cfg.secrets())))
+    console.print(table)
+    _step("Where you stand")
+    console.print(onboarding.table(onboarding.build(path, default_state_path(), cfg, found)))
+    console.print("\n[bold]Next[/bold]")
+    width = max(len(command) for command, _ in onboarding.NEXT_COMMANDS)
+    for command, what in onboarding.NEXT_COMMANDS:
+        console.print(f"  {command:<{width}}  {escape(what)}")
 
 
 def _trial_step(cfg: Config, yes: bool, requested: bool | None) -> str:

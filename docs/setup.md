@@ -26,6 +26,7 @@ mirqab init                 # database, Slack, LLM; writes ~/.config/mirqab/conf
 mirqab run --dry-run        # prints the Slack messages and writes mirqab-YYYY-MM-DD.md; sends nothing
 mirqab run                  # collect, analyse, post
 mirqab schedule             # prints a crontab and a GitHub Actions workflow
+mirqab status               # what is set up, the snapshot history, and what to do next
 ```
 
 Other commands: `mirqab check` (connection, read-only access, privileges, Slack, LLM, hypothetical indexes and
@@ -35,9 +36,44 @@ query; see [Checking a rewrite](compare.md)), `mirqab decide <finding> --decline
 (record what was decided about a finding of the configured database; see [Since the last review](how-it-works.md#since-the-last-review)). Every command runs without prompts when the config
 file or the environment provides what it needs; `mirqab init --yes` accepts defaults.
 
+### Before set-up
+
+`mirqab` on its own, in a terminal and with no config, prints a short welcome (what Mirqab does, the read-only
+promise and the path from `init` to the first full review) and asks `Start set-up now? [Y/n]`, which runs
+`mirqab init`. With a config file, or when stdin or stdout is not a terminal, it prints the help (exit status 2, as
+before), followed by a pointer to `mirqab status` when a config exists.
+
+`mirqab check`, `snapshot`, `run` and `compare` with no config file and no `MIRQAB_*` secret variable say what is
+missing and how to fix it (`mirqab init`, or `MIRQAB_POSTGRES_DSN`). In a terminal they offer to run `mirqab init`;
+otherwise they exit with the same status as before. A set-up that comes from a config file, from the environment
+variables, or from both (GitHub Actions, Kubernetes) behaves exactly as before.
+
+## mirqab status
+
+`mirqab status` is a checklist. Each line is ✓ (ready), ✗ (needs fixing) or ○ (not set up yet, or optional), with
+the next action under it:
+
+- config file; database connection; read-only access (the [read-only check](read-only.md#read-only-check));
+  `pg_stat_statements`; hypopg (optional);
+- Slack, LLM and staging trial settings (nothing is sent, and the staging database is not contacted;
+  `mirqab check` tests it);
+- snapshots: how many are stored, the oldest and newest, and the newest one's age. ✗ when the newest is more than
+  2 days old: schedule `mirqab snapshot` daily;
+- review window: "N of M days collected, first full review around <date>", using the rule `mirqab run` uses
+  ([How the two-week window works](how-it-works.md#how-the-two-week-window-works)). A review compares with a
+  stored snapshot from half to twice `period_days` old, so with the default 14 days a shorter comparison is possible
+  after 7 days of snapshots and a full one after 14;
+- the last stored review.
+
+The exit status is 0 when no line is ✗ and 1 otherwise, so it can run from a script. `--json` prints the same as
+one JSON document. `status` only reads: it runs some of the catalog queries `mirqab check` runs on the reviewed database.
+When the database cannot be reached, the connection line is ✗ and the snapshot history still comes from the
+state file.
+
 ## mirqab init
 
-`mirqab init` walks through three steps and an optional fourth, then asks for the review period.
+`mirqab init` walks through five numbered steps (`1/5 Database` … `5/5 Review period`); the staging trial is
+optional.
 
 1. **Database.** Choose `metabase` or `postgres`.
    - Metabase: Mirqab explains where to create the API key and asks for the URL, the key (hidden)
@@ -67,8 +103,14 @@ file or the environment provides what it needs; `mirqab init --yes` accepts defa
    - Mirqab offers to send one short test request.
 4. **Staging trial (optional).** See [Staging trial](staging-trial.md). Default: no.
 
+5. **Review period.** `period_days`, 14 by default.
+
 The last question is whether to store the secrets in the config file. Answer no to supply them by
 environment variable instead.
+
+At the end, `init` prints a summary of what it configured (source, application roles, Slack target, LLM, staging
+trial and review period; never a secret), the `mirqab status` checklist without connecting again, and the next
+commands: `mirqab run --dry-run`, `mirqab snapshot`, `mirqab schedule` and `mirqab status`.
 
 `mirqab init --yes` asks nothing. Without `--llm-provider`, it keeps the configured LLM, or `none`
 when there is none, so a non-interactive set-up never starts sending data to an LLM by itself. It

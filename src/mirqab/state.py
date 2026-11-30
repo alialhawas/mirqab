@@ -140,6 +140,11 @@ class StateStore:
         ).fetchall()
         return [SnapshotMeta(r[0], _dt(r[1]), _dt(r[2])) for r in rows]
 
+    def source_keys(self) -> list[str]:
+        rows = self.conn.execute(
+            "SELECT source_key FROM snapshots UNION SELECT source_key FROM reviews ORDER BY 1").fetchall()
+        return [r[0] for r in rows]
+
     def load(self, snapshot_id: int) -> Snapshot:
         head = self.conn.execute(
             "SELECT source_key, taken_at, stats_reset, server_version FROM snapshots WHERE id = ?",

@@ -566,4 +566,4 @@ def test_check_and_init_print_the_suggestion(cli_env):
                                      "--slack-method", "none", "--llm-provider", "none", "--no-trial"])
     assert result.exit_code == 0, result.output
     assert result.output.index("Read-only access") < result.output.index("Suggested: install hypopg") < \
-        result.output.index("2. Slack")
+        result.output.index("2/5 Slack")

@@ -6,8 +6,10 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def no_network_or_browser(request, monkeypatch):
-    """Unit tests never reach a real HTTP endpoint or open a browser; MockTransport still works."""
+def no_network_or_browser(request, monkeypatch, tmp_path):
+    """Unit tests never reach a real HTTP endpoint, open a browser or read the user's state file; MockTransport
+    still works."""
+    monkeypatch.setenv("MIRQAB_STATE", str(tmp_path / "default-state.db"))
     opened: list[str] = []
     monkeypatch.setattr(webbrowser, "open", lambda url, *a, **kw: opened.append(url) or True)
     if request.node.get_closest_marker("integration") is None:

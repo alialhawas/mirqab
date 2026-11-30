@@ -695,7 +695,7 @@ def test_init_interactive_trial_step(init_env):
     result = CliRunner().invoke(cli.app, ["init", "--config", str(path)], input="\n".join(answers) + "\n")
     assert result.exit_code == 0, result.output
     out = result.output
-    assert "4. Staging trial (optional)" in out
+    assert "4/5 Staging trial (optional)" in out
     assert "creates one temporary index on that database" in out and "never production" in out
     assert "only a table owner can create an index" in out
     assert "Test suggested indexes on a staging database? [y/N]" in out

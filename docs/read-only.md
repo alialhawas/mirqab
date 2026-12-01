@@ -4,9 +4,15 @@ Mirqab never writes to the database it reviews. It only reads it.
 
 - Every query passes a guard before it is sent: the first keyword must be `SELECT`, `WITH`,
   `EXPLAIN` or `SHOW`; more than one statement is refused; `EXPLAIN ANALYZE` is refused (it
-  executes the statement); `SELECT … INTO`, `FOR UPDATE/SHARE`, data-modifying CTEs and functions
+  executes the statement), also when the option is written as a quoted identifier (`EXPLAIN ("analyze")`);
+  `SELECT … INTO`, `FOR UPDATE/SHARE`, data-modifying CTEs and functions
   that change server state (`pg_stat_statements_reset`, `pg_terminate_backend`, `set_config`,
   `nextval`, every `hypopg…` function, …) are refused, also when the function name is quoted.
+- Unicode escapes are refused: a `U&'…'` string or `U&"…"` identifier (in any letter case, also with
+  whitespace before the quote) and the `UESCAPE` keyword. They spell text with escapes, so
+  `U&"nextv\0061l"('s')` calls `nextval` without the name appearing in the text. Only the statement's own
+  tokens count: `U&` inside an ordinary string literal, a comment or a quoted identifier is left alone. The
+  production guard, the trial write allowlist and the candidate-index check refuse them too.
 - A direct connection also sets `default_transaction_read_only = on`, `statement_timeout = '60s'`
   and `application_name = 'mirqab'`.
 - Plans use `EXPLAIN (GENERIC_PLAN, FORMAT JSON)` or plain `EXPLAIN (FORMAT JSON)`; neither runs the
@@ -101,17 +107,30 @@ When it runs (see [Production run](compare.md#production-run-the-one-statement-m
   `max_production_mean_ms` (2,000 ms), or when the rewrite's estimated cost is more than `max_cost_ratio` (10) times
   the original's. Each skip is reported with its reason.
 
-On a direct connection each statement runs in its own transaction that starts with `SET TRANSACTION READ ONLY` and
-`SET LOCAL statement_timeout` (`production_timeout_ms`, 10,000 ms), and that is rolled back at the end. The session's
-`default_transaction_read_only = on` and the reader role apply as well. A data-modifying statement that got past
-the guard would fail there.
+It runs only on a direct connection. Each statement runs in its own transaction that starts with
+`SET TRANSACTION READ ONLY` and `SET LOCAL statement_timeout` (`production_timeout_ms`, 10,000 ms), and that is
+rolled back at the end. The session's `default_transaction_read_only = on` and the reader role apply as well. A
+data-modifying statement that got past the guard would fail there, and the server cancels a statement that runs
+longer than the timeout.
 
-Through Metabase, Mirqab cannot open a transaction or set a timeout: Metabase runs the text on one of its own
-connections, under its own query timeout. There the protection is the static guard above plus the role of
-Metabase's database connection, which the [read-only check](#read-only-check) verifies has no write privileges.
-The guard cannot see inside views or operators. A view or a user-defined operator that calls a volatile function
-with side effects would run it. Through Metabase, nothing but the role then stops such a function from writing.
-Turn the production run off with `production_analyze = false` if that matters for your database.
+Through Metabase the production run is refused. `mirqab compare` reports it as `skipped` with the reason
+"Metabase cannot limit the statement's run time on the database server: POST /api/dataset takes no per-query
+timeout", in the text report and in the JSON `production_run.reason`, and `Source.query_measured` refuses the
+statement before anything is sent. The plain `EXPLAIN` of both statements still runs, so the comparison keeps
+production's estimated costs. Metabase offers no way to bound the run from the request:
+
+- `POST /api/dataset` takes only the query. Metabase runs each request on a pooled connection with autocommit on,
+  so a `SET LOCAL statement_timeout` sent in an earlier request would not apply, and a two-statement text fails
+  because Metabase requires the first result to be a result set (Mirqab's guard refuses two statements anyway).
+- The timeout Metabase does set (`Statement.setQueryTimeout`) is the server-wide `MB_DB_QUERY_TIMEOUT_MINUTES`,
+  20 minutes by default. A caller cannot lower it for one request.
+- Metabase cancels the statement when it notices the HTTP client disconnected, but only when the TCP connection
+  closes on Metabase's own socket. A proxy or load balancer in front of Metabase can keep that connection open, so
+  a client-side timeout does not reliably stop the statement on the database server.
+
+The guard also cannot see inside views or operators: a view or a user-defined operator that calls a volatile
+function with side effects would run it. On a direct connection the `READ ONLY` transaction stops such a function
+from writing.
 
 The single run reads the same data the original statement reads every day in production, once. It takes the same
 locks a plain `SELECT` takes (`ACCESS SHARE`) and writes nothing.

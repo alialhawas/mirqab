@@ -531,7 +531,7 @@ def run_production(c: Comparison, source: Source, settings: CompareSettings, ena
     if not enabled:
         run.status, run.reason = RUN_OFF, "turned off"
         return
-    reason = production_run_reason(c, settings, kinds, samples)
+    reason = source.measured_run_refusal or production_run_reason(c, settings, kinds, samples)
     if reason:
         run.status, run.reason = RUN_SKIPPED, reason
         return

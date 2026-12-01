@@ -2,6 +2,7 @@ import re
 
 _TAG = re.compile(r"\$([A-Za-z_][A-Za-z_0-9]*)?\$")
 _IDENT_CHAR = re.compile(r"[A-Za-z_0-9$]")
+_UNICODE_ESCAPE = re.compile(r"""(?<![\w$])(?:U&\s*(?P<quote>['"])|UESCAPE(?![\w$]))""", re.IGNORECASE)
 
 
 def mask_sql(sql: str, *, identifiers: bool = True, comments: bool = True) -> str:
@@ -80,6 +81,16 @@ def mask_sql(sql: str, *, identifiers: bool = True, comments: bool = True) -> st
         else:
             i += 1
     return "".join(out)
+
+
+def unicode_escape(sql: str) -> str | None:
+    """The first Unicode-escape form outside literals, comments and quoted identifiers: `U&'…'`, `U&"…"` or
+    `UESCAPE`. They spell text with escapes that a lexical check cannot read."""
+    m = _UNICODE_ESCAPE.search(mask_sql(sql))
+    if m is None:
+        return None
+    quote = m.group("quote")
+    return f"U&{quote}…{quote}" if quote else "UESCAPE"
 
 
 def split_comments(sql: str) -> tuple[list[str], str, list[str]]:

@@ -18,6 +18,13 @@ ALLOWED = [
     "SELECT 1 -- trailing; comment",
     "(SELECT 1)",
     "SELECT 'explain analyze' AS text_only",
+    "SELECT 'U&' AS label",
+    "SELECT 'U&''x'' UESCAPE ''!''' AS escaped_text",
+    'SELECT "u&x", "uescape" FROM t',
+    "SELECT 1 -- U&'x' UESCAPE '!'",
+    "SELECT $$U&'x'$$ AS dollar_quoted",
+    "SELECT menu&'1'::int FROM t",
+    'EXPLAIN SELECT "AnalyzedAt" FROM t',
 ]
 
 REJECTED = [
@@ -48,6 +55,15 @@ REJECTED = [
      "hypopg_create_index"),
     ("", "empty"),
     ("   -- only a comment", "empty"),
+    ('EXPLAIN ("analyze") DELETE FROM t', "EXPLAIN ANALYZE"),
+    ('EXPLAIN (FORMAT JSON, "analyse" true) SELECT 1', "EXPLAIN ANALYZE"),
+    ("SELECT U&'\\0441'", r"Unicode escape \(U&'…'\)"),
+    ('select u& "x"', r'Unicode escape \(U&"…"\)'),
+    ("SELECT U&'d!0061t' UESCAPE '!'", "Unicode escape"),
+    ("SELECT 'x' uescape '!'", r"Unicode escape \(UESCAPE\)"),
+    ('SELECT U&"nextv\\0061l"(\'s\')', "Unicode escape"),
+    ("EXPLAIN SELECT U&'\\0441'", "Unicode escape"),
+    ("SELECT /* c */ u&\n'x'", "Unicode escape"),
 ]
 
 

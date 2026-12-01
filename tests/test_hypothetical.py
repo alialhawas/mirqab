@@ -342,6 +342,7 @@ def test_anything_else_is_refused_by_both_checks(sql):
 @pytest.mark.parametrize("candidate", [
     ORDERS + "\n",
     candidate_index_sql("orders", ["status"], "status = '$mirqab$'"),
+    candidate_index_sql("orders", ["status"], "status = U&'\\0441'"),
     "DROP TABLE orders;",
     "",
 ])

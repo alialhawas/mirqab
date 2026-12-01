@@ -118,6 +118,8 @@ class FakeHypopg:
 class FakeSource(Source):
     """Answers mirqab's tagged collection queries from canned rows and records every query."""
 
+    measured_run_refusal = ""
+
     def __init__(self, responses: dict, explains: list[tuple[str, object]] | None = None, *,
                  name: str = "fake://demo", max_rows: int | None = None, supports_generic_plan: bool = True,
                  hypopg: FakeHypopg | None = None):
@@ -128,6 +130,11 @@ class FakeSource(Source):
         self.supports_generic_plan = supports_generic_plan
         self.hypopg = hypopg
         self.queries: list[str] = []
+        self.measured_timeouts: list[int] = []
+
+    def _execute_measured(self, sql: str, timeout_ms: int) -> list[dict]:
+        self.measured_timeouts.append(timeout_ms)
+        return self._execute(sql)
 
     def _execute(self, sql: str) -> list[dict]:
         self.queries.append(sql)

@@ -9,6 +9,9 @@ _BIND_MARKER = re.compile(r"(?<![\w$])\$\d")
 
 METABASE_MAX_ROWS = 2000
 
+MEASURED_RUN_REFUSAL = ("Metabase cannot limit the statement's run time on the database server: "
+                        "POST /api/dataset takes no per-query timeout")
+
 ADMIN_KEY_PROBLEM = ("The Metabase API key belongs to the Administrators group. Create a key in a group that can "
                      "only run native queries on this database.")
 
@@ -22,6 +25,7 @@ class MetabaseSource(Source):
     # Metabase's JDBC driver uses the extended protocol, so the server would treat $n as a bind parameter.
     supports_generic_plan = False
     one_session = False
+    measured_run_refusal = MEASURED_RUN_REFUSAL
 
     def __init__(self, base_url: str, api_key: str, database_id: int, *, timeout: float = 120.0,
                  transport: httpx.BaseTransport | None = None):

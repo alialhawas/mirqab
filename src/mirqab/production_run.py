@@ -1,8 +1,8 @@
 """The one statement Mirqab executes on the reviewed database: `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` of one plain
 SELECT, once, for `mirqab compare`.
 
-`check_measured` is the guard `Source.query_measured` applies before sending it. Through Metabase there is no session
-to make read-only, so this static check is what stops a write or a lock: the text must be exactly that EXPLAIN prefix
+`check_measured` is the guard `Source.query_measured` applies before sending it, on a source that bounds the run with a
+server-side timeout (a direct connection; Metabase refuses the run). The text must be exactly that EXPLAIN prefix
 and one SELECT that sqlglot parses with no data-modifying statement, no INTO, no row lock, and calls only to functions
 in `READ_ONLY_FUNCTIONS` or to functions `approved_functions` found in pg_catalog as immutable or stable.
 """

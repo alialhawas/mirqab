@@ -25,6 +25,8 @@ def describe_dsn(dsn: str) -> str:
 
 
 class PostgresSource(Source):
+    measured_run_refusal = ""
+
     def __init__(self, dsn: str, connect_timeout: int = 15):
         self.name = describe_dsn(dsn)
         try:

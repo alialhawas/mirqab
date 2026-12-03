@@ -168,6 +168,9 @@ BAD_CANDIDATES = [
     candidate_index_sql("orders", ["status"], "o.status = 'open'"),
     candidate_index_sql("orders", ["status"], "status IN ('a', 'b')"),
     candidate_index_sql("orders", ["status"], "status = 'a'\nDROP TABLE orders"),
+    candidate_index_sql("orders", ["status"], "status = U&'\\0441'"),
+    candidate_index_sql("orders", ["status"], 'U&"status" = 1'),
+    candidate_index_sql("orders", ["status"], "status = U&'d!0061t' UESCAPE '!'"),
     "ALTER TABLE orders ADD COLUMN x int;",
     "",
 ]
@@ -238,6 +241,14 @@ def test_write_path_refuses_anything_but_trial_ddl():
     with pytest.raises(UnsafeQueryError):
         db._write(psycopg.sql.SQL('DROP INDEX CONCURRENTLY IF EXISTS "public"."orders_pkey"'))
     assert db.statements == []
+
+
+def test_the_write_allowlist_refuses_a_unicode_escape_inside_a_trial_index():
+    text = ('CREATE INDEX CONCURRENTLY "mirqab_trial_00000000" ON "public"."orders" ("status") '
+            "WHERE \"status\" = U&'d!0061t' UESCAPE '!'")
+    with pytest.raises(UnsafeQueryError, match="Unicode escape"):
+        T.check_trial_write(text)
+    T.check_trial_write(text.replace("U&'d!0061t' UESCAPE '!'", "'U&''x'''"))
 
 
 # --- sample values ---------------------------------------------------------------------------------------

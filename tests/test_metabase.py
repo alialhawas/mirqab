@@ -4,8 +4,9 @@ import re
 import httpx
 import pytest
 
+from mirqab.production_run import MEASURED_PREFIX
 from mirqab.sources.base import SourceError, UnsafeQueryError, query_all
-from mirqab.sources.metabase import MetabaseSource
+from mirqab.sources.metabase import MEASURED_RUN_REFUSAL, MetabaseSource
 
 KEY = "mb_SECRETKEY1234567890"
 
@@ -61,6 +62,16 @@ def test_guard_runs_before_any_request():
     with pytest.raises(UnsafeQueryError):
         source.query("DELETE FROM t")
     assert calls == []
+
+
+def test_the_production_run_is_refused_before_any_request_and_plain_explain_still_runs():
+    calls = []
+    source = make(lambda r: calls.append(json.loads(r.content)) or dataset(["QUERY PLAN"], [["[]"]]))
+    with pytest.raises(UnsafeQueryError, match=re.escape(f"refusing to run EXPLAIN ANALYZE: {MEASURED_RUN_REFUSAL}")):
+        source.query_measured(MEASURED_PREFIX + "SELECT 1", timeout_ms=1_000)
+    assert calls == []
+    assert source.query("EXPLAIN (FORMAT JSON) SELECT 1") == [{"QUERY PLAN": "[]"}]
+    assert [c["native"]["query"] for c in calls] == ["EXPLAIN (FORMAT JSON) SELECT 1"]
 
 
 def test_paging_past_2000_rows():

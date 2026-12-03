@@ -6,7 +6,7 @@
 
     <groupId>io.github.alialhawas</groupId>
     <artifactId>mirqab-client</artifactId>
-    <version>0.6.0</version>
+    <version>0.6.1</version>
     <packaging>jar</packaging>
 
     <name>Mirqab client for Java</name>

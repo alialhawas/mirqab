@@ -196,7 +196,7 @@ See [Checking a rewrite](compare.md) for what `mirqab compare` does.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `production_analyze` | true | run each plain `SELECT` once on production with `EXPLAIN (ANALYZE, BUFFERS)`; `--no-production-analyze` turns it off for one call |
+| `production_analyze` | true | run each plain `SELECT` once on production with `EXPLAIN (ANALYZE, BUFFERS)` (direct connection only; Metabase skips it); `--no-production-analyze` turns it off for one call |
 | `max_production_mean_ms` | 2000 | skip the production run when the original's production mean time is above this |
 | `max_cost_ratio` | 10 | skip the production run when the rewrite's production estimated cost is more than this times the original's |
 | `min_block_reduction_pct` | 50 | how much staging blocks per call must fall for the verdict `improved` |

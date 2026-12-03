@@ -59,7 +59,7 @@ from mirqab.models import (
     TrialResult,
     TrialSummary,
 )
-from mirqab.sources.base import Source, SourceError, UnsafeQueryError, check_read_only
+from mirqab.sources.base import Source, SourceError, UnsafeQueryError, check_read_only, check_unicode_escape
 from mirqab.sqllex import split_comments
 
 TRIAL_PREFIX = "mirqab_trial_"
@@ -285,6 +285,7 @@ class Candidate:
 
 def parse_candidate(candidate_sql: str) -> Candidate:
     """Accept only the exact text `candidate_index_sql` produces; anything else is refused."""
+    check_unicode_escape(candidate_sql)
     parts = split_candidate(candidate_sql)
     if parts.schema is not None and (parts.schema in _SYSTEM_SCHEMAS or parts.schema.startswith("pg_")):
         raise UnsafeQueryError(f"refusing an index on system schema {parts.schema}")
@@ -721,6 +722,7 @@ def check_trial_write(text: str) -> None:
     created or dropped, and ANALYZE of one table."""
     if not any(shape.fullmatch(text) for shape in _WRITE_SHAPES):
         raise UnsafeQueryError("refusing to send a statement that is not a trial index or trial statistics")
+    check_unicode_escape(text)
 
 
 class BuildWait:

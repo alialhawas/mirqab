@@ -28,7 +28,9 @@ from mirqab.models import (
     PlanOutline,
     SideMeasurement,
 )
-from mirqab.sources.base import UnsafeQueryError
+from mirqab.sources.base import Source, UnsafeQueryError
+from mirqab.sources.metabase import MEASURED_RUN_REFUSAL
+from mirqab.sources.postgres import PostgresSource
 
 SCHEMA = json.loads((Path(__file__).resolve().parent.parent / "docs" / "compare.schema.json").read_text())
 VALIDATOR = jsonschema.Draft202012Validator(SCHEMA)
@@ -368,12 +370,68 @@ def test_the_guard_accepts_a_plain_select(sql):
     ("SELECT query_to_xml('DELETE FROM orders RETURNING 1', true, false, '')", "runs the SQL text"),
     ("SELECT a FROM t UNION SELECT b FROM u", "UNION"),
     ("EXPLAIN SELECT 1", "not a SELECT"),
+    ("SELECT U&\"nextv\\0061l\"('orders_id_seq')", "Unicode escape"),
+    ("SELECT id FROM orders WHERE status = U&'d!0061t' UESCAPE '!'", "Unicode escape"),
 ])
 def test_the_guard_refuses_anything_that_could_write_or_lock(sql, message):
     with pytest.raises(UnsafeQueryError, match=message):
         P.check_production_select(sql)
     with pytest.raises(UnsafeQueryError):
         P.check_measured(P.MEASURED_PREFIX + sql)
+
+
+class _Cursor:
+    def __init__(self, executed: list[str]):
+        self.executed = executed
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql: str) -> None:
+        self.executed.append(sql)
+
+    def fetchall(self) -> list[dict]:
+        return [{"QUERY PLAN": [joined(30, 0.4)]}]
+
+
+class _Connection:
+    def __init__(self):
+        self.executed: list[str] = []
+        self.rolled_back: list[bool] = []
+
+    def transaction(self, force_rollback: bool = False):
+        self.rolled_back.append(force_rollback)
+        return _Cursor([])
+
+    def cursor(self) -> _Cursor:
+        return _Cursor(self.executed)
+
+
+def test_a_direct_connection_bounds_the_production_run_with_statement_timeout():
+    source = object.__new__(PostgresSource)
+    source._conn = conn = _Connection()
+    text = P.MEASURED_PREFIX + "SELECT count(*) FROM orders WHERE id = 5"
+    assert source.query_measured(text, timeout_ms=2_500) == [{"QUERY PLAN": [joined(30, 0.4)]}]
+    assert conn.executed == ["SET TRANSACTION READ ONLY", "SET LOCAL statement_timeout = 2500", text]
+    assert conn.rolled_back == [True]
+
+
+def test_a_source_that_cannot_bound_the_run_refuses_it_before_sending_anything():
+    class Plain(Source):
+        def __init__(self):
+            self.sent: list[str] = []
+
+        def _execute(self, sql: str) -> list[dict]:
+            self.sent.append(sql)
+            return []
+
+    source = Plain()
+    with pytest.raises(UnsafeQueryError, match="cannot limit the statement's run time on the database server"):
+        source.query_measured(P.MEASURED_PREFIX + "SELECT 1")
+    assert source.sent == []
 
 
 def test_the_measured_entry_point_needs_the_exact_prefix_and_never_sends_a_refused_statement():
@@ -449,6 +507,29 @@ def test_through_metabase_plans_use_production_sample_values(staging):
     plain = [q for q in source.queries if q.startswith("EXPLAIN (FORMAT JSON)")]
     assert len(plain) == 2 and all("4711" in q and "$" not in q for q in plain)
     assert not any(q.startswith("EXPLAIN (GENERIC_PLAN") for q in source.queries)
+
+
+def test_through_metabase_the_production_run_is_refused_and_the_plans_still_run(staging):
+    source = prod_source(generic=False)
+    source.measured_run_refusal = MEASURED_RUN_REFUSAL
+    c = C.compare(cfg(), source, QUERYID, AFTER)
+    assert c.production_run.status == RUN_SKIPPED and c.production_run.reason == MEASURED_RUN_REFUSAL
+    assert measured_queries(source) == [] and source.measured_timeouts == []
+    assert (c.production_plan.before.cost, c.production_plan.after.cost) == (7629.0, 8.4)
+    assert c.verdict == COMPARE_IMPROVED
+    assert f"Production run: {MEASURED_RUN_REFUSAL}." in c.not_tested
+    doc = comparison_to_dict(c)
+    VALIDATOR.validate(doc)
+    assert doc["production_run"] == {"status": "skipped", "reason": MEASURED_RUN_REFUSAL, "before": None,
+                                     "after": None}
+    assert MEASURED_RUN_REFUSAL in render_comparison(c)
+
+
+def test_the_production_timeout_reaches_the_source(staging):
+    source = prod_source()
+    c = C.compare(cfg(production_timeout_ms=2_500), source, QUERYID, AFTER)
+    assert c.production_run.status == RUN_MEASURED
+    assert source.measured_timeouts == [2_500, 2_500]
 
 
 # --- the verdict ------------------------------------------------------------------------------------------------

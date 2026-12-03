@@ -1,7 +1,7 @@
 import re
 from abc import ABC, abstractmethod
 
-from mirqab.sqllex import mask_sql
+from mirqab.sqllex import mask_sql, unicode_escape
 
 
 class SourceError(Exception):
@@ -28,11 +28,17 @@ _SIDE_EFFECT_FUNCTIONS = re.compile(
 )
 
 
+def check_unicode_escape(sql: str) -> None:
+    if form := unicode_escape(sql):
+        raise UnsafeQueryError(f"refusing a Unicode escape ({form}): it can hide what the statement does")
+
+
 def check_read_only(sql: str) -> None:
     masked = mask_sql(sql).strip()
     body = masked.rstrip().rstrip(";").rstrip()
     if not body:
         raise UnsafeQueryError("refusing to run an empty query")
+    check_unicode_escape(sql)
     if ";" in body:
         raise UnsafeQueryError("refusing to run more than one statement")
     match = re.match(r"\(*\s*([A-Za-z]+)", body)
@@ -41,7 +47,7 @@ def check_read_only(sql: str) -> None:
         raise UnsafeQueryError(f"refusing to run a {first or 'non-SELECT'} statement: only SELECT, WITH, "
                                "EXPLAIN and SHOW are allowed")
     if first == "EXPLAIN":
-        if re.search(r"\bANALY[SZ]E\b", body, re.IGNORECASE):
+        if re.search(r"\bANALY[SZ]E\b", mask_sql(sql, identifiers=False), re.IGNORECASE):
             raise UnsafeQueryError("refusing to run EXPLAIN ANALYZE: it executes the statement")
         return
     if first in ("SELECT", "WITH"):
@@ -59,6 +65,8 @@ class Source(ABC):
     supports_generic_plan: bool = True
     one_session: bool = True
     last_truncated: bool = False
+    # Why `query_measured` refuses to run here, or "" when `_execute_measured` bounds the run on the database server.
+    measured_run_refusal: str = "this source cannot limit the statement's run time on the database server"
 
     def query(self, sql: str) -> list[dict]:
         check_read_only(sql)
@@ -76,11 +84,13 @@ class Source(ABC):
         anything else is refused. The only statement Mirqab executes on the reviewed database (`mirqab compare`)."""
         from mirqab.production_run import check_measured
 
+        if self.measured_run_refusal:
+            raise UnsafeQueryError(f"refusing to run EXPLAIN ANALYZE: {self.measured_run_refusal}")
         check_measured(sql, approved)
         return self._execute_measured(sql, timeout_ms)
 
     def _execute_measured(self, sql: str, timeout_ms: int) -> list[dict]:
-        return self._execute(sql)
+        raise NotImplementedError
 
     @abstractmethod
     def _execute(self, sql: str) -> list[dict]: ...

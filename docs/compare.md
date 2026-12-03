@@ -101,14 +101,17 @@ the reviewed database, with sample values from production's `pg_stats`. This is
 [the one place Mirqab runs a statement on the reviewed database](read-only.md#the-one-place-mirqab-runs-a-statement-on-the-reviewed-database).
 It is skipped, with the reason in the report, unless all of these hold, checked in this order:
 
-1. Both statements are `SELECT`s. An `UPDATE` or `DELETE` never runs on production, not even as its `SELECT` form.
-2. They did not give different answers on staging.
-3. The original's mean time on production is known (its `queryid` is in `pg_stat_statements`) and is at most
+1. The source is a direct `postgres` connection. Through Metabase the run is always skipped, because Metabase cannot
+   limit its run time on the database server ([why](read-only.md#the-one-place-mirqab-runs-a-statement-on-the-reviewed-database)).
+   The production plans (plain `EXPLAIN`) still run.
+2. Both statements are `SELECT`s. An `UPDATE` or `DELETE` never runs on production, not even as its `SELECT` form.
+3. They did not give different answers on staging.
+4. The original's mean time on production is known (its `queryid` is in `pg_stat_statements`) and is at most
    `max_production_mean_ms` (2,000 ms by default).
-4. Both production plans were read, and the rewrite's estimated cost is at most `max_cost_ratio` (10 by default)
+5. Both production plans were read, and the rewrite's estimated cost is at most `max_cost_ratio` (10 by default)
    times the original's.
-5. Production's statistics give a value for every parameter.
-6. Each statement, with its values in place, passes the production guard: exactly one plain `SELECT` and only
+6. Production's statistics give a value for every parameter.
+7. Each statement, with its values in place, passes the production guard: exactly one plain `SELECT` and only
    read-only functions ([what the guard allows](read-only.md#the-one-place-mirqab-runs-a-statement-on-the-reviewed-database)).
 
 On a direct connection, each run happens in its own `READ ONLY` transaction with `SET LOCAL statement_timeout`
@@ -162,7 +165,7 @@ in place those would show them. The SQL is printed as given, with `$n` in place 
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `production_analyze` | true | run each plain `SELECT` once on production; `--no-production-analyze` turns it off for one call |
+| `production_analyze` | true | run each plain `SELECT` once on production (direct connection only; Metabase skips it); `--no-production-analyze` turns it off for one call |
 | `max_production_mean_ms` | 2000 | skip the production run when the original's production mean time is above this |
 | `max_cost_ratio` | 10 | skip the production run when the rewrite's production estimated cost is more than this times the original's |
 | `min_block_reduction_pct` | 50 | how much staging blocks per call must fall for `improved` |

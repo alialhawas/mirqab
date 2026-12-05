@@ -153,28 +153,50 @@ def test_bot_transport_posts_summary_then_thread_replies():
 REPORT = SlackReport("summary", ["*Report details*\none", "*Finding 1 of 1*\ntwo"])
 
 
-def html_attachment():
+def attachments():
     from mirqab.slack import Attachment
 
-    return Attachment("mirqab-shop-2026-11-22.html", b"<!doctype html><title>r</title>", "Mirqab review: shop")
+    return [Attachment("mirqab-shop-2026-11-22-slides.html", b"<!DOCTYPE html><title>deck</title>",
+                       "Mirqab review slides: shop"),
+            Attachment("mirqab-shop-2026-11-22-details.html", b"<!doctype html><title>r</title>",
+                       "Mirqab review: shop")]
 
 
-def test_bot_uploads_the_report_into_the_summary_thread_instead_of_replies():
+def test_bot_uploads_the_slides_then_the_report_into_the_summary_thread_instead_of_replies():
     from fakes import UPLOAD_URL, FakeSlack
 
     slack = FakeSlack()
     bot = BotTransport(TOKEN, "C0123ABCD", transport=slack.transport)
-    result = bot.send_report(REPORT, html_attachment())
-    assert result.messages == 1 and result.attached == "mirqab-shop-2026-11-22.html" and result.note == ""
-    assert slack.calls == ["files.getUploadURLExternal", "upload", "chat.postMessage", "files.completeUploadExternal"]
-    assert slack.upload_requests == [{"filename": "mirqab-shop-2026-11-22.html", "length": "31"}]
-    assert slack.uploaded == [b"<!doctype html><title>r</title>"]
+    result = bot.send_report(REPORT, attachments())
+    assert result.messages == 1 and result.note == ""
+    assert result.attached == ["mirqab-shop-2026-11-22-slides.html", "mirqab-shop-2026-11-22-details.html"]
+    assert slack.calls == ["files.getUploadURLExternal", "upload", "files.getUploadURLExternal", "upload",
+                           "chat.postMessage", "files.completeUploadExternal"]
+    assert slack.upload_requests == [{"filename": "mirqab-shop-2026-11-22-slides.html", "length": "34"},
+                                     {"filename": "mirqab-shop-2026-11-22-details.html", "length": "31"}]
+    assert slack.uploaded == [b"<!DOCTYPE html><title>deck</title>", b"<!doctype html><title>r</title>"]
     assert [m["text"] for m in slack.messages] == [REPORT.summary_message(attached=True)]
-    assert slack.messages[0]["text"].endswith("_Full report: the HTML file in this thread; open it in a browser._")
+    assert slack.messages[0]["text"].endswith(
+        "_In this thread: the slides and the full report, two HTML files to open in a browser._")
     assert "thread_ts" not in slack.messages[0]
-    assert slack.completed == [{"files": [{"id": "F0123ABCD", "title": "Mirqab review: shop"}],
+    assert slack.completed == [{"files": [{"id": "F0001ABCD", "title": "Mirqab review slides: shop"},
+                                          {"id": "F0002ABCD", "title": "Mirqab review: shop"}],
                                 "channel_id": "C0123ABCD", "thread_ts": "1700000000.000001"}]
     assert UPLOAD_URL not in result.note
+
+
+def test_a_failed_second_upload_posts_the_replies_and_shares_nothing():
+    from fakes import FakeSlack
+
+    slack = FakeSlack(upload_status={2: 500})
+    bot = BotTransport(TOKEN, "C0123ABCD", transport=slack.transport)
+    result = bot.send_report(REPORT, attachments())
+    assert slack.calls == ["files.getUploadURLExternal", "upload", "files.getUploadURLExternal", "upload",
+                           *["chat.postMessage"] * 3]
+    assert [m["text"] for m in slack.messages] == REPORT.thread_messages()
+    assert slack.completed == [] and result.attached == []
+    assert result.note == ("The slides and the HTML report were not attached (the report upload returned HTTP 500); "
+                           "the details were posted as thread replies.")
 
 
 def test_upload_shares_into_the_channel_id_slack_returns_for_a_user_id():
@@ -182,7 +204,7 @@ def test_upload_shares_into_the_channel_id_slack_returns_for_a_user_id():
 
     slack = FakeSlack(channel_id="D0123ABCD")
     bot = BotTransport(TOKEN, "U024BE7LH", transport=slack.transport)
-    bot.send_report(REPORT, html_attachment())
+    bot.send_report(REPORT, attachments())
     assert slack.messages[0]["channel"] == "U024BE7LH"
     assert slack.completed[0]["channel_id"] == "D0123ABCD"
 
@@ -192,14 +214,15 @@ def test_without_files_write_the_bot_posts_the_thread_replies_and_says_how_to_at
 
     slack = FakeSlack(scopes=("chat:write",))
     bot = BotTransport(TOKEN, "C0123ABCD", transport=slack.transport)
-    result = bot.send_report(REPORT, html_attachment())
+    result = bot.send_report(REPORT, attachments())
     assert slack.calls == ["files.getUploadURLExternal"] + ["chat.postMessage"] * 3
     assert [m["text"] for m in slack.messages] == REPORT.thread_messages()
     assert all(m["thread_ts"] == "1700000000.000001" for m in slack.messages[1:])
-    assert result.messages == 3 and result.attached == ""
-    assert result.note == ("The HTML report was not attached: the bot token lacks the files:write scope, so the "
-                           "details were posted as thread replies. To attach it, add the files:write bot scope under "
-                           "OAuth & Permissions in the Slack app, then reinstall the app to the workspace.")
+    assert result.messages == 3 and result.attached == []
+    assert result.note == ("The slides and the HTML report were not attached: the bot token lacks the files:write "
+                           "scope, so the details were posted as thread replies. To attach them, add the files:write "
+                           "bot scope under OAuth & Permissions in the Slack app, then reinstall the app to the "
+                           "workspace.")
     assert TOKEN not in result.note
 
 
@@ -208,13 +231,13 @@ def test_a_refused_share_still_delivers_the_details_in_the_thread():
 
     slack = FakeSlack(complete_error="not_in_channel")
     bot = BotTransport(TOKEN, "C0123ABCD", transport=slack.transport)
-    result = bot.send_report(REPORT, html_attachment())
+    result = bot.send_report(REPORT, attachments())
     texts = [m["text"] for m in slack.messages]
     assert texts[0] == REPORT.summary_message(attached=True)
-    assert texts[1].startswith("_The full report could not be attached (Slack refused the file upload: "
-                               "not_in_channel")
+    assert texts[1].startswith("_The slides and the full report could not be attached (Slack refused the file "
+                               "upload: not_in_channel")
     assert texts[2:] == REPORT.detail_messages()
-    assert result.messages == len(texts) == 4 and result.attached == ""
+    assert result.messages == len(texts) == 4 and result.attached == []
     assert "not_in_channel" in result.note
 
 
@@ -246,7 +269,8 @@ def test_webhook_transport_single_post():
     hook = WebhookTransport(WEBHOOK, transport=httpx.MockTransport(handler))
     result = hook.send_report(SlackReport("summary", ["detail"]), "r.md")
     assert result.messages == 1 and not result.attached
-    assert result.note.startswith("The HTML report was not attached: an incoming webhook cannot upload files.")
+    assert result.note.startswith("The slides and the HTML report were not attached: an incoming webhook cannot "
+                                  "upload files.")
     assert len(posted) == 1
     assert posted[0][0] == WEBHOOK
     assert posted[0][1]["text"] == "summary\n_Full detail below._\n\ndetail\n\n_Full report: r.md_"
@@ -341,9 +365,9 @@ def test_check_token_warns_when_the_report_cannot_be_attached():
     result = check_token(TOKEN, transport=auth_test_transport({"ok": True, "team": "Acme", "user": "mirqab"},
                                                               "chat:write"))
     assert result.warnings == [
-        "The token lacks files:write, so the HTML report cannot be attached to the summary's thread and the "
-        "details are posted as thread replies instead. To attach it, add the files:write bot scope under OAuth & "
-        "Permissions in the Slack app, then reinstall the app to the workspace."]
+        "The token lacks files:write, so the slides and the HTML report cannot be attached to the summary's thread "
+        "and the details are posted as thread replies instead. To attach them, add the files:write bot scope under "
+        "OAuth & Permissions in the Slack app, then reinstall the app to the workspace."]
     unknown = check_token(TOKEN, transport=auth_test_transport({"ok": True, "team": "Acme", "user": "mirqab"}, ""))
     assert unknown.warnings == []
 

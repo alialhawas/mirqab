@@ -445,15 +445,14 @@ def statistics_trial_bullets(c: StatisticsCandidate, t: StatisticsTrial) -> list
         return out
     if estimate := estimate_text(c, t):
         out.append(("Estimate", f"{estimate[0].upper()}{estimate[1:]}"))
-    if t.plan_changed is not None:
+    if t.plan_changed is not None and (t.plan_before or t.plan_after):
         out.append(("Plan", f"changed; before: {' → '.join(t.plan_before)}; after: {' → '.join(t.plan_after)}"
                     if t.plan_changed else f"unchanged: {' → '.join(t.plan_after or t.plan_before)}"))
     before, after = t.measured_before, t.measured_after
     if before is not None and after is not None and before.blocks is not None and after.blocks is not None:
-        runs = f"median of {fmt.plural(after.runs or before.runs, 'run')}" + (
-            f" with {t.sample_values}" if t.sample_values else "")
-        out.append(("Measured", f"{fmt.change(before.blocks, after.blocks, 'block per call', 'blocks per call')} · "
-                                f"{fmt.ms(before.ms)} → {fmt.ms(after.ms)} · {runs}"))
+        change = fmt.change(before.blocks, after.blocks, "block per call", "blocks per call")
+        out.append(("Measured", _with_runs(f"{change} · {fmt.ms(before.ms)} → {fmt.ms(after.ms)}",
+                                           _runs_text(t, after, before))))
     if schema := schema_difference_sentence(t.schema_difference):
         out.append(("Schema", schema))
     if t.trial_rows is not None and t.production_rows and t.trial_rows < SMALL_TRIAL_RATIO * t.production_rows:
@@ -501,7 +500,7 @@ def movement(before: float, after: float) -> str:
     return "halved" if after <= before / 2 else "fell"
 
 
-def _compared(t: TrialResult) -> tuple[str, float, float] | None:
+def compared_pair(t: TrialResult) -> tuple[str, float, float] | None:
     """The pair a used index is judged by: measured blocks, or else the estimated cost."""
     if t.measured:
         return "blocks", t.measured_before.blocks, t.measured_after.blocks
@@ -517,7 +516,7 @@ def trial_clause(t: TrialResult) -> str:
         return "Trial: index not used."
     if t.status not in (TRIAL_CONFIRMED, TRIAL_SMALL_GAIN):
         return "Trial: could not test."
-    compared = _compared(t)
+    compared = compared_pair(t)
     if compared is None:
         return "Trial: confirmed." if t.status == TRIAL_CONFIRMED else "Trial: index used, small gain."
     what, before, after = compared
@@ -535,7 +534,7 @@ def _ends(text: str) -> str:
 
 def _used_sentence(t: TrialResult) -> str:
     before, after = t.measured_before, t.measured_after
-    compared = _compared(t)
+    compared = compared_pair(t)
     if compared is None:
         if before is not None and before.timed_out and after is not None and after.blocks is not None:
             return "The planner uses the index. Without it, the statement ran past the time limit."
@@ -575,12 +574,19 @@ def trial_result_sentence(t: TrialResult) -> str:
 
 def _plan_text(p: PlanSummary) -> str:
     text = p.node + (f" using {p.index}" if p.index else "")
-    return f"{text}, cost {fmt.num(p.cost)}"
+    return f"{text}, cost {fmt.num(p.cost)}" if text else f"cost {fmt.num(p.cost)}"
 
 
-def _runs_text(t: TrialResult, m: Measurement, other: Measurement | None = None) -> str:
-    runs = f"median of {fmt.plural(m.runs or (other.runs if other else 0), 'run')}"
-    return runs + (f" with {t.sample_values}" if t.sample_values else "")
+def _runs_text(t: TrialResult | StatisticsTrial, m: Measurement, other: Measurement | None = None) -> str:
+    """How the numbers were measured; empty when the run count is not known (a review loaded from its JSON)."""
+    runs = m.runs or (other.runs if other else 0)
+    if not runs:
+        return ""
+    return f"median of {fmt.plural(runs, 'run')}" + (f" with {t.sample_values}" if t.sample_values else "")
+
+
+def _with_runs(text: str, runs: str) -> str:
+    return f"{text} · {runs}" if runs else text
 
 
 def _measure_text(t: TrialResult) -> str:
@@ -594,19 +600,19 @@ def _measure_text(t: TrialResult) -> str:
         if after is None:
             return ""
         if after.timed_out:
-            return f"the statement ran past the time limit · {_runs_text(t, after)}"
-        return (f"{fmt.count(after.blocks, 'block per call', 'blocks per call')} · {fmt.ms(after.ms)} · "
-                f"{_runs_text(t, after)}")
+            return _with_runs("the statement ran past the time limit", _runs_text(t, after))
+        return _with_runs(f"{fmt.count(after.blocks, 'block per call', 'blocks per call')} · {fmt.ms(after.ms)}",
+                          _runs_text(t, after))
     if before is None or after is None:
         return ""
     runs = _runs_text(t, after, before)
     if after.timed_out:
-        return f"with the index, the statement ran past the time limit · {runs}"
+        return _with_runs("with the index, the statement ran past the time limit", runs)
     if before.timed_out:
-        return (f"without the index, the statement ran past the time limit · with it "
-                f"{fmt.count(after.blocks, 'block per call', 'blocks per call')}, {fmt.ms(after.ms)} · {runs}")
-    return (f"{fmt.change(before.blocks, after.blocks, 'block per call', 'blocks per call')} · {fmt.ms(before.ms)} → "
-            f"{fmt.ms(after.ms)} · {runs}")
+        return _with_runs(f"without the index, the statement ran past the time limit · with it "
+                          f"{fmt.count(after.blocks, 'block per call', 'blocks per call')}, {fmt.ms(after.ms)}", runs)
+    return _with_runs(f"{fmt.change(before.blocks, after.blocks, 'block per call', 'blocks per call')} · "
+                      f"{fmt.ms(before.ms)} → {fmt.ms(after.ms)}", runs)
 
 
 WAIT_SHOWN_S = 1.0
@@ -815,7 +821,7 @@ def followup_sentence(fu: Followup, short: bool = False) -> str:
         text = "index applied; the statement no longer runs"
     else:
         text = f"index applied, {result_text(fu)}"
-    if fu.writes_slower:
+    if fu.writes_slower and fu.writes is not None:
         text += f"; {_writes_text(fu)}"
         if not fu.revert_suggested and net_text(fu):
             text += f"; {net_text(fu)}"
@@ -824,6 +830,9 @@ def followup_sentence(fu: Followup, short: bool = False) -> str:
 
 def followup_intro(review: Review) -> str:
     prev = review.previous_review
+    if prev is None:
+        when = fmt.day(review.followups[0].previous_review_at) if review.followups else "the previous review"
+        return f"What happened to the findings of the review of {when}. Numbers are per call, from production."
     earlier = f"that review's period ({fmt.when(prev.period_start)} to {fmt.when(prev.period_end)})"
     p = review.period
     if review.followup_since is not None:
@@ -1104,8 +1113,9 @@ def _hygiene(review: Review) -> list[str]:
     if h.duplicates:
         for d in h.duplicates:
             line = (f"- `{d.redundant.name}` ({fmt.size(d.redundant.bytes)}) is covered by "
-                    f"`{d.covered_by.name}` on {d.redundant.table_name}: `{d.redundant.definition}` vs "
-                    f"`{d.covered_by.definition}`")
+                    f"`{d.covered_by.name}` on {d.redundant.table_name}")
+            if d.redundant.definition and d.covered_by.definition:
+                line += f": `{d.redundant.definition}` vs `{d.covered_by.definition}`"
             if text := hide_check_text(d.hide_check, d.redundant.table_name):
                 line += f". {HIDE_LABEL}: {text}."
             out.append(line)

@@ -2,6 +2,9 @@ import json
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import parse_qs
+
+import httpx
 
 from mirqab.analyze.plans import candidate_index_sql
 from mirqab.analyze.sqltext import analyze_sql
@@ -672,3 +675,55 @@ class FakeTrialDatabase(TrialDatabase):
     def close(self) -> None:
         super().close()
         self.closed = True
+
+
+UPLOAD_URL = "https://files.slack.com/upload/v1/ABC123"
+
+
+class FakeSlack:
+    """The Slack Web API calls Mirqab makes, on an httpx.MockTransport. `scopes` are the bot token's scopes; a
+    method that needs a missing one answers missing_scope as Slack does."""
+
+    def __init__(self, scopes=("chat:write", "files:write"), channel_id="C0123ABCD", complete_error=None):
+        self.scopes, self.channel_id, self.complete_error = set(scopes), channel_id, complete_error
+        self.calls: list[str] = []
+        self.messages: list[dict] = []
+        self.uploaded: list[bytes] = []
+        self.upload_requests: list[dict] = []
+        self.completed: list[dict] = []
+        self._ts = 0
+
+    @property
+    def transport(self):
+        return httpx.MockTransport(self.handle)
+
+    def handle(self, request):
+        if str(request.url) == UPLOAD_URL:
+            assert "Authorization" not in request.headers
+            self.calls.append("upload")
+            self.uploaded.append(request.content)
+            return httpx.Response(200, text=f"OK - {len(request.content)}")
+        method = request.url.path.removeprefix("/api/")
+        self.calls.append(method)
+        assert request.headers["Authorization"].startswith("Bearer xoxb-")
+        if method == "chat.postMessage":
+            body = json.loads(request.content)
+            self.messages.append(body)
+            self._ts += 1
+            return httpx.Response(200, json={"ok": True, "channel": self.channel_id,
+                                             "ts": f"1700000000.{self._ts:06d}"})
+        if method == "files.getUploadURLExternal":
+            assert request.headers["Content-Type"] == "application/x-www-form-urlencoded"
+            form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
+            self.upload_requests.append(form)
+            if "files:write" not in self.scopes:
+                return httpx.Response(200, json={"ok": False, "error": "missing_scope", "needed": "files:write",
+                                                 "provided": ",".join(sorted(self.scopes))})
+            return httpx.Response(200, json={"ok": True, "upload_url": UPLOAD_URL, "file_id": "F0123ABCD"})
+        if method == "files.completeUploadExternal":
+            body = json.loads(request.content)
+            self.completed.append(body)
+            if self.complete_error:
+                return httpx.Response(200, json={"ok": False, "error": self.complete_error})
+            return httpx.Response(200, json={"ok": True, "files": [{"id": body["files"][0]["id"]}]})
+        raise AssertionError(f"unexpected Slack call {method}")

@@ -519,7 +519,8 @@ def rendered(t: TrialResult) -> tuple[str, str, str]:
 
 def test_confirmed_rendering():
     summary, detail, markdown = rendered(result(TRIAL_CONFIRMED))
-    assert "Scans all ~2.4M rows of orders: 25,000 blocks per call. Trial: confirmed, 5,200 → 24 blocks." in summary
+    assert ("• *Problem:* Scans all ~2.4M rows of orders: 25,000 blocks per call.\n• *Change:* add an index on orders "
+            "(customer_id, status).\n• *Tests:* Staging: used, and it helps (5,200 → 24 blocks per call).") in summary
     block = detail.split("*Tested on staging*\n")[1].split("\n\n")[0]
     assert block == (
         "• Result: The planner uses the index, and blocks per call fall from 5,200 to 24.\n"
@@ -544,19 +545,19 @@ def test_small_trial_table_adds_the_size_note():
 def test_unmeasured_small_gain_not_used_and_untested_rendering():
     summary, detail, _ = rendered(result(TRIAL_CONFIRMED, measured_before=None, measured_after=None,
                                          missing_samples=[2], sample_values=""))
-    assert "Trial: confirmed, cost 7,629 → 8.4." in summary
+    assert "• *Tests:* Staging: used, and it helps (estimated cost 7,629 → 8.4)." in summary
     assert "• Result: The planner uses the index, and the estimated cost falls from 7,629 to 8.4." in detail
     assert ("• Measured: not measured: no sample value for $2 in the trial database's statistics, so only the plans "
             "are compared") in detail
     summary, detail, _ = rendered(result(TRIAL_SMALL_GAIN, measured_after=Measurement(3000, 150.0, 3)))
-    assert "Trial: index used, small gain, 5,200 → 3,000 blocks." in summary
+    assert "• *Tests:* Staging: used, small gain (5,200 → 3,000 blocks per call)." in summary
     assert "but blocks per call fall by less than half (5,200 to 3,000)" in detail
     summary, detail, _ = rendered(result(TRIAL_NOT_USED, plan_after=PlanSummary("Seq Scan", None, 7629)))
-    assert "Trial: index not used." in summary
+    assert "• *Tests:* Staging: not used." in summary
     assert "• Result: The planner does not use the index on the trial database." in detail
     summary, detail, markdown = rendered(TrialResult(TRIAL_UNTESTED, reason="table orders does not exist on the "
                                                                             "trial database", database="staging"))
-    assert "Trial: could not test." in summary
+    assert "• *Tests:* Staging: could not test." in summary
     assert detail.split("*Tested on staging*\n")[1].split("\n\n")[0] == (
         "• Result: Could not test: table orders does not exist on the trial database.")
     assert "- Result: Could not test: table orders does not exist on the trial database." in markdown
@@ -630,7 +631,8 @@ def test_dry_run_skips_the_trial_unless_asked(run_env):
     result = CliRunner().invoke(cli.app, run_args(tmp, config, "--dry-run", "--trial"))
     assert result.exit_code == 0, result.output
     assert len(made) == 1 and made[0].created and made[0].existing == set()
-    assert "*Tested on staging*" in result.output and "Trial: confirmed, 5,200 → 24 blocks." in result.output
+    assert "*Tested on staging*" in result.output
+    assert "• *Tests:* Staging: used, and it helps (5,200 → 24 blocks per call)." in result.output
     assert "stagingSECRET99" not in result.output
 
 
@@ -655,7 +657,7 @@ def test_trial_errors_never_fail_the_run(run_env, monkeypatch):
     result = CliRunner().invoke(cli.app, run_args(tmp, config, "--dry-run", "--trial"))
     assert result.exit_code == 0, result.output
     assert "Staging trial did not run: connection reset" in result.output
-    assert "Trial: could not test." in result.output
+    assert "• *Tests:* Staging: could not test." in result.output
 
 
 def test_unconfigured_trial_is_silent_unless_asked(run_env, tmp_path):
@@ -885,7 +887,7 @@ def test_an_equivalent_existing_index_is_not_built_again(fake_trial):
     assert t.plan_after.index == OPEN_INDEX and t.measured_after.blocks == 24
     assert t.build_seconds is None and t.index_bytes is None
     summary_text, detail, markdown = rendered(t)
-    assert "Trial: staging already has this index." in summary_text
+    assert "• *Tests:* Staging: already has this index." in summary_text
     block = detail.split("*Tested on staging*\n")[1].split("\n\n")[0]
     assert block == (
         f"• Result: The trial database already has this index under the name {OPEN_INDEX}, so Mirqab did not build "
@@ -926,17 +928,17 @@ def test_a_similar_but_different_index_does_not_stop_the_trial(fake_trial):
 
 @pytest.mark.parametrize("before, after, sentence, clause", [
     (900, 1200, "The planner uses the index, but blocks per call rise from 900 to 1,200.",
-     "Trial: index used, no gain, 900 → 1,200 blocks."),
+     "Staging: used, no gain (900 → 1,200 blocks per call)."),
     (300, 300, "The planner uses the index, but blocks per call are unchanged (300).",
-     "Trial: index used, no gain, 300 → 300 blocks."),
+     "Staging: used, no gain (300 → 300 blocks per call)."),
     (5200, 3000, "The planner uses the index, but blocks per call fall by less than half (5,200 to 3,000).",
-     "Trial: index used, small gain, 5,200 → 3,000 blocks."),
+     "Staging: used, small gain (5,200 → 3,000 blocks per call)."),
     (1, 2, "The planner uses the index, but the statement is already cheap on the trial database (1 → 2 blocks per "
            "call), so the test cannot show a difference.",
-     "Trial: index used, already cheap on staging, 1 → 2 blocks."),
+     "Staging: used, but the statement is already cheap there (1 → 2 blocks per call)."),
     (4, 1, "The planner uses the index, but the statement is already cheap on the trial database (4 → 1 block per "
            "call), so the test cannot show a difference.",
-     "Trial: index used, already cheap on staging, 4 → 1 block."),
+     "Staging: used, but the statement is already cheap there (4 → 1 block per call)."),
 ])
 def test_measured_wording_follows_the_numbers(before, after, sentence, clause):
     summary, detail, _ = rendered(result(TRIAL_SMALL_GAIN, measured_before=Measurement(before, 1.0, 3),
@@ -947,14 +949,14 @@ def test_measured_wording_follows_the_numbers(before, after, sentence, clause):
 
 @pytest.mark.parametrize("before, after, sentence, clause", [
     (100, 120, "The planner uses the index, but the estimated cost rises from 100 to 120.",
-     "Trial: index used, no gain, cost 100 → 120."),
+     "Staging: used, no gain (estimated cost 100 → 120)."),
     (100, 100, "The planner uses the index, but the estimated cost is unchanged (100).",
-     "Trial: index used, no gain, cost 100 → 100."),
+     "Staging: used, no gain (estimated cost 100 → 100)."),
     (100, 70, "The planner uses the index, but the estimated cost falls by less than half (100 to 70).",
-     "Trial: index used, small gain, cost 100 → 70."),
+     "Staging: used, small gain (estimated cost 100 → 70)."),
     (3.2, 4.1, "The planner uses the index, but the statement is already cheap on the trial database (estimated "
                "cost 3.2 → 4.1), so the test cannot show a difference.",
-     "Trial: index used, already cheap on staging, cost 3.2 → 4.1."),
+     "Staging: used, but the statement is already cheap there (estimated cost 3.2 → 4.1)."),
 ])
 def test_cost_wording_follows_the_numbers(before, after, sentence, clause):
     t = result(TRIAL_SMALL_GAIN, measured_before=None, measured_after=None, plan_before=PlanSummary("Seq Scan", None,
@@ -980,7 +982,7 @@ def test_the_staging_case_one_to_two_blocks(fake_trial):
     t = review.findings[0].trial
     assert t.status == TRIAL_SMALL_GAIN
     summary, detail, _ = rendered(t)
-    assert "Trial: index used, already cheap on staging, 1 → 2 blocks." in summary
+    assert "Staging: used, but the statement is already cheap there (1 → 2 blocks per call)." in summary
     assert "fall by less than half" not in detail
     assert "• Measured: 1 → 2 blocks per call · 0.05 ms → 0.06 ms" in detail
 
@@ -1034,7 +1036,7 @@ def test_counts_read_correctly():
     assert fmt.count(0.5, "block") == "0.5 blocks"
     summary, detail, _ = rendered(result(TRIAL_CONFIRMED, measured_before=Measurement(153, 2.0, 1),
                                          measured_after=Measurement(1, 0.1, 1)))
-    assert "Trial: confirmed, 153 → 1 block." in summary
+    assert "Staging: used, and it helps (153 → 1 block per call)." in summary
     assert "• Measured: 153 → 1 block per call · 2 ms → 0.1 ms · median of 1 run with" in detail
     _, detail, _ = rendered(result(TRIAL_CONFIRMED, measured_before=Measurement(runs=3, timed_out=True),
                                    measured_after=Measurement(1, 0.1, 3)))

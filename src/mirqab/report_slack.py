@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 
 from mirqab import fmt
 from mirqab import hypothetical as H
+from mirqab import projection as P
 from mirqab.analyze.indexes import UNUSED_CAUTION
 from mirqab.analyze.statements import FIRST_RUN_NOTE
 from mirqab.models import (
@@ -11,17 +12,32 @@ from mirqab.models import (
     FOLLOWUP_IN_PROGRESS,
     FOLLOWUP_OPEN,
     FOLLOWUP_STOPPED,
+    HYPO_NOT_RUN,
+    HYPO_WOULD_NOT_USE,
+    HYPO_WOULD_USE,
     RESULT_WORSE,
+    STATS_CONFIRMED,
+    STATS_NOT_REPRODUCED,
+    STATS_PLAN_UNCHANGED,
+    STATS_SMALL_GAIN,
+    TRIAL_ALREADY_PRESENT,
+    TRIAL_CONFIRMED,
+    TRIAL_NOT_USED,
+    TRIAL_SMALL_GAIN,
     Consequences,
     Finding,
     Followup,
+    HypotheticalResult,
+    ProjectionTotal,
     Review,
+    TrialResult,
 )
 from mirqab.report_markdown import (
     EXPECTED_LABEL,
     HYPOTHETICAL_LABEL,
     LLM_LABEL,
     REVERT_TEXT,
+    compared_pair,
     evidence,
     followup_bullets,
     followup_intro,
@@ -38,9 +54,11 @@ from mirqab.report_markdown import (
     llm_footer,
     llm_lines,
     low_volume_text,
+    movement,
+    nothing_counted,
+    nothing_counted_reason,
     other_statement_parts,
     projection_sentence,
-    projection_total_text,
     reset_note,
     revert_note,
     review_title,
@@ -48,7 +66,6 @@ from mirqab.report_markdown import (
     slow_statements_text,
     statistics_result_sentence,
     statistics_trial_title,
-    summary_reason,
     trial_bullets,
     trial_summary_text,
     trial_title,
@@ -67,7 +84,6 @@ FOLLOWUP_SUMMARY_LIMIT = 3
 SUMMARY_TARGET = 1100
 FOLLOWUP_PRIORITY = (FOLLOWUP_IN_PROGRESS, FOLLOWUP_DECLINED, FOLLOWUP_OPEN, FOLLOWUP_STOPPED)
 MORE_IN_THREAD = " more in the thread."
-MORE_BELOW = " more below."
 DETAILS_BELOW = " Details below."
 
 
@@ -92,8 +108,16 @@ def capital(text: str) -> str:
 
 
 THREAD_POINTER = "_Full detail in the thread._"
+ATTACHED_POINTER = "_Full report: the HTML file in this thread; open it in a browser._"
 WEBHOOK_POINTER = "_Full detail below._"
 WEBHOOK_CUT_POINTER = "_Detail below is shortened; the full report has all of it._"
+DETAILS_IN_REPORT = " Details in the full report."
+MORE_IN = re.compile(r"( more(?: findings?)?) in the thread\.")
+
+
+def _retarget(text: str, where: str, details: str) -> str:
+    """The summary with its "in the thread" pointers sent `where` instead."""
+    return MORE_IN.sub(lambda m: f"{m.group(1)} {where}.", text).replace(H.DETAILS_IN_THREAD, details)
 
 
 @dataclass
@@ -101,18 +125,21 @@ class SlackReport:
     summary: str
     details: list[str] = field(default_factory=list)
 
-    def summary_message(self) -> str:
+    def summary_message(self, attached: bool = False) -> str:
+        """The first message. `attached`: the full report goes into the thread as a file, not as replies."""
+        if attached:
+            return _retarget(self.summary, "in the full report", DETAILS_IN_REPORT) + "\n" + ATTACHED_POINTER
         return f"{self.summary}\n{THREAD_POINTER}" if self.details else self.summary
 
+    def detail_messages(self) -> list[str]:
+        return [part for detail in self.details for part in split_message(detail)]
+
     def thread_messages(self) -> list[str]:
-        out = split_message(self.summary_message())
-        for detail in self.details:
-            out.extend(split_message(detail))
-        return out
+        return split_message(self.summary_message()) + self.detail_messages()
 
     def webhook_message(self, report_path: str | None) -> str:
         footer = f"\n\n_Full report: {esc(report_path)}_" if report_path else ""
-        summary = self.summary.replace(MORE_IN_THREAD, MORE_BELOW).replace(H.DETAILS_IN_THREAD, DETAILS_BELOW)
+        summary = _retarget(self.summary, "below", DETAILS_BELOW)
         if not self.details:
             return truncate(summary, SLACK_LIMIT - len(footer)) + footer
         body = "".join("\n\n" + d for d in self.details)
@@ -124,47 +151,228 @@ class SlackReport:
         return truncate(f"{summary}\n{pointer}{body}", SLACK_LIMIT - len(note)) + note
 
 
+SUMMARY_LIMIT = SLACK_LIMIT - max(len(ATTACHED_POINTER), len(THREAD_POINTER), len(WEBHOOK_CUT_POINTER)) - 1
+FOLLOWUP_BUDGET = 700
+
+
 def short_label(f: Finding) -> str:
     if f.caller or len(f.tables) <= 2:
         return f.label
     return f"{f.kind} on {f.tables[0]} +{len(f.tables) - 1}"
 
 
-def render_summary(review: Review) -> str:
+def header_line(review: Review) -> str:
     title = f"*{esc(review_title(review))}*"
     if p := review.period:
-        title += f" · {fmt.duration(p.days)} to {fmt.day(p.end)}"
-    lines = [title]
-    if review.stopped:
-        lines += ["", esc(review.stopped)]
-        return "\n".join(lines)
+        title += f" · {fmt.day(p.start)} to {fmt.day(p.end)} ({fmt.duration(p.days)})"
+    return title
+
+
+def saving_total_text(t: ProjectionTotal | None) -> str:
+    """The review's expected saving in one sentence; empty when nothing was estimated."""
+    if t is None or not (t.estimated or t.ceilings or t.not_counted):
+        return ""
+    if nothing_counted(t):
+        text = f"No saving can be counted yet: {nothing_counted_reason(t, short=True)}; see each finding."
+        if t.ceilings:
+            text += f" Up to {fmt.pct(t.ceiling_share_pct)} from changes Mirqab cannot test."
+        return text
+    text = f"Expected saving if all are applied: ~{fmt.pct(t.share_saved_pct)} of database time"
+    if t.ceilings:
+        text += f", plus up to {fmt.pct(t.ceiling_share_pct)} from changes Mirqab cannot test"
+    return text + "."
+
+
+def overview_bullets(review: Review) -> list[str]:
     if review.findings:
         verb = "covers" if len(review.findings) == 1 else "cover"
-        head = (f"{fmt.plural(len(review.findings), 'finding')} {verb} {fmt.pct(review.covered_share_pct)} "
-                "of database time.")
+        lines = [f"• {fmt.plural(len(review.findings), 'finding')} {verb} {fmt.pct(review.covered_share_pct)} of "
+                 "database time."]
+        if total := saving_total_text(review.projection):
+            lines.append(f"• {total}")
     else:
-        head = "No statement passed the thresholds this period."
+        lines = ["• No statement passed the thresholds this period."]
     if clause := first_run_clause(review):
-        head += " " + clause
-    lines.append(head)
-    if review.findings and (total := projection_total_text(review.projection, short=True)):
-        lines.append(total)
-    if review.findings:
-        lines.append("")
-    for f in review.findings:
-        new = " · new" if f.new else ""
-        lines += [bold(f"{f.rank}. {esc(short_label(f))} · {fmt.pct(f.share_pct)}{new}"), esc(summary_reason(f))]
-    tail = [""]
+        lines.append(f"• {clause}")
     if review.inactive:
-        tail.append(f"Not ranked: {fmt.plural(len(review.inactive), 'statement')} that stopped running since "
-                    "the last reading.")
-    tail.append(index_line(review))
+        n = len(review.inactive)
+        lines.append(f"• Not ranked: {fmt.plural(n, 'statement')} that stopped running since the last reading.")
+    return lines
+
+
+INDEX_TARGET = re.compile(r'^CREATE\s+(UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?'
+                          r'(?:"(?:[^"]|"")*"|\S+)\s+ON\s+(.+?);?\s*$', re.IGNORECASE | re.DOTALL)
+NO_CHANGE = {"lock_wait": "none: the statement waits on locks, and an index will not help."}
+MANUAL_EXPLAIN = "none proposed; needs a manual EXPLAIN (ANALYZE, BUFFERS)."
+PLANNER_PLAIN = {HYPO_WOULD_USE: "would use it", HYPO_WOULD_NOT_USE: "would not use it"}
+STATISTICS_PLAIN = {STATS_CONFIRMED: "they help", STATS_SMALL_GAIN: "small gain", STATS_PLAN_UNCHANGED: "no change",
+                    STATS_NOT_REPRODUCED: "inconclusive"}
+
+
+def _unquote(name: str) -> str:
+    name = name.strip()
+    return name[1:-1].replace('""', '"') if len(name) > 1 and name[0] == name[-1] == '"' else name
+
+
+def index_text(ddl: str) -> str:
+    """A CREATE INDEX statement in a few words: "a partial index on Buyers (StoreId)"."""
+    match = INDEX_TARGET.match(" ".join(ddl.split()))
+    if match is None:
+        return f"the index {code(esc(' '.join(ddl.split())))}"
+    target = match.group(2)
+    table, _, rest = target.partition("(")
+    columns, _, after = rest.partition(")")
+    names = ", ".join(_unquote(c) for c in columns.split(","))
+    kind = ("unique " if match.group(1) else "") + ("partial index" if " WHERE " in f" {after.upper()} " else "index")
+    article = "an" if kind[0] in "aeiou" else "a"
+    return f"{article} {kind} on {esc(_unquote(table.removeprefix('ONLY ')))} ({esc(names)})"
+
+
+def _first_clause(option: str) -> str:
+    head = option.split(", so ", 1)[0].rstrip(".")
+    return head + "."
+
+
+def change_text(f: Finding) -> str:
+    if f.candidate_index:
+        text = f"add {index_text(f.candidate_index)}."
+    elif f.option:
+        text = f"code or schema change. {esc(_first_clause(f.option))}"
+    elif f.statistics is not None:
+        text = ""
+    else:
+        return NO_CHANGE.get(f.diagnosis, MANUAL_EXPLAIN)
+    if (c := f.statistics) is not None:
+        statistics = f"extended statistics on {esc(c.qualified)} ({esc(', '.join(c.columns))})."
+        text = f"{text} Also: {statistics}" if text else f"add {statistics}"
+    return text
+
+
+def planner_text(h: HypotheticalResult | None) -> str:
+    if h is None or h.status == HYPO_NOT_RUN:
+        return ""
+    return PLANNER_PLAIN.get(h.status) or "could not ask"
+
+
+STAGING_MOVES = {"cheap": "used, but the statement is already cheap there", "halved": "used, and it helps",
+                 "fell": "used, small gain", "same": "used, no gain", "rose": "used, no gain"}
+
+
+def staging_text(t: TrialResult) -> str:
+    """What the staging trial showed, in a few plain words."""
+    if t.status == TRIAL_ALREADY_PRESENT:
+        return "already has this index"
+    if t.status == TRIAL_NOT_USED:
+        return "not used"
+    if t.status not in (TRIAL_CONFIRMED, TRIAL_SMALL_GAIN):
+        return "could not test"
+    compared = compared_pair(t)
+    if compared is None:
+        return "used, and it helps" if t.status == TRIAL_CONFIRMED else "used, small gain"
+    what, before, after = compared
+    pair = (fmt.change(before, after, "block per call", "blocks per call") if what == "blocks"
+            else f"estimated cost {fmt.num(before)} → {fmt.num(after)}")
+    return f"{STAGING_MOVES[movement(before, after)]} ({pair})"
+
+
+def saving_text(f: Finding) -> str:
+    """The finding's expected saving in plain words; empty when there is no estimate."""
+    estimate, ceiling = P.best(f)
+    if estimate is not None and estimate.share_saved_pct > 0:
+        low = " (low confidence)" if estimate.confidence == P.CONFIDENCE_LOW else ""
+        return f"~{fmt.pct(estimate.share_saved_pct)} of database time{low}."
+    parts = []
+    if P.not_counted(f):
+        parts.append(f"not counted: {P.NOT_COUNTED_SHORT.get(f.index_projection.not_counted_reason or '', '')}"
+                     .rstrip(": "))
+    if ceiling is not None and ceiling.share_saved_pct > 0:
+        parts.append(f"up to {fmt.pct(ceiling.share_saved_pct)} of database time")
+    elif estimate is not None:
+        parts.append("none expected")
+    return "; ".join(parts) + "." if parts else ""
+
+
+FULL, NO_TESTS, BRIEF = 0, 1, 2
+
+
+def tests_text(f: Finding) -> str:
+    """What the production planner and the staging trial showed, in plain words; empty when nothing was tested."""
+    parts = []
+    if planner := planner_text(f.hypothetical):
+        parts.append(f"production planner: {planner}")
+    if f.trial is not None:
+        parts.append(f"staging: {staging_text(f.trial)}")
+    if (c := f.statistics) is not None and c.trial is not None:
+        parts.append(f"statistics on staging: {STATISTICS_PLAIN.get(c.trial.status, 'could not test')}")
+    return capital("; ".join(parts)) + "." if parts else ""
+
+
+def finding_bullets(f: Finding, level: int = FULL) -> list[str]:
+    """The finding's title and bullets: the problem, the change, what the tests showed and the expected saving.
+    NO_TESTS leaves out the tests; BRIEF keeps the problem and the expected saving only."""
+    new = " · new" if f.new else ""
+    lines = [bold(f"{f.rank}. {esc(short_label(f))} · {fmt.pct(f.share_pct)}{new}")]
+    lines.append(f"• *Problem:* {esc(f.reason or capital(f.headline) + '.')}")
+    if level < BRIEF and (change := change_text(f)):
+        lines.append(f"• *Change:* {change}")
+    if level < NO_TESTS and (tests := tests_text(f)):
+        lines.append(f"• *Tests:* {esc(tests)}")
+    if saving := saving_text(f):
+        lines.append(f"• *Expected saving:* {saving}")
+    return lines
+
+
+def index_bullets(review: Review) -> list[str]:
+    h = review.hygiene
+    lines = ["*Indexes*"]
+    if h.unused:
+        lines.append(f"• Unused: {len(h.unused)} ({fmt.size(h.unused_bytes)})")
+    if h.duplicates:
+        lines.append(f"• Duplicates: {len(h.duplicates)}")
+    if h.invalid:
+        lines.append(f"• Invalid: {len(h.invalid)}")
+    if h.fk_missing:
+        lines.append(f"• Foreign keys without an index: {len(h.fk_missing)}")
+    safe, checked = hide_counts(h)
+    if checked:
+        lines.append(f"• Production planner check: {safe} of {fmt.plural(checked, 'drop candidate')} safe to drop")
+    if len(lines) == 1:
+        lines.append("• Nothing to report.")
+    return lines
+
+
+def _more_findings(n: int) -> str:
+    return f"• and {fmt.plural(n, 'more finding')} in the thread."
+
+
+def render_summary(review: Review) -> str:
+    """The first Slack message: what the review covers, one block of bullets per finding, and the indexes. Findings
+    lose their middle bullets from the last one up, then drop off, until the message fits one Slack message."""
+    head = header_line(review)
+    if review.stopped:
+        return f"{head}\n\n{esc(review.stopped)}"
+    top = [head, *overview_bullets(review)]
+    tail = []
+    if review.followups:
+        tail.append("\n".join(followup_summary(review, FOLLOWUP_BUDGET)))
+    tail.append("\n".join(index_bullets(review)))
     if review.hypopg is not None and review.hypopg.suggestion:
         tail.append(esc(H.slack_suggestion(review.hypopg)))
-    if review.followups:
-        used = len("\n".join(lines + tail)) + len(THREAD_POINTER) + 2
-        lines += ["", *followup_summary(review, SUMMARY_TARGET - used)]
-    return "\n".join(lines + tail)
+    blocks = ["\n".join(finding_bullets(f)) for f in review.findings]
+
+    def text(shown: list[str]) -> str:
+        hidden = len(review.findings) - len(shown)
+        middle = shown + ([_more_findings(hidden)] if hidden else [])
+        return "\n\n".join(["\n".join(top), *middle, *tail])
+
+    for level in (NO_TESTS, BRIEF):
+        for i in reversed(range(len(blocks))):
+            if len(text(blocks)) <= SUMMARY_LIMIT:
+                break
+            blocks[i] = "\n".join(finding_bullets(review.findings[i], level))
+    while blocks and len(text(blocks)) > SUMMARY_LIMIT:
+        blocks.pop()
+    return text(blocks)
 
 
 def _priority(fu: Followup) -> int:
@@ -218,26 +426,6 @@ def first_run_clause(review: Review) -> str:
     if p.reason.startswith("no snapshot"):
         return "No reading since the pg_stat_statements reset: totals since then."
     return "First run: totals since the pg_stat_statements reset."
-
-
-def index_line(review: Review) -> str:
-    h = review.hygiene
-    parts = []
-    if h.unused:
-        parts.append(f"{len(h.unused)} unused ({fmt.size(h.unused_bytes)})")
-    if h.duplicates:
-        parts.append(fmt.plural(len(h.duplicates), "duplicate"))
-    if h.invalid:
-        parts.append(f"{len(h.invalid)} invalid")
-    if h.fk_missing:
-        parts.append(fmt.plural(len(h.fk_missing), "foreign key without an index", "foreign keys without an index"))
-    if not parts:
-        return "Indexes: nothing to report."
-    text = "Indexes: " + " · ".join(parts) + "."
-    safe, checked = hide_counts(h)
-    if checked:
-        text += f" Production planner: {safe} of {fmt.plural(checked, 'drop candidate')} safe to drop."
-    return text
 
 
 def render_report_details(review: Review) -> str:

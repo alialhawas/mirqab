@@ -15,11 +15,10 @@ from mirqab.report_markdown import (
     hypothetical_clause,
     hypothetical_line,
     projection_clause,
-    projection_total_text,
     render_markdown,
     summary_reason,
 )
-from mirqab.report_slack import render_finding, render_slack
+from mirqab.report_slack import SLACK_LIMIT, render_finding, render_slack
 from mirqab.sources.base import SourceError, UnsafeQueryError, check_read_only
 from mirqab.sources.metabase import MetabaseSource
 from mirqab.sources.postgres import PostgresSource
@@ -235,7 +234,7 @@ def test_through_metabase_would_not_use_says_the_plans_session_is_unproven():
             "be proven).")
     assert line in render_markdown(review)
     assert f"*{line.replace(':', ':*', 1)}" in render_finding(presence, review)
-    assert "Planner: would not use it." in render_slack(review).summary_message()
+    assert "• *Tests:* Production planner: would not use it.\n" in render_slack(review).summary_message()
     doc = export.review_to_dict(review)
     assert next(f["hypothetical"] for f in doc["findings"] if f["rank"] == presence.rank)["reason"] == (
         "through Metabase the session of the plan cannot be proven")
@@ -383,11 +382,12 @@ def test_slack_summary_clause_and_thread_line():
     report = render_slack(review)
     summary = report.summary_message()
     orders, presence = by_table(review)["orders"], by_table(review)["CheckoutSessions"]
-    assert f"{orders.reason} Planner: would use it." in summary
-    assert f"{presence.reason} {projection_clause(presence)}\n" in summary
-    projected = sum(len(c) + 1 for f in review.findings if (c := projection_clause(f)))
-    projected += len(projection_total_text(review.projection, short=True)) + 1
-    assert len(summary) - projected < 1100
+    assert (f"• *Problem:* {orders.reason}\n• *Change:* add a partial index on orders (customer_id).\n"
+            "• *Tests:* Production planner: would use it.\n• *Expected saving:* ~20% of database time.\n") in summary
+    assert (f"• *Problem:* {presence.reason}\n• *Change:* add a partial index on CheckoutSessions (ConnectionId).\n"
+            "• *Tests:* Production planner: could not ask.\n• *Expected saving:* not counted: neither the production "
+            "planner nor staging tested the index.\n") in summary
+    assert len(summary) <= SLACK_LIMIT
     for banned in ("!", "fix", "Fix"):
         assert banned not in summary
     detail = render_finding(orders, review)

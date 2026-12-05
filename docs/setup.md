@@ -23,8 +23,9 @@
 ```bash
 uv tool install mirqab      # or: pipx install mirqab
 mirqab init                 # database, Slack, LLM; writes ~/.config/mirqab/config.toml (0600)
-mirqab run --dry-run        # prints the Slack messages and writes mirqab-YYYY-MM-DD.md; sends nothing
+mirqab run --dry-run        # prints the Slack messages, writes mirqab-YYYY-MM-DD.md and .html; sends nothing
 mirqab run                  # collect, analyse, post
+mirqab report review.json   # the HTML report again from a saved `mirqab run --json`, without a database
 mirqab schedule             # prints a crontab and a GitHub Actions workflow
 mirqab status               # what is set up, the snapshot history, and what to do next
 ```
@@ -88,10 +89,12 @@ optional.
    ([Who is "the application"?](how-it-works.md#who-is-the-application)).
 2. **Slack.** Choose `bot` (default), `webhook` or `none`.
    - `bot`: Mirqab prints a link (and opens it unless `--no-browser`) that creates a Slack app named
-     Mirqab from a manifest with one bot scope, `chat:write`. Sign in, pick the workspace, Create,
-     Install to Workspace, then copy the "Bot User OAuth Token" (`xoxb-…`). Mirqab checks the token
-     with `auth.test`, shows the workspace and bot name, and warns when the token is a user token or
-     has more scopes than `chat:write`. Then give a channel id (`C…`; run `/invite @Mirqab` there
+     Mirqab from a manifest with two bot scopes: `chat:write` to post and `files:write` to attach the HTML
+     report. Sign in, pick the workspace, Create, Install to Workspace, then copy the "Bot User OAuth Token"
+     (`xoxb-…`). Mirqab checks the token with `auth.test`, shows the workspace and bot name, and warns when the
+     token is a user token, lacks `files:write`, or has more scopes than these two. An app created before
+     Mirqab attached the report has only `chat:write`: add `files:write` under OAuth & Permissions and
+     reinstall the app, or keep it as it is and get the detail as thread replies. Then give a channel id (`C…`; run `/invite @Mirqab` there
      first) or a member id (`U…`; profile → ⋮ → Copy member ID) for direct messages.
    - `webhook`: Slack app → Incoming Webhooks → Add New Webhook, then paste the URL.
 3. **LLM.** Choose `anthropic` (default), `openai` (any OpenAI-compatible Chat Completions
@@ -136,7 +139,7 @@ precedence and are never written to the file by `init`:
 |---|---|
 | `MIRQAB_POSTGRES_DSN` | direct connection string |
 | `MIRQAB_METABASE_API_KEY` | Metabase API key |
-| `MIRQAB_SLACK_TOKEN` | Slack bot token (`chat:write` scope) |
+| `MIRQAB_SLACK_TOKEN` | Slack bot token (`chat:write` and `files:write` scopes) |
 | `MIRQAB_SLACK_WEBHOOK_URL` | Slack incoming webhook |
 | `MIRQAB_LLM_API_KEY` | LLM API key (Anthropic or OpenAI-compatible) |
 | `MIRQAB_TRIAL_DSN` | staging trial database connection string |
@@ -204,48 +207,83 @@ See [Checking a rewrite](compare.md) for what `mirqab compare` does.
 
 ## Slack
 
-- **Bot token** (`chat:write`): the summary goes to a channel id (`C…`, invite the bot) or a user id
-  (`U…`, a direct message). The thread holds the detail: "Report details" (period, notes, roles,
-  thresholds, staging trial, statements no longer running), one reply per finding, other database users and
-  index clean-up.
+- **Bot token** (`chat:write`, `files:write`): the summary goes to a channel id (`C…`, invite the bot) or a user id
+  (`U…`, a direct message), and the full report goes into its thread as one HTML file
+  (`mirqab-<database>-<date>.html`) to open in a browser. Mirqab uploads the file with Slack's
+  `files.getUploadURLExternal`, sends the bytes to the URL it returns, posts the summary with
+  `chat.postMessage`, and completes the upload into the summary's thread with `files.completeUploadExternal`,
+  using the channel id and `ts` that `chat.postMessage` returned.
+- **Bot token without `files:write`**: the summary is posted as before and the thread holds the detail as
+  messages: "Report details" (period, notes, roles, thresholds, staging trial, statements no longer running), one
+  reply per finding, other database users and index clean-up. `mirqab run` prints one note that the report was not
+  attached and how to add the scope; the exit status stays 0. The same happens, with the reason, if Slack refuses
+  the upload for another reason.
 - **Incoming webhook**: one message; the detail is appended below the summary up to Slack's size
-  limit, followed by the path of the full Markdown report.
+  limit, followed by the path of the full Markdown report. A webhook cannot upload files, and `mirqab run` says so.
 
-The summary has one bold line per finding (label and share of database time) and one sentence that
-names the rule and the measured numbers that triggered it, for example "Filters after a row-by-row
-join: 11,916 blocks per call for 1 row." The Markdown report's Summary uses the same sentence. When a staging
-trial tested the finding, a short clause follows:
+"Posted N Slack message(s)." counts the chat messages; the attached file is reported on its own line.
 
-- "Trial: confirmed, 5,200 → 24 blocks." (or "cost 7,629 → 8.4" when nothing was measured)
-- "Trial: index used, small gain, 5,200 → 3,000 blocks."
-- "Trial: index used, no gain, 900 → 1,200 blocks." (unchanged or rising)
-- "Trial: index used, already cheap on staging, 1 → 2 blocks." (both under 10 blocks, or under 10 cost units)
-- "Trial: staging already has this index."
-- "Trial: index not used." or "Trial: could not test."
+The summary is a list a reader can take in at a glance:
 
-When the production planner was asked with a [hypothetical index](how-it-works.md#hypothetical-indexes), "Planner:
-would use it." or "Planner: would not use it." comes before the trial clause.
+- The first line names the database and the period, for example
+  "*Mirqab review: shop* · 2026-11-08 to 2026-11-22 (14 days)".
+- Bullets for coverage ("7 findings cover 98% of database time."), the expected saving, the first-run note and the
+  statements that stopped running. The saving is "Expected saving if all are applied: ~20% of database time, plus
+  up to 16% from changes Mirqab cannot test.", or, when nothing counts, "No saving can be counted yet: staging did
+  not use the index; see each finding. Up to 16% from changes Mirqab cannot test."
+- One block per finding: a bold title (rank, label, share of database time, and " · new" when it was not among the
+  previous review's findings), then labelled bullets.
+  - **Problem:** the rule and the measured numbers that triggered it, for example "Filters after a row-by-row join:
+    11,916 blocks per call for 1 row." The Markdown report's Summary uses the same sentence.
+  - **Change:** the candidate index in words ("add a partial index on orders (customer_id)."), a code or schema
+    change, extended statistics, "none: the statement waits on locks…" or "none proposed; needs a manual EXPLAIN
+    (ANALYZE, BUFFERS)."
+  - **Tests:** what was tested, in plain words. The
+    [production planner](how-it-works.md#hypothetical-indexes) "would use it", "would not use it" or "could not
+    ask"; [staging](staging-trial.md) "used, and it helps (5,200 → 24 blocks per call)", "used, small gain (…)",
+    "used, no gain (…)", "used, but the statement is already cheap there (…)", "already has this index", "not used"
+    or "could not test" (the numbers are estimated costs when nothing was measured); statistics on staging "they
+    help", "small gain", "no change" or "inconclusive". Left out when nothing was tested.
+  - **Expected saving:** the [production projection](how-it-works.md#production-projection): "~20% of database
+    time" (with "(low confidence)" when the evidence is thin), "up to 8.4% of database time" when only a ceiling is
+    known, "none expected", or, for an index estimate that is [not counted](how-it-works.md#candidate-index),
+    "not counted: staging did not use the index", "…staging measured no gain", "…the row estimate is known to be
+    too low" or "…neither the production planner nor staging tested the index".
+- "Since the last review", when there was one.
+- An **Indexes** block: unused (with their size), duplicates, invalid, foreign keys without an index, and how many
+  drop candidates the production planner found safe to drop.
+- The last line points to the attached report, or to the thread.
 
-Last comes the [production projection](how-it-works.md#production-projection): "Expected ~20% saved." (with
-"(low confidence)" when the evidence is thin), "Expected up to 8.4% saved." when only a ceiling is known (a code or
-schema change, or new statistics), "Not expected to save time.", or, for an index estimate that is
-[not counted](how-it-works.md#candidate-index):
+When the summary would pass Slack's size limit, the last findings lose their Tests bullet, then their Change
+bullet, and then move to the report ("and 2 more findings in the full report.").
 
-- "Not counted: staging did not use the index." (the production planner was not asked)
-- "Not counted: staging measured no gain."
-- "Not counted: the row estimate is known to be too low."
-- "Not counted: neither the production planner nor staging tested the index."
+## The HTML report
 
-The line under the summary's first line gives the total: "Expected if all are applied: ~20%, up to 16% more from
-options Mirqab cannot test.", or, when nothing counts, "No saving can be counted yet: staging did not use the index;
-see each finding. Up to 16% from options Mirqab cannot test." A finding that was not among the previous
-review's ends its bold line with " · new".
+`mirqab run` writes the HTML report next to the Markdown one: `--output r.md` writes `r.md` and `r.html`, and
+`--output r.html` writes the same two files. The page is self-contained: inline styles, no scripts, no fonts or
+images from elsewhere, light and dark following the system setting, tables that scroll sideways on a phone, and a
+print stylesheet for a clean PDF. It has a summary and a table of contents, then one section per finding (what is
+wrong, the numbers, the proposed change with copyable DDL, what the tests showed, the expected saving, the
+statement and its plan), index hygiene as tables (unused, duplicates, invalid, foreign keys without an index, the
+drop candidates the production planner checked, vacuum state), other database users, statements no longer
+running and the report details.
+
+To render it again from a saved review, without a database or Slack:
+
+```bash
+mirqab run --json > review.json          # or keep the JSON a scheduled run printed
+mirqab report review.json                # writes mirqab-<database>-<date>.html
+mirqab report review.json --output r.md  # Markdown instead
+```
+
+A saved review does not keep plan node names, what each candidate index touches, vacuum state or the roles table,
+so a report rendered from one leaves those parts out.
 
 ## What is sent to the LLM
 
 The analysis is deterministic. An LLM is optional: when you choose one, it rewrites the findings in
 plain language from the measurements Mirqab already took. With `none`, nothing leaves your network except the
-Slack message.
+Slack message and the report attached to it.
 
 One request per run, covering at most 8 findings. For each finding: the statement text as PostgreSQL
 stores it (values are already replaced by `$1`, `$2`…), calls, share of time, mean time, rows and

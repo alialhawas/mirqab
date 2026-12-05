@@ -34,7 +34,7 @@ from mirqab.models import (
 )
 from mirqab.pipeline import build_review
 from mirqab.report_markdown import hide_check_text, render_markdown
-from mirqab.report_slack import index_line, render_slack
+from mirqab.report_slack import index_bullets, render_slack
 from mirqab.sources.base import SourceError, UnsafeQueryError, check_read_only
 from mirqab.state import StateStore
 
@@ -152,7 +152,7 @@ def test_not_run_without_hypopg_too_old_turned_off_or_unknown(row, cfg_off, reas
     assert hide_statements(source) == []
     markdown = render_markdown(review)
     assert "Planner without it" not in markdown
-    assert "Production planner:" not in index_line(review)
+    assert not any("Production planner" in line for line in index_bullets(review))
 
 
 # --- session proof through Metabase -----------------------------------------------------------------------------
@@ -387,7 +387,7 @@ def test_markdown_slack_and_json_show_the_hide_check():
             "statements on orders |") in markdown
     assert ("`. Planner without it: safe to drop: SELECT on CheckoutSessions switches to "
             "IX_CheckoutSessions_UserId_ConnectedAt, cost 12.5 → 12.9.") in markdown
-    assert index_line(review).endswith(" Production planner: 1 of 3 drop candidates safe to drop.")
+    assert index_bullets(review)[-1] == "• Production planner check: 1 of 3 drop candidates safe to drop"
     report = render_slack(review)
     hygiene = report.details[-1]
     assert "· planner without it: safe to drop: SELECT on CheckoutSessions switches to" in hygiene

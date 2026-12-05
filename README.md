@@ -17,29 +17,45 @@ and vacuum state. Each review then follows up the previous one's findings: appli
 
 The analysis is deterministic. An LLM is optional and only rewrites the findings in plain language from the
 measurements Mirqab already took ([what is sent](https://github.com/alialhawas/mirqab/blob/dev/docs/setup.md#what-is-sent-to-the-llm)).
-With `none`, nothing leaves your network except the Slack message.
+With `none`, nothing leaves your network except the Slack message and the report attached to it.
 
 ## Example
 
-The Slack summary; each finding's detail follows in the thread.
+The Slack summary. With a bot token, the full report follows in the thread as one HTML file to open in a browser;
+without the `files:write` scope, or with a webhook, each finding's detail follows as messages instead.
 
-> **Mirqab review: shop** · 14 days to 2026-11-22\
-> 7 findings cover 98% of database time.\
-> Expected if all are applied: ~20%, up to 16% more from options Mirqab cannot test.
+> **Mirqab review: shop** · 2026-11-08 to 2026-11-22 (14 days)\
+> • 7 findings cover 98% of database time.\
+> • Expected saving if all are applied: ~20% of database time, plus up to 16% from changes Mirqab cannot test.\
+> • First run: totals since the pg_stat_statements reset.
 >
 > **1. UPDATE on sessions · 46%**\
-> Index scan reads 507 blocks per call to return 1 row. Trial: staging already has this index.\
+> • **Problem:** Index scan reads 507 blocks per call to return 1 row.\
+> • **Change:** add a partial index on sessions (ConnectionId).\
+> • **Tests:** Staging: already has this index.
+>
 > **2. SELECT on orders · 20%**\
-> Scans all ~2.4M rows of orders: 25,000 blocks per call. Trial: confirmed, 5,200 → 24 blocks. Expected ~20% saved.\
-> **3. GetCurrentUser · 8.4%**\
-> Called 900,000 times a day at 0.6 ms each. Expected up to 8.4% saved.\
+> • **Problem:** Scans all ~2.4M rows of orders: 25,000 blocks per call.\
+> • **Change:** add an index on orders (customer_id, status).\
+> • **Tests:** Production planner: would use it; staging: used, and it helps (5,200 → 24 blocks per call).\
+> • **Expected saving:** ~20% of database time.
+>
 > …
 >
 > **Since the last review**\
 > • UPDATE on sessions: index applied, worse: 20 → 36 ms per call; revert suggested.\
-> • +2 more in the thread.
+> • +2 more in the full report.
 >
-> Indexes: 2 unused (350.0 MB) · 1 duplicate · 1 invalid · 1 foreign key without an index.
+> **Indexes**\
+> • Unused: 2 (350.0 MB)\
+> • Duplicates: 1\
+> • Invalid: 1\
+> • Foreign keys without an index: 1\
+> _Full report: the HTML file in this thread; open it in a browser._
+
+The HTML report is one self-contained page (no scripts, no external requests, light and dark, printable to PDF): a
+summary and contents, then each finding with its numbers, statement, plan and trial evidence, copyable DDL and
+expected saving, and index hygiene as tables.
 
 ## Read-only by design
 
@@ -67,8 +83,9 @@ Full detail: [Read-only guarantee](https://github.com/alialhawas/mirqab/blob/dev
 ```bash
 uv tool install mirqab      # or: pipx install mirqab
 mirqab init                 # database, Slack, LLM; writes ~/.config/mirqab/config.toml (0600)
-mirqab run --dry-run        # prints the Slack messages and writes mirqab-YYYY-MM-DD.md; sends nothing
+mirqab run --dry-run        # prints the Slack messages, writes mirqab-YYYY-MM-DD.md and .html; sends nothing
 mirqab run                  # collect, analyse, post
+mirqab report review.json   # the HTML report again from a saved `mirqab run --json`, without a database
 mirqab schedule             # prints a crontab and a GitHub Actions workflow
 mirqab status               # what is set up, the snapshot history, and what to do next
 ```

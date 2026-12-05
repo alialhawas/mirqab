@@ -855,7 +855,7 @@ class Delivery:
     messages: int = 0
     error: str = ""
     report_path: str | None = None
-    attached: str = ""
+    attached: list[str] = field(default_factory=list)
     not_attached: str = ""
 
 

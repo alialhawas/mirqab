@@ -44,6 +44,7 @@ from mirqab.models import (
 )
 from mirqab.pipeline import source_key, take_snapshot
 from mirqab.readonly import ReadOnlyReport
+from mirqab.report_deck import deck_filename, write_deck
 from mirqab.report_html import html_filename, write_html
 from mirqab.report_markdown import write_markdown
 from mirqab.slack import WEBHOOK_NOT_ATTACHED, BotTransport, SlackError, WebhookTransport, check_token, create_app_url
@@ -325,8 +326,8 @@ def run(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Print the Slack messages; send nothing.")] = False,
     period_days: Annotated[int | None, typer.Option("--period-days", min=1, help="Review window in days.")] = None,
     output: Annotated[Path | None, typer.Option(
-        "--output", help="Report path. The Markdown and HTML reports are written side by side with the same name: "
-                         "a .html or .htm path names the HTML report, any other the Markdown report.")] = None,
+        "--output", help="Report path. Its name, without a .md, .html or .htm extension, names three files side "
+                         "by side: <name>.md, <name>-slides.html and <name>-details.html.")] = None,
     no_slack: Annotated[bool, typer.Option("--no-slack", help="Write the reports only.")] = False,
     no_llm: Annotated[bool, typer.Option("--no-llm", help="Use the built-in explanations only.")] = False,
     trial: Annotated[bool | None, typer.Option(
@@ -388,14 +389,15 @@ def _run(dry_run: bool, period_days: int | None, output: Path | None, no_slack: 
             _fail(str(exc), cfg)
     if trial_reason and review.trial is not None:
         review.trial.reason = trial_reason
-    path, html_path = report_paths(output or Path(f"mirqab-{datetime.now(UTC):%Y-%m-%d}.md"))
+    path, slides_path, html_path = report_paths(output or Path(f"mirqab-{datetime.now(UTC):%Y-%m-%d}.md"))
     review.delivery.report_path = str(path)
     write_markdown(review, path)
+    write_deck(review, slides_path)
     write_html(review, html_path)
     if dry_run:
         _print_dry_run(review, cfg, path, say)
     else:
-        say(f"Reports written to {path} and {html_path}")
+        say(f"Reports written to {path}, {slides_path} and {html_path}")
     if not (dry_run or no_slack):
         try:
             sent = api.post_to_slack(review, cfg)
@@ -407,7 +409,7 @@ def _run(dry_run: bool, period_days: int | None, output: Path | None, no_slack: 
             raise typer.Exit(1) from None
         say(f"Posted {sent} Slack message(s).")
         if review.delivery.attached:
-            say(f"Attached the HTML report ({review.delivery.attached}) in the summary's thread.")
+            say(f"Attached {attached_text(review.delivery.attached)} in the summary's thread.")
         elif review.delivery.not_attached:
             err.print(f"[yellow]note:[/yellow] {escape(review.delivery.not_attached)}", soft_wrap=True)
     if json_out:
@@ -415,13 +417,26 @@ def _run(dry_run: bool, period_days: int | None, output: Path | None, no_slack: 
 
 
 HTML_SUFFIXES = (".html", ".htm")
+REPORT_SUFFIXES = (".md", *HTML_SUFFIXES)
 
 
-def report_paths(output: Path) -> tuple[Path, Path]:
-    """The Markdown and HTML report paths for `--output`: the same name with .md and .html."""
-    if output.suffix.lower() in HTML_SUFFIXES:
-        return output.with_suffix(".md"), output
-    return output, output.with_suffix(".html")
+def report_stem(output: Path) -> Path:
+    """`output` without a .md, .html or .htm extension."""
+    return output.with_suffix("") if output.suffix.lower() in REPORT_SUFFIXES else output
+
+
+def report_paths(output: Path) -> tuple[Path, Path, Path]:
+    """The Markdown report, the slides and the full HTML report for `--output`: <name>.md, <name>-slides.html and
+    <name>-details.html."""
+    stem = report_stem(output)
+    return (stem.with_name(stem.name + ".md"), stem.with_name(stem.name + "-slides.html"),
+            stem.with_name(stem.name + "-details.html"))
+
+
+def attached_text(names: list[str]) -> str:
+    if len(names) == 2:
+        return f"the slides ({names[0]}) and the full report ({names[1]})"
+    return fmt.and_(names)
 
 
 def _emit(review: Review, cfg: Config) -> None:
@@ -439,7 +454,8 @@ def _print_dry_run(review: Review, cfg: Config, path: Path, say) -> None:
         summary = report.summary_message(attached=True)
         say(f"----- Slack message 1 of 1 (summary, {len(summary)} chars) -----")
         say(summary)
-        say(f"----- Attached in its thread: {html_filename(review)} -----")
+        say(f"----- Attached in its thread: the slides ({deck_filename(review)}), then the full report "
+            f"({html_filename(review)}) -----")
         fallback = report.thread_messages()
         say(f"----- Without the files:write scope the report is not attached; these {len(fallback)} messages are "
             "posted instead -----")
@@ -454,22 +470,29 @@ def _print_dry_run(review: Review, cfg: Config, path: Path, say) -> None:
 def report(
     review_json: Annotated[Path, typer.Argument(help="A review saved with `mirqab run --json > review.json`.")],
     output: Annotated[Path | None, typer.Option(
-        "--output", help="Where to write the report: .md for Markdown, .html or .htm for HTML. Default: "
-                         "mirqab-<database>-<date>.html.")] = None,
+        "--output", help="A .md path writes the Markdown report there. Any other path names the slides and the full "
+                         "HTML report: <name>-slides.html and <name>-details.html, without a .html or .htm "
+                         "extension. Default: mirqab-<database>-<date>-slides.html and -details.html.")] = None,
 ) -> None:
-    """Render the HTML or Markdown report from a saved review, without a database or Slack."""
+    """Render the slides and the full HTML report, or the Markdown report, from a saved review, without a database
+    or Slack."""
     try:
         review = api.load_review(review_json)
     except OSError as exc:
         _fail(f"could not read {review_json}: {exc.strerror or exc}")
     except export.ReviewDocumentError as exc:
         _fail(str(exc))
-    path = output or Path(html_filename(review))
-    if path.suffix.lower() in HTML_SUFFIXES:
-        write_html(review, path)
+    if output is not None and output.suffix.lower() == ".md":
+        write_markdown(review, output)
+        typer.echo(f"Report written to {output}")
+        return
+    if output is None:
+        slides_path, html_path = Path(deck_filename(review)), Path(html_filename(review))
     else:
-        write_markdown(review, path)
-    typer.echo(f"Report written to {path}")
+        _, slides_path, html_path = report_paths(output)
+    write_deck(review, slides_path)
+    write_html(review, html_path)
+    typer.echo(f"Reports written to {slides_path} and {html_path}")
 
 
 @app.command()
@@ -650,7 +673,8 @@ jobs:
           name: mirqab-report
           path: |
             mirqab-report.md
-            mirqab-report.html
+            mirqab-report-slides.html
+            mirqab-report-details.html
           if-no-files-found: ignore
 
 # --- .github/mirqab.toml (commit this; secrets come from repository secrets) ---""")

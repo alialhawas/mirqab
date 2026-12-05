@@ -61,8 +61,8 @@ def test_statement_with_unchanged_calls_is_not_ranked_and_is_listed(tmp_path):
 
     report = render_slack(review)
     summary, details = report.summary, report.details[0]
-    assert "\nNot ranked: 1 statement that stopped running since the last reading.\nIndexes: " in summary
-    assert summary.index("Not ranked") > summary.index(f"*{len(review.findings)}. ")
+    assert "\n• Not ranked: 1 statement that stopped running since the last reading.\n" in summary
+    assert summary.index("Not ranked") < summary.index("*1. ")
     assert "No longer running" not in summary and "SELECT on orders" not in summary
     assert details.endswith(
         "*No longer running*\n1 statement had no calls since the previous reading (2026-11-22 06:00 UTC), "

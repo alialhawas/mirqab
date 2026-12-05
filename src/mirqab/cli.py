@@ -44,9 +44,9 @@ from mirqab.models import (
 )
 from mirqab.pipeline import source_key, take_snapshot
 from mirqab.readonly import ReadOnlyReport
+from mirqab.report_html import html_filename, write_html
 from mirqab.report_markdown import write_markdown
-from mirqab.report_slack import SlackReport
-from mirqab.slack import BotTransport, SlackError, WebhookTransport, check_token, create_app_url
+from mirqab.slack import WEBHOOK_NOT_ATTACHED, BotTransport, SlackError, WebhookTransport, check_token, create_app_url
 from mirqab.sources import make_source, source_name
 from mirqab.sources.base import Source, SourceError
 from mirqab.sources.postgres import build_dsn
@@ -324,8 +324,10 @@ def snapshot(config: ConfigOpt = None, state: StateOpt = None) -> None:
 def run(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Print the Slack messages; send nothing.")] = False,
     period_days: Annotated[int | None, typer.Option("--period-days", min=1, help="Review window in days.")] = None,
-    output: Annotated[Path | None, typer.Option("--output", help="Markdown report path.")] = None,
-    no_slack: Annotated[bool, typer.Option("--no-slack", help="Write the report only.")] = False,
+    output: Annotated[Path | None, typer.Option(
+        "--output", help="Report path. The Markdown and HTML reports are written side by side with the same name: "
+                         "a .html or .htm path names the HTML report, any other the Markdown report.")] = None,
+    no_slack: Annotated[bool, typer.Option("--no-slack", help="Write the reports only.")] = False,
     no_llm: Annotated[bool, typer.Option("--no-llm", help="Use the built-in explanations only.")] = False,
     trial: Annotated[bool | None, typer.Option(
         "--trial/--no-trial", help="Test candidate indexes on the staging trial database. Default: on when it is "
@@ -339,7 +341,7 @@ def run(
     config: ConfigOpt = None,
     state: StateOpt = None,
 ) -> None:
-    """Collect statistics, analyse them, write the Markdown report and post to Slack."""
+    """Collect statistics, analyse them, write the Markdown and HTML reports and post to Slack."""
     try:
         _run(dry_run, period_days, output, no_slack, no_llm, trial, json_out, config, state,
              False if no_hypothetical else None)
@@ -386,13 +388,14 @@ def _run(dry_run: bool, period_days: int | None, output: Path | None, no_slack: 
             _fail(str(exc), cfg)
     if trial_reason and review.trial is not None:
         review.trial.reason = trial_reason
-    path = output or Path(f"mirqab-{datetime.now(UTC):%Y-%m-%d}.md")
+    path, html_path = report_paths(output or Path(f"mirqab-{datetime.now(UTC):%Y-%m-%d}.md"))
     review.delivery.report_path = str(path)
     write_markdown(review, path)
+    write_html(review, html_path)
     if dry_run:
-        _print_dry_run(api.render_slack(review), cfg, path, say)
+        _print_dry_run(review, cfg, path, say)
     else:
-        say(f"Report written to {path}")
+        say(f"Reports written to {path} and {html_path}")
     if not (dry_run or no_slack):
         try:
             sent = api.post_to_slack(review, cfg)
@@ -403,27 +406,70 @@ def _run(dry_run: bool, period_days: int | None, output: Path | None, no_slack: 
             err.print(f"[red]error:[/red] {escape(review.delivery.error)}", soft_wrap=True)
             raise typer.Exit(1) from None
         say(f"Posted {sent} Slack message(s).")
+        if review.delivery.attached:
+            say(f"Attached the HTML report ({review.delivery.attached}) in the summary's thread.")
+        elif review.delivery.not_attached:
+            err.print(f"[yellow]note:[/yellow] {escape(review.delivery.not_attached)}", soft_wrap=True)
     if json_out:
         _emit(review, cfg)
+
+
+HTML_SUFFIXES = (".html", ".htm")
+
+
+def report_paths(output: Path) -> tuple[Path, Path]:
+    """The Markdown and HTML report paths for `--output`: the same name with .md and .html."""
+    if output.suffix.lower() in HTML_SUFFIXES:
+        return output.with_suffix(".md"), output
+    return output, output.with_suffix(".html")
 
 
 def _emit(review: Review, cfg: Config) -> None:
     typer.echo(redact(export.dumps(api.review_to_dict(review)), cfg.secrets()))
 
 
-def _print_dry_run(report: SlackReport, cfg: Config, path: Path, say) -> None:
+def _print_dry_run(review: Review, cfg: Config, path: Path, say) -> None:
+    report = api.render_slack(review)
     if cfg.slack_method == "webhook":
-        messages = [report.webhook_message(str(path))]
-    else:
-        messages = report.thread_messages()
-    for i, text in enumerate(messages):
-        if cfg.slack_method == "webhook":
-            label = "webhook: summary, then detail"
-        else:
-            label = "summary" if i == 0 else f"thread reply {i}, detail"
-        say(f"----- Slack message {i + 1} of {len(messages)} ({label}, {len(text)} chars) -----")
+        text = report.webhook_message(str(path))
+        say(f"----- Slack message 1 of 1 (webhook: summary, then detail, {len(text)} chars) -----")
         say(text)
+        say(f"----- {WEBHOOK_NOT_ATTACHED} -----")
+    else:
+        summary = report.summary_message(attached=True)
+        say(f"----- Slack message 1 of 1 (summary, {len(summary)} chars) -----")
+        say(summary)
+        say(f"----- Attached in its thread: {html_filename(review)} -----")
+        fallback = report.thread_messages()
+        say(f"----- Without the files:write scope the report is not attached; these {len(fallback)} messages are "
+            "posted instead -----")
+        for i, text in enumerate(fallback):
+            label = "summary" if i == 0 else f"thread reply {i}, detail"
+            say(f"----- Slack message {i + 1} of {len(fallback)} ({label}, {len(text)} chars) -----")
+            say(text)
     say(f"----- end of dry run; nothing was sent. Report: {path} -----")
+
+
+@app.command()
+def report(
+    review_json: Annotated[Path, typer.Argument(help="A review saved with `mirqab run --json > review.json`.")],
+    output: Annotated[Path | None, typer.Option(
+        "--output", help="Where to write the report: .md for Markdown, .html or .htm for HTML. Default: "
+                         "mirqab-<database>-<date>.html.")] = None,
+) -> None:
+    """Render the HTML or Markdown report from a saved review, without a database or Slack."""
+    try:
+        review = api.load_review(review_json)
+    except OSError as exc:
+        _fail(f"could not read {review_json}: {exc.strerror or exc}")
+    except export.ReviewDocumentError as exc:
+        _fail(str(exc))
+    path = output or Path(html_filename(review))
+    if path.suffix.lower() in HTML_SUFFIXES:
+        write_html(review, path)
+    else:
+        write_markdown(review, path)
+    typer.echo(f"Report written to {path}")
 
 
 @app.command()
@@ -602,7 +648,9 @@ jobs:
         if: always()
         with:
           name: mirqab-report
-          path: mirqab-report.md
+          path: |
+            mirqab-report.md
+            mirqab-report.html
           if-no-files-found: ignore
 
 # --- .github/mirqab.toml (commit this; secrets come from repository secrets) ---""")
@@ -621,10 +669,11 @@ administrator (replace the database, schema and password):"""
 
 SLACK_WEBHOOK_HOWTO = """Create an incoming webhook: open your Slack app at https://api.slack.com/apps →
 Incoming Webhooks → turn them on → Add New Webhook → pick the channel → copy the webhook URL.
-A webhook posts one message per review; details that do not fit are left in the Markdown report."""
+A webhook posts one message per review and cannot attach the HTML report; details that do not fit are left in the
+Markdown report."""
 
 SLACK_BOT_STEPS = """1. Sign in and pick the workspace.
-2. Check the summary (one bot scope: chat:write) and click Create.
+2. Check the summary (two bot scopes: chat:write to post, files:write to attach the HTML report) and click Create.
 3. Click Install to Workspace and allow it.
 4. Open OAuth & Permissions and copy the "Bot User OAuth Token" (it starts with xoxb-)."""
 
@@ -935,7 +984,8 @@ def _print_trial_check(dsn: str, cfg: Config) -> trial_mod.TrialCheck:
 
 def _slack_app_guide(no_browser: bool) -> None:
     url = create_app_url()
-    console.print("Create a Slack app for Mirqab from this link. It is prefilled with one bot scope, chat:write:")
+    console.print("Create a Slack app for Mirqab from this link. It is prefilled with two bot scopes, chat:write and "
+                  "files:write:")
     console.print(url, soft_wrap=True, markup=False)
     if not no_browser:
         try:

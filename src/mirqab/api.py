@@ -21,14 +21,18 @@ from mirqab import trial as trial_mod
 from mirqab.compare_report import comparison_to_dict as _comparison_to_dict
 from mirqab.compare_report import render_comparison as _render_comparison
 from mirqab.config import Config, ConfigError, default_state_path, redact
+from mirqab.export import load_review as _load_review
 from mirqab.export import review_to_dict as _review_to_dict
 from mirqab.models import Comparison, Review, TrialSummary
 from mirqab.pipeline import build_review
 from mirqab.readonly import ReadOnlyReport
+from mirqab.report_html import html_filename
+from mirqab.report_html import render_html as _render_html
+from mirqab.report_html import write_html as _write_html
 from mirqab.report_markdown import render_markdown as _render_markdown
 from mirqab.report_slack import SlackReport
 from mirqab.report_slack import render_slack as _render_slack
-from mirqab.slack import BotTransport, WebhookTransport
+from mirqab.slack import Attachment, BotTransport, WebhookTransport
 from mirqab.sources import make_source
 from mirqab.sources.base import Source, SourceError
 from mirqab.state import StateStore
@@ -120,30 +124,54 @@ def _run_trials(review: Review, cfg: Config, source: Source, requested: bool | N
 
 
 def post_to_slack(review: Review, config: Config) -> int:
-    """Post the review to the configured Slack bot or webhook and return the number of messages sent. A webhook
-    message names `review.delivery.report_path` when it is set."""
+    """Post the review to the configured Slack bot or webhook and return the number of messages sent.
+
+    The bot posts the summary and uploads the HTML report into its thread (this needs the files:write scope). When
+    the upload is refused it posts the details as thread replies instead. A webhook posts one message, which names
+    `review.delivery.report_path` when it is set. `review.delivery.attached` is the attached file's name, and
+    `review.delivery.not_attached` says why the report was not attached."""
     if not config.slack_configured():
         raise ConfigError("Slack is not configured: run `mirqab init`, or set MIRQAB_SLACK_TOKEN and a channel")
     report = _render_slack(review)
     if config.slack_method == "bot":
+        attachment = Attachment(html_filename(review), _render_html(review).encode(),
+                                f"Mirqab review: {review.database}")
         bot = BotTransport(config.slack_token, config.slack_channel)
         try:
-            sent = bot.send_report(report)
+            result = bot.send_report(report, attachment)
         finally:
             bot.close()
     else:
         hook = WebhookTransport(config.slack_webhook_url)
         try:
-            sent = hook.send_report(report, review.delivery.report_path)
+            result = hook.send_report(report, review.delivery.report_path)
         finally:
             hook.close()
-    review.delivery.posted, review.delivery.messages = True, sent
-    return sent
+    review.delivery.posted, review.delivery.messages = True, result.messages
+    review.delivery.attached, review.delivery.not_attached = result.attached, result.note
+    return result.messages
 
 
 def render_markdown(review: Review) -> str:
     """The full Markdown report."""
     return _render_markdown(review)
+
+
+def render_html(review: Review) -> str:
+    """The full report as one self-contained HTML page: inline styles, no scripts, no external requests."""
+    return _render_html(review)
+
+
+def write_html(review: Review, path: str | Path) -> Path:
+    """Write `render_html(review)` to `path` and return it."""
+    return _write_html(review, Path(path))
+
+
+def load_review(path: str | Path) -> Review:
+    """Read a review saved by `mirqab run --json` (docs/review.schema.json), to render it again without a database.
+    A saved review has no plan node names, consequences, vacuum details or role table, so those parts are left out.
+    Raises mirqab.ReviewDocumentError when the file is not a saved review."""
+    return _load_review(Path(path))
 
 
 def render_slack(review: Review) -> SlackReport:

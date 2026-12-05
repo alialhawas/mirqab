@@ -2,7 +2,7 @@ import json
 
 import httpx
 import pytest
-from fakes import FakeTrialDatabase, demo_source, readonly_row
+from fakes import FakeSlack, FakeTrialDatabase, demo_source, readonly_row
 
 import mirqab
 from mirqab import api
@@ -34,7 +34,8 @@ def cfg(**kw) -> Config:
 def test_public_api_is_exported():
     assert mirqab.__version__ == "0.6.1"
     for name in ("load_config", "run_review", "post_to_slack", "render_markdown", "render_slack", "review_to_dict",
-                 "ReadOnlyError", "Config", "Review", "SlackReport"):
+                 "render_html", "write_html", "load_review", "ReadOnlyError", "ReviewDocumentError", "Config", "Review",
+                 "SlackReport"):
         assert name in mirqab.__all__ and getattr(mirqab, name) is not None
     assert mirqab.run_review is api.run_review
 
@@ -106,24 +107,43 @@ def test_post_to_slack_bot_and_webhook(source, tmp_path, monkeypatch):
     review = mirqab.run_review(cfg(), state_path=tmp_path / "s.db")
     with pytest.raises(mirqab.ConfigError):
         mirqab.post_to_slack(review, cfg())
-    posted = []
-
-    def bot_handler(request):
-        posted.append(json.loads(request.content))
-        return httpx.Response(200, json={"ok": True, "ts": "1.1"})
-
+    slack = FakeSlack()
     monkeypatch.setattr(api, "BotTransport", lambda token, channel: BotTransport(
-        token, channel, transport=httpx.MockTransport(bot_handler)))
+        token, channel, transport=slack.transport))
     sent = mirqab.post_to_slack(review, cfg(slack_method="bot", slack_token="xoxb-1", slack_channel="C1"))
-    assert sent == len(posted) == len(mirqab.render_slack(review).thread_messages())
+    assert sent == len(slack.messages) == 1
+    assert slack.messages[0]["text"] == mirqab.render_slack(review).summary_message(attached=True)
+    assert slack.uploaded == [mirqab.render_html(review).encode()]
+    assert slack.upload_requests[0]["filename"] == "mirqab-shop-2026-11-22.html"
     assert review.delivery.posted and review.delivery.messages == sent
+    assert review.delivery.attached == "mirqab-shop-2026-11-22.html" and review.delivery.not_attached == ""
+    slack = FakeSlack(scopes=("chat:write",))
+    sent = mirqab.post_to_slack(review, cfg(slack_method="bot", slack_token="xoxb-1", slack_channel="C1"))
+    assert sent == len(slack.messages) == len(mirqab.render_slack(review).thread_messages())
+    assert review.delivery.attached == "" and "files:write" in review.delivery.not_attached
     hooks = []
     monkeypatch.setattr(api, "WebhookTransport", lambda url: WebhookTransport(
         url, transport=httpx.MockTransport(lambda r: hooks.append(json.loads(r.content)) or httpx.Response(200))))
     review.delivery.report_path = "/reports/shop.md"
     assert mirqab.post_to_slack(review, cfg(slack_method="webhook", slack_webhook_url="https://hooks.example/x")) == 1
     assert hooks[0]["text"].endswith("_Full report: /reports/shop.md_")
+    assert review.delivery.attached == "" and "webhook cannot upload files" in review.delivery.not_attached
     with pytest.raises(mirqab.SlackError):
         monkeypatch.setattr(api, "WebhookTransport", lambda url: WebhookTransport(
             url, transport=httpx.MockTransport(lambda r: httpx.Response(404, text="no_service"))))
         mirqab.post_to_slack(review, cfg(slack_method="webhook", slack_webhook_url="https://hooks.example/x"))
+
+
+def test_html_report_and_a_saved_review(source, tmp_path):
+    review = mirqab.run_review(cfg(), state_path=tmp_path / "s.db")
+    page = mirqab.render_html(review)
+    assert page.startswith("<!doctype html>") and "Mirqab review: shop" in page
+    assert mirqab.write_html(review, tmp_path / "out" / "r.html").read_text(encoding="utf-8") == page
+    saved = tmp_path / "review.json"
+    saved.write_text(json.dumps(mirqab.review_to_dict(review)))
+    loaded = mirqab.load_review(str(saved))
+    assert [f.label for f in loaded.findings] == [f.label for f in review.findings]
+    assert mirqab.review_to_dict(loaded)["findings"] == mirqab.review_to_dict(review)["findings"]
+    saved.write_text('{"schema": 1, "error": "could not connect"}')
+    with pytest.raises(mirqab.ReviewDocumentError):
+        mirqab.load_review(saved)

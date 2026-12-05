@@ -57,13 +57,11 @@ from mirqab.report_markdown import (
     followup_bullets,
     followup_intro,
     followup_sentence,
-    projection_clause,
-    projection_total_text,
     render_markdown,
     reset_note,
     result_text,
 )
-from mirqab.report_slack import MORE_IN_THREAD, SLACK_LIMIT, SUMMARY_TARGET, render_slack
+from mirqab.report_slack import MORE_IN_THREAD, SLACK_LIMIT, render_slack
 from mirqab.sources import source_name
 from mirqab.state import SCHEMA, StateStore, pick_previous_review
 
@@ -526,12 +524,9 @@ def test_slack_summary_block_is_short_and_ordered(history):
     assert block[-1] == f"• +{len(history.followups) - len(block) + 1}{MORE_IN_THREAD}"
     suggestion = H.slack_suggestion(history.hypopg)
     assert suggestion in summary.splitlines()
-    projected = ["\n" + projection_total_text(history.projection, short=True)]
-    projected += [" " + clause for f in history.findings if (clause := projection_clause(f))]
-    assert all(p in summary for p in projected)
-    assert len(summary) - len(suggestion) - 1 - sum(map(len, projected)) <= SUMMARY_TARGET + 100
+    assert len(summary) <= SLACK_LIMIT and summary.count("• *Problem:* ") == len(history.findings)
     assert summary.index("*Since the last review*") > summary.index("*7. ")
-    assert summary.index("*Since the last review*") < summary.index("Indexes:")
+    assert summary.index("*Since the last review*") < summary.index("*Indexes*")
     for banned in ("fix", "Fix", "!", "DROP INDEX", "https://"):
         assert banned not in summary
 
@@ -708,7 +703,7 @@ def test_the_report_prints_utc_for_a_server_clock_ahead_of_utc():
     assert "- Previous review: finding 1 on 2026-11-06, queryid 101" in markdown
     assert reset_note(review).startswith("The statement statistics (pg_stat_statements) were reset on 2026-11-07 "
                                          "22:30 UTC")
-    assert render_slack(review).summary.startswith("*Mirqab review: shop* · 14 days to 2026-11-21")
+    assert render_slack(review).summary.startswith("*Mirqab review: shop* · 2026-11-07 to 2026-11-21 (14 days)")
     assert llm.evidence(review)["period"]["start"] == "2026-11-07"
 
 

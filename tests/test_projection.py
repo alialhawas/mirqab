@@ -470,14 +470,15 @@ def test_markdown_and_slack_show_the_projection(reviews):
     assert markdown.index(line) > markdown.index("Tested on") and "Expected ~20% saved." in markdown
     assert f"*Expected on production:* {projection_sentence(orders.index_projection)}" in render_finding(orders, full)
     summary = render_slack(full).summary_message()
-    assert summary.splitlines()[2] == projection_total_text(full.projection, short=True)
+    assert summary.splitlines()[2] == ("• Expected saving if all are applied: ~20% of database time, plus up to 16% "
+                                       "from changes Mirqab cannot test.")
     stats_md = render_markdown(stats)
     assert "With these statistics the production planner would estimate ~19 rows instead of 2." in stats_md
     assert "Mirqab cannot apply or test a code change." in stats_md
     assert "2. **SELECT on WhatsAppMessages**" in stats_md
     assert "Not counted: staging did not use the index. Expected up to 33% saved." in stats_md
     assert "Expected on production: not counted. If production used it: ~33% of database time" in stats_md
-    assert "Not counted: staging did not use the index." in render_slack(stats).summary_message()
+    assert "• *Expected saving:* not counted: staging did not use the index" in render_slack(stats).summary_message()
     assert stats.projection.share_saved_pct == 0 and stats.projection.estimated == 0
 
 

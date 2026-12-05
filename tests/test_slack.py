@@ -5,9 +5,10 @@ import httpx
 import pytest
 from fakes import demo_source
 
+from mirqab import fmt
 from mirqab.config import Config
 from mirqab.pipeline import build_review
-from mirqab.report_markdown import projection_clause, projection_total_text, render_markdown
+from mirqab.report_markdown import render_markdown
 from mirqab.report_slack import SLACK_LIMIT, SlackReport, esc, render_slack, split_message
 from mirqab.slack import BotTransport, SlackError, WebhookTransport
 from mirqab.state import StateStore
@@ -40,33 +41,60 @@ def test_summary_is_short_and_numbered(review):
     report = render_slack(review)
     summary = report.summary_message()
     lines = summary.splitlines()
-    assert lines[0] == "*Mirqab review: shop* · 14 days to 2026-11-22"
-    assert lines[1] == (f"{len(review.findings)} findings cover 98% of database time. "
-                        "First run: totals since the pg_stat_statements reset.")
-    assert lines[2] == projection_total_text(review.projection, short=True)
-    assert lines[2] == ("No saving can be counted yet: neither the production planner nor staging tested the index; "
-                        "see each finding. Up to 23% from options Mirqab cannot test.")
+    assert lines[:4] == [
+        "*Mirqab review: shop* · 2026-11-08 to 2026-11-22 (14 days)",
+        f"• {len(review.findings)} findings cover 98% of database time.",
+        "• No saving can be counted yet: neither the production planner nor staging tested the index; see each "
+        "finding. Up to 23% from changes Mirqab cannot test.",
+        "• First run: totals since the pg_stat_statements reset."]
     numbered = [i for i, line in enumerate(lines) if re.match(r"\*\d+\. ", line)]
     assert len(numbered) == len(review.findings)
-    assert numbered == list(range(4, 4 + 2 * len(review.findings), 2))
-    clauses = []
     for i, f in zip(numbered, review.findings, strict=True):
         assert re.fullmatch(r"\*\d+\. .+ · \d[\d.]*%\*", lines[i])
-        clause = projection_clause(f)
-        assert lines[i + 1] == " ".join(filter(None, [f.reason, clause]))
-        assert lines[i + 1][0].isupper() and lines[i + 1].endswith(".")
-        clauses.append(clause)
-    assert "*1. UPDATE on UserPresenceSessions · 46%*\nIndex scan reads 507 blocks per call to return 1 row." in summary
-    assert lines[-3:] == ["Indexes: 2 unused (350.0 MB) · 1 duplicate · 1 invalid · 1 foreign key without an index.",
+        assert lines[i + 1] == f"• *Problem:* {esc(f.reason)}"
+        assert lines[i - 1] == ""
+    assert ("*1. UPDATE on UserPresenceSessions · 46%*\n"
+            "• *Problem:* Index scan reads 507 blocks per call to return 1 row.\n"
+            "• *Change:* add a partial index on UserPresenceSessions (ConnectionId).\n"
+            "• *Expected saving:* not counted: neither the production planner nor staging tested the index.\n\n"
+            ) in summary
+    assert ("*3. GetCurrentUser · 8.4%*\n• *Problem:* Called 900,000 times a day at 0.6 ms each.\n"
+            "• *Change:* code or schema change. Reduce the number of calls: cache the result, poll less often, or "
+            "batch.\n• *Expected saving:* up to 8.4% of database time.") in summary
+    assert "• *Change:* none: the statement waits on locks, and an index will not help." in summary
+    assert "• *Change:* none proposed; needs a manual EXPLAIN (ANALYZE, BUFFERS)." in summary
+    assert lines[-8:] == ["*Indexes*", "• Unused: 2 (350.0 MB)", "• Duplicates: 1", "• Invalid: 1",
+                          "• Foreign keys without an index: 1", "",
                           "Suggested: install hypopg so the next review can check candidate and drop-candidate "
                           "indexes with the production planner. Details in the thread.",
                           "_Full detail in the thread._"]
-    projected = len(lines[2]) + 1 + sum(len(c) + 1 for c in clauses if c)
-    assert len(summary) - len(lines[-2]) - 1 - projected < 1000
+    assert len(summary) <= SLACK_LIMIT
     for banned in ("!", "fix", "Fix", "|", "#", "\n "):
         assert banned not in summary
     assert report.thread_messages()[0] == summary
     assert report.details[0].startswith("*Report details*\n")
+
+
+def test_summary_keeps_every_fact_of_each_finding(review):
+    from mirqab.report_slack import saving_text
+
+    summary = render_slack(review).summary
+    assert summary.count("• *Problem:* ") == len(review.findings)
+    for f in review.findings:
+        assert f"{f.rank}. " in summary and f"{fmt.pct(f.share_pct)}*" in summary
+        assert esc(f.reason) in summary
+        if saving := saving_text(f):
+            assert f"• *Expected saving:* {saving}" in summary
+
+
+def test_attached_summary_points_to_the_file_not_the_thread(review):
+    from mirqab.report_slack import ATTACHED_POINTER
+
+    report = render_slack(review)
+    attached = report.summary_message(attached=True)
+    assert attached.endswith("\n" + ATTACHED_POINTER)
+    assert "in the thread" not in attached and "Details in the full report." in attached
+    assert len(attached) <= SLACK_LIMIT
 
 
 def test_split_long_message_keeps_code_blocks_closed():
@@ -115,11 +143,88 @@ def test_bot_transport_posts_summary_then_thread_replies():
 
     bot = BotTransport(TOKEN, "U024BE7LH", transport=httpx.MockTransport(handler))
     sent = bot.send_report(SlackReport("summary", ["one", "two"]))
-    assert sent == 3
+    assert sent.messages == 3 and not sent.attached and not sent.note
     assert [p["text"] for p in posted] == ["summary\n_Full detail in the thread._", "one", "two"]
     assert "thread_ts" not in posted[0]
     assert all(p["thread_ts"] == "1700000000.000100" for p in posted[1:])
     assert all(p["channel"] == "U024BE7LH" for p in posted)
+
+
+REPORT = SlackReport("summary", ["*Report details*\none", "*Finding 1 of 1*\ntwo"])
+
+
+def html_attachment():
+    from mirqab.slack import Attachment
+
+    return Attachment("mirqab-shop-2026-11-22.html", b"<!doctype html><title>r</title>", "Mirqab review: shop")
+
+
+def test_bot_uploads_the_report_into_the_summary_thread_instead_of_replies():
+    from fakes import UPLOAD_URL, FakeSlack
+
+    slack = FakeSlack()
+    bot = BotTransport(TOKEN, "C0123ABCD", transport=slack.transport)
+    result = bot.send_report(REPORT, html_attachment())
+    assert result.messages == 1 and result.attached == "mirqab-shop-2026-11-22.html" and result.note == ""
+    assert slack.calls == ["files.getUploadURLExternal", "upload", "chat.postMessage", "files.completeUploadExternal"]
+    assert slack.upload_requests == [{"filename": "mirqab-shop-2026-11-22.html", "length": "31"}]
+    assert slack.uploaded == [b"<!doctype html><title>r</title>"]
+    assert [m["text"] for m in slack.messages] == [REPORT.summary_message(attached=True)]
+    assert slack.messages[0]["text"].endswith("_Full report: the HTML file in this thread; open it in a browser._")
+    assert "thread_ts" not in slack.messages[0]
+    assert slack.completed == [{"files": [{"id": "F0123ABCD", "title": "Mirqab review: shop"}],
+                                "channel_id": "C0123ABCD", "thread_ts": "1700000000.000001"}]
+    assert UPLOAD_URL not in result.note
+
+
+def test_upload_shares_into_the_channel_id_slack_returns_for_a_user_id():
+    from fakes import FakeSlack
+
+    slack = FakeSlack(channel_id="D0123ABCD")
+    bot = BotTransport(TOKEN, "U024BE7LH", transport=slack.transport)
+    bot.send_report(REPORT, html_attachment())
+    assert slack.messages[0]["channel"] == "U024BE7LH"
+    assert slack.completed[0]["channel_id"] == "D0123ABCD"
+
+
+def test_without_files_write_the_bot_posts_the_thread_replies_and_says_how_to_attach():
+    from fakes import FakeSlack
+
+    slack = FakeSlack(scopes=("chat:write",))
+    bot = BotTransport(TOKEN, "C0123ABCD", transport=slack.transport)
+    result = bot.send_report(REPORT, html_attachment())
+    assert slack.calls == ["files.getUploadURLExternal"] + ["chat.postMessage"] * 3
+    assert [m["text"] for m in slack.messages] == REPORT.thread_messages()
+    assert all(m["thread_ts"] == "1700000000.000001" for m in slack.messages[1:])
+    assert result.messages == 3 and result.attached == ""
+    assert result.note == ("The HTML report was not attached: the bot token lacks the files:write scope, so the "
+                           "details were posted as thread replies. To attach it, add the files:write bot scope under "
+                           "OAuth & Permissions in the Slack app, then reinstall the app to the workspace.")
+    assert TOKEN not in result.note
+
+
+def test_a_refused_share_still_delivers_the_details_in_the_thread():
+    from fakes import FakeSlack
+
+    slack = FakeSlack(complete_error="not_in_channel")
+    bot = BotTransport(TOKEN, "C0123ABCD", transport=slack.transport)
+    result = bot.send_report(REPORT, html_attachment())
+    texts = [m["text"] for m in slack.messages]
+    assert texts[0] == REPORT.summary_message(attached=True)
+    assert texts[1].startswith("_The full report could not be attached (Slack refused the file upload: "
+                               "not_in_channel")
+    assert texts[2:] == REPORT.detail_messages()
+    assert result.messages == len(texts) == 4 and result.attached == ""
+    assert "not_in_channel" in result.note
+
+
+def test_a_missing_chat_write_scope_names_the_scope_slack_asked_for():
+    bot = BotTransport(TOKEN, "C1", transport=httpx.MockTransport(lambda r: httpx.Response(
+        200, json={"ok": False, "error": "missing_scope", "needed": "chat:write"})))
+    with pytest.raises(SlackError) as exc:
+        bot.post("hi")
+    assert str(exc.value) == "Slack refused the message: missing_scope (the bot token needs the chat:write scope)"
+    assert exc.value.code == "missing_scope"
 
 
 def test_bot_transport_error_has_hint_and_no_token():
@@ -139,7 +244,9 @@ def test_webhook_transport_single_post():
         return httpx.Response(200, text="ok")
 
     hook = WebhookTransport(WEBHOOK, transport=httpx.MockTransport(handler))
-    assert hook.send_report(SlackReport("summary", ["detail"]), "r.md") == 1
+    result = hook.send_report(SlackReport("summary", ["detail"]), "r.md")
+    assert result.messages == 1 and not result.attached
+    assert result.note.startswith("The HTML report was not attached: an incoming webhook cannot upload files.")
     assert len(posted) == 1
     assert posted[0][0] == WEBHOOK
     assert posted[0][1]["text"] == "summary\n_Full detail below._\n\ndetail\n\n_Full report: r.md_"
@@ -183,7 +290,8 @@ def test_join_then_filter_renders_without_a_suggested_index():
             "row-by-row join: 11,757 blocks per call for 18 rows.") in markdown
     report = render_slack(review)
     assert ("*1. SELECT on ConversationEvents, Conversations · 40%*\n"
-            "Filters after a row-by-row join: 11,757 blocks per call for 18 rows.") in report.summary
+            "• *Problem:* Filters after a row-by-row join: 11,757 blocks per call for 18 rows.\n"
+            "• *Change:* none proposed; needs a manual EXPLAIN (ANALYZE, BUFFERS).") in report.summary
     detail = report.details[1]
     assert detail.startswith("*Finding 1 of 1 · SELECT on ConversationEvents, Conversations*\n"
                              "> *Joins row by row, filters after the join*\n")
@@ -193,7 +301,7 @@ def test_join_then_filter_renders_without_a_suggested_index():
     assert detail.endswith("```\n_Plan: placeholder plan_")
 
 
-def test_create_app_link_has_only_chat_write():
+def test_create_app_link_has_chat_write_and_files_write():
     from urllib.parse import parse_qs, urlparse
 
     from mirqab.slack import app_manifest, create_app_url
@@ -205,12 +313,12 @@ def test_create_app_link_has_only_chat_write():
     assert manifest == app_manifest()
     assert manifest["display_information"]["name"] == "Mirqab"
     assert manifest["features"]["bot_user"]["display_name"] == "Mirqab"
-    assert manifest["oauth_config"]["scopes"] == {"bot": ["chat:write"]}
+    assert manifest["oauth_config"]["scopes"] == {"bot": ["chat:write", "files:write"]}
     assert manifest["settings"]["socket_mode_enabled"] is False
     assert " " not in url and "{" not in url
 
 
-def auth_test_transport(body, scopes="chat:write"):
+def auth_test_transport(body, scopes="chat:write,files:write"):
     def handler(request):
         assert request.url.path == "/api/auth.test"
         assert request.headers["Authorization"] == f"Bearer {TOKEN}"
@@ -223,21 +331,35 @@ def test_check_token_reports_workspace_and_bot():
     from mirqab.slack import check_token
 
     result = check_token(TOKEN, transport=auth_test_transport({"ok": True, "team": "Acme", "user": "mirqab"}))
-    assert (result.team, result.bot, result.scopes, result.warnings) == ("Acme", "mirqab", ["chat:write"], [])
+    assert (result.team, result.bot, result.scopes, result.warnings) == ("Acme", "mirqab",
+                                                                         ["chat:write", "files:write"], [])
+
+
+def test_check_token_warns_when_the_report_cannot_be_attached():
+    from mirqab.slack import check_token
+
+    result = check_token(TOKEN, transport=auth_test_transport({"ok": True, "team": "Acme", "user": "mirqab"},
+                                                              "chat:write"))
+    assert result.warnings == [
+        "The token lacks files:write, so the HTML report cannot be attached to the summary's thread and the "
+        "details are posted as thread replies instead. To attach it, add the files:write bot scope under OAuth & "
+        "Permissions in the Slack app, then reinstall the app to the workspace."]
+    unknown = check_token(TOKEN, transport=auth_test_transport({"ok": True, "team": "Acme", "user": "mirqab"}, ""))
+    assert unknown.warnings == []
 
 
 def test_check_token_warns_about_extra_scopes_and_user_tokens():
     from mirqab.slack import check_token
 
     transport = auth_test_transport({"ok": True, "team": "Acme", "user": "ali"},
-                                    "chat:write,channels:history,users:read")
+                                    "chat:write,files:write,channels:history,users:read")
     result = check_token(TOKEN, transport=transport)
     assert result.warnings == ["The token has 2 more scopes than Mirqab needs (channels:history, users:read). "
-                               "Mirqab only needs chat:write."]
+                               "Mirqab only needs chat:write and files:write."]
 
     def user_handler(request):
         return httpx.Response(200, json={"ok": True, "team": "Acme", "user": "ali"},
-                              headers={"x-oauth-scopes": "chat:write"})
+                              headers={"x-oauth-scopes": "chat:write,files:write"})
 
     result = check_token("xoxp-1111-2222-USERTOKEN", transport=httpx.MockTransport(user_handler))
     assert result.warnings and "user token (xoxp-)" in result.warnings[0]
@@ -442,19 +564,21 @@ def voxa_review(**kw):
 def test_summary_of_eight_real_shaped_findings_is_short():
     report = render_slack(voxa_review())
     summary = report.summary_message()
-    assert len(summary) < 1300
-    assert summary.splitlines()[:5] == [
-        "*Mirqab review: Voxa* · 46 days to 2026-11-24",
-        "8 findings cover 25% of database time. First run: totals since the pg_stat_statements reset.",
+    assert len(summary) < 2000
+    assert summary.splitlines()[:8] == [
+        "*Mirqab review: Voxa* · 2026-10-09 to 2026-11-24 (46 days)",
+        "• 8 findings cover 25% of database time.",
+        "• First run: totals since the pg_stat_statements reset.",
+        "• Not ranked: 6 statements that stopped running since the last reading.",
         "",
         "*1. SELECT on WhatsAppMessages +3 · 6.6%*",
-        "Index scan reads 17,883 blocks per call to return 0.77 rows.",
+        "• *Problem:* Index scan reads 17,883 blocks per call to return 0.77 rows.",
+        "• *Change:* none proposed; needs a manual EXPLAIN (ANALYZE, BUFFERS).",
     ]
-    assert summary.endswith("\n*8. SELECT on Contacts · 1.5%*\nCalled 213,683 times a day at 11 ms each.\n\n"
-                            "Not ranked: 6 statements that stopped running since the last reading.\n"
-                            "Indexes: 5 unused (1.3 GB) · 33 duplicates · 2 foreign keys without an index.\n"
+    assert summary.endswith("\n*8. SELECT on Contacts · 1.5%*\n• *Problem:* Called 213,683 times a day at 11 ms "
+                            "each.\n• *Change:* none proposed; needs a manual EXPLAIN (ANALYZE, BUFFERS).\n\n"
+                            "*Indexes*\n• Unused: 5 (1.3 GB)\n• Duplicates: 33\n• Foreign keys without an index: 2\n"
                             "_Full detail in the thread._")
-    assert "\n\n*" not in summary.split("\n\n*1. ", 1)[1]
 
 
 def test_roles_thresholds_and_first_run_text_move_to_report_details():
@@ -467,7 +591,7 @@ def test_roles_thresholds_and_first_run_text_move_to_report_details():
     summary, details = report.summary, report.details[0]
     moved = ["Reviewed", "Ignored", "metabase_user", "Minimum 1,000 calls", "figures cover", FIRST_RUN_NOTE,
              "No longer running", "Two joins take most", "Explanations written by", "Plans use placeholder",
-             "2026-10-09"]
+             "21:13 UTC"]
     for text in moved:
         assert text not in summary
         assert text in details
@@ -512,13 +636,13 @@ def test_tail_lines_appear_only_when_they_have_something_to_say():
 
     quiet = render_slack(voxa_review(inactive=[], hygiene=Hygiene())).summary
     assert "Not ranked" not in quiet
-    assert quiet.endswith("Called 213,683 times a day at 11 ms each.\n\nIndexes: nothing to report.")
+    assert quiet.endswith("\n\n*Indexes*\n• Nothing to report.")
     invalid = IndexInfo(1, 1, "public", "t", "bad", "CREATE INDEX bad", 2**20, 0, None, False, False, False, False,
                         "btree", None, ["c"], ["int4_ops"], False)
     one = render_slack(voxa_review(hygiene=Hygiene(invalid=[invalid]),
                                    inactive=[InactiveStatement("UPDATE on Stages", 4.6, 1, 46.0, 60)])).summary
-    assert one.endswith("\n\nNot ranked: 1 statement that stopped running since the last reading.\n"
-                        "Indexes: 1 invalid.")
+    assert "\n• Not ranked: 1 statement that stopped running since the last reading.\n" in one
+    assert one.endswith("\n\n*Indexes*\n• Invalid: 1")
     assert "unused" not in one and "duplicate" not in one
 
 
@@ -527,9 +651,10 @@ def test_review_without_findings_still_reports():
 
     report = render_slack(voxa_review(findings=[], inactive=[], hygiene=Hygiene()))
     assert report.summary_message() == (
-        "*Mirqab review: Voxa* · 46 days to 2026-11-24\n"
-        "No statement passed the thresholds this period. First run: totals since the pg_stat_statements reset.\n\n"
-        "Indexes: nothing to report.\n_Full detail in the thread._")
+        "*Mirqab review: Voxa* · 2026-10-09 to 2026-11-24 (46 days)\n"
+        "• No statement passed the thresholds this period.\n"
+        "• First run: totals since the pg_stat_statements reset.\n\n"
+        "*Indexes*\n• Nothing to report.\n_Full detail in the thread._")
     assert [d.split("\n", 1)[0] for d in report.details] == ["*Report details*"]
 
 
@@ -541,3 +666,20 @@ def test_stopped_review_is_the_title_and_the_stop_message():
     assert report.details == []
     assert report.thread_messages() == [report.summary]
     assert report.webhook_message("r.md") == report.summary + "\n\n_Full report: r.md_"
+
+
+def test_a_long_review_compacts_from_the_last_finding_and_stays_under_the_limit(monkeypatch):
+    from mirqab.report_slack import ATTACHED_POINTER
+
+    long_reason = "Reads a great many blocks per call for very few rows, " * 6 + "and so on."
+    monkeypatch.setitem(globals(), "VOXA_FINDINGS", [(q, share, long_reason) for q, share, _ in VOXA_FINDINGS * 3])
+    review = voxa_review()
+    report = render_slack(review)
+    for text in (report.summary_message(), report.summary_message(attached=True)):
+        assert len(text) <= SLACK_LIMIT
+    assert re.search(r"• and \d+ more findings in the thread\.", report.summary_message())
+    attached = report.summary_message(attached=True)
+    assert re.search(r"• and \d+ more findings in the full report\.", attached)
+    assert attached.endswith(ATTACHED_POINTER) and "in the thread" not in attached
+    assert report.summary.count("• *Problem:* ") < len(review.findings)
+    assert "*1. " in report.summary and "*Indexes*" in report.summary

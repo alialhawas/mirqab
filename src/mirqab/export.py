@@ -2,28 +2,45 @@
 
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from mirqab import __version__
 from mirqab.models import (
+    CONFIDENCE_NORMAL,
+    Decision,
+    Delivery,
+    Dependency,
+    DuplicateIndex,
+    Explanation,
     Finding,
     Followup,
+    ForeignKeyInfo,
+    HiddenStatement,
     HideCheck,
     Hygiene,
     HypopgSummary,
     HypotheticalResult,
     InactiveStatement,
+    IndexInfo,
     LlmExplanations,
+    Measurement,
+    MissingFkIndex,
     OtherUser,
     PerCall,
     Period,
+    PeriodStatement,
+    PlanSummary,
     Projection,
     ProjectionTotal,
     Review,
+    RewriteCandidate,
     SchemaDifference,
     StatisticsCandidate,
+    StatisticsTrial,
     TrialResult,
     TrialSummary,
+    UnusedIndex,
     UsageWindow,
 )
 from mirqab.report_markdown import (
@@ -326,6 +343,251 @@ def review_to_dict(review: Review) -> dict[str, Any]:
                   "error": review.delivery.error or None},
         "report_path": review.delivery.report_path,
     }
+
+
+class ReviewDocumentError(ValueError):
+    """The document is not a review that `mirqab run --json` printed."""
+
+
+def _time(value: str | None) -> datetime | None:
+    return None if value is None else datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _measurement(blocks: float | None, ms: float | None, timed_out: bool) -> Measurement | None:
+    if blocks is None and ms is None and not timed_out:
+        return None
+    return Measurement(blocks=blocks, ms=ms, timed_out=timed_out)
+
+
+def _plan(cost: float | None) -> PlanSummary | None:
+    return None if cost is None else PlanSummary(node="", index=None, cost=cost)
+
+
+def _difference_from(d: dict | None) -> SchemaDifference | None:
+    if d is None:
+        return None
+    return SchemaDifference(tables=list(d["tables"]), staging_only=list(d["staging_only"]),
+                            production_only=list(d["production_only"]), plan_uses=list(d["plan_uses"]))
+
+
+def _projection_from(d: dict | None) -> Projection | None:
+    if d is None:
+        return None
+    return Projection(kind=d["kind"], share_saved_pct=d["share_saved_pct"],
+                      hours_per_day_saved=d["hours_per_day_saved"], basis=d["basis"], ceiling=d["ceiling"],
+                      confidence=d.get("confidence") or CONFIDENCE_NORMAL,
+                      blocks_per_call_before=d.get("blocks_per_call_before"),
+                      blocks_per_call_after=d.get("blocks_per_call_after"), blocks_per_row=d.get("blocks_per_row"),
+                      rows_estimate_before=d.get("rows_estimate_before"),
+                      rows_estimate_after=d.get("rows_estimate_after"), reason=d.get("reason") or "",
+                      counted=d.get("counted", True), not_counted_reason=d.get("not_counted_reason"))
+
+
+def _trial_from(d: dict | None, database: str) -> TrialResult | None:
+    if d is None:
+        return None
+    return TrialResult(
+        status=d["status"], reason=d.get("reason") or "", database=database, trial_rows=d.get("trial_rows"),
+        production_rows=d.get("production_rows"),
+        build_seconds=d["build_ms"] / 1000 if d.get("build_ms") is not None else None,
+        index_bytes=d.get("index_bytes"), plan_before=_plan(d.get("cost_before")),
+        plan_after=_plan(d.get("cost_after")),
+        measured_before=_measurement(d.get("blocks_before"), d.get("ms_before"), d.get("timed_out_before", False)),
+        measured_after=_measurement(d.get("blocks_after"), d.get("ms_after"), d.get("timed_out_after", False)),
+        missing_samples=list(d.get("missing_samples") or []),
+        unanalyzed_tables=list(d.get("unanalyzed_tables") or []), existing_index=d.get("existing_index"),
+        existing_used=d.get("existing_index_used"), build_wait_seconds=d.get("build_wait_s"),
+        schema_difference=_difference_from(d.get("schema_difference")))
+
+
+def _statistics_from(d: dict | None, database: str) -> StatisticsCandidate | None:
+    if d is None:
+        return None
+    t, trial = d.get("trial"), None
+    if t is not None:
+        trial = StatisticsTrial(
+            status=t["status"], reason=t.get("reason") or "", database=database,
+            estimate_before=t.get("estimate_before"), estimate_after=t.get("estimate_after"),
+            actual_before=t.get("actual_before"), actual_after=t.get("actual_after"),
+            plan_changed=t.get("plan_changed"),
+            measured_before=_measurement(t.get("blocks_before"), t.get("ms_before"), t.get("timed_out_before", False)),
+            measured_after=_measurement(t.get("blocks_after"), t.get("ms_after"), t.get("timed_out_after", False)),
+            missing_samples=list(t.get("missing_samples") or []), trial_rows=t.get("trial_rows"),
+            production_rows=t.get("production_rows"),
+            dependencies=[Dependency(list(x["columns"]), x["column"], x["degree"])
+                          for x in t.get("dependencies") or []],
+            unanalyzed_tables=list(t.get("unanalyzed_tables") or []),
+            schema_difference=_difference_from(t.get("schema_difference")))
+    return StatisticsCandidate(schema=d["schema"], table=d["table"], columns=list(d["columns"]), sql=d["sql"],
+                               estimated_rows=d.get("estimated_rows"), readers=d.get("other_statements") or 0,
+                               trial=trial, projection=_projection_from(d.get("projection")))
+
+
+def _hide_check_from(d: dict | None) -> HideCheck | None:
+    if d is None:
+        return None
+    return HideCheck(status=d["status"], reason=d.get("reason") or "", statements=[
+        HiddenStatement(queryid=s["queryid"], rolname=s["rolname"], label=s["label"], outcome=s["outcome"],
+                        uses_after=s.get("uses_after"), node_after=s.get("node_after"),
+                        cost_before=s.get("cost_before"), cost_after=s.get("cost_after"), reason=s.get("reason") or "")
+        for s in d.get("statements") or []])
+
+
+def _statement(rolname: str, queryid: str, query: str, calls: int, mean_ms: float, blocks_per_call: float,
+               rows_per_call: float, disk_share: float | None, days: float) -> PeriodStatement:
+    total = mean_ms * calls
+    return PeriodStatement(rolname=rolname, queryid=queryid, calls=calls, total_exec_time=total,
+                           rows=rows_per_call * calls, shared_blks_hit=blocks_per_call * calls, shared_blks_read=0,
+                           read_time=(disk_share or 0.0) * total, query=query, days=days)
+
+
+def _finding_from(d: dict, days: float, trial_database: str) -> Finding:
+    calls, per_day = d["calls"], d.get("calls_per_day") or 0
+    statement = _statement(d["role"], d["queryid"], d["statement"], calls, d["mean_ms"], d["blocks_per_call"],
+                           d["rows_per_call"], d.get("disk_share"), calls / per_day if per_day else days)
+    tables = list(d["tables"])
+    default = f"{d['kind']} on {', '.join(tables)}" if tables else d["kind"]
+    option = d.get("option")
+    rewrite = d.get("rewrite")
+    h = d.get("hypothetical")
+    return Finding(
+        rank=d["rank"], statement=statement, kind=d["kind"], tables=tables,
+        caller="" if d["label"] == default else d["label"], share_pct=d["share_pct"], diagnosis=d["rule"],
+        headline=d["headline"], explanation=d["explanation"], reason=d.get("reason") or "",
+        candidate_index=d.get("candidate_index"), flags=list(d.get("flags") or []), plan_note=d.get("plan_note") or "",
+        hypothetical=None if h is None else HypotheticalResult(
+            status=h["status"], reason=h.get("reason") or "", cost_before=h.get("cost_before"),
+            cost_after=h.get("cost_after"), index_bytes=h.get("index_bytes"), plan_node=h.get("plan_node")),
+        trial=_trial_from(d.get("trial"), trial_database),
+        statistics=_statistics_from(d.get("statistics"), trial_database),
+        option=option["text"] if option else None,
+        option_projection=_projection_from(option.get("projection")) if option else None,
+        index_projection=_projection_from(d.get("index_projection")), new=d.get("new"),
+        rewrite=RewriteCandidate(rewrite["reason"], rewrite["detail"]) if rewrite else None)
+
+
+def _index(ids: dict[tuple[str, str], int], schema: str, table: str, name: str, nbytes: int = 0, scans: int = 0,
+           last_scan: str | None = None) -> IndexInfo:
+    index_id = ids.setdefault((schema, name), len(ids) + 1)
+    return IndexInfo(index_id=index_id, table_id=0, schema=schema, table_name=table, name=name, definition="",
+                     bytes=nbytes, idx_scan=scans, last_idx_scan=_time(last_scan), is_unique=False, is_primary=False,
+                     is_valid=True, backs_constraint=False, method="btree", predicate=None, columns=[], opclasses=[],
+                     has_expressions=False)
+
+
+def _hygiene_from(d: dict) -> Hygiene:
+    ids: dict[tuple[str, str], int] = {}
+    w = d.get("usage_window")
+    return Hygiene(
+        usage_window=None if w is None else UsageWindow(kind=w["kind"], since=_time(w.get("since")),
+                                                        days=w.get("days")),
+        unused=[UnusedIndex(_index(ids, u["schema"], u["table"], u["index"], u["bytes"], u["scans"],
+                                   u.get("last_scan")), u["table_writes"], _hide_check_from(u.get("hide_check")))
+                for u in d["unused"]],
+        duplicates=[DuplicateIndex(_index(ids, x["schema"], x["table"], x["index"], x["bytes"], x.get("scans") or 0),
+                                   _index(ids, x["schema"], x["table"], x["covered_by"]),
+                                   _hide_check_from(x.get("hide_check"))) for x in d["duplicates"]],
+        invalid=[_index(ids, x["schema"], x["table"], x["index"], x["bytes"]) for x in d["invalid"]],
+        fk_missing=[MissingFkIndex(ForeignKeyInfo(constraint_id=i, name=m["constraint"], table_id=0, schema=m["schema"],
+                                                  table_name=m["table"], referenced_table=m["referenced_table"],
+                                                  columns=list(m["columns"])), m.get("table_rows") or 0)
+                    for i, m in enumerate(d["fk_missing"], start=1)])
+
+
+def _followup_from(d: dict) -> Followup:
+    decision = d.get("decision")
+    before, after = d.get("before"), d.get("after")
+    return Followup(
+        label=d["label"], queryid=d["queryid"], rolname="", previous_rank=d["previous_rank"],
+        previous_review_at=_time(d["previous_review_at"]), status=d["status"], index=d.get("index"),
+        decision=None if decision is None else Decision(kind=decision["kind"], reason=decision.get("reason") or "",
+                                                        pr_url=decision.get("pr_url") or ""),
+        result=d.get("result"),
+        before=None if before is None else PerCall(before["mean_ms"], before["blocks_per_call"]),
+        after=None if after is None else PerCall(after["mean_ms"], after["blocks_per_call"]),
+        writes_slower=d.get("writes_slower", False), read_ms_saved_per_day=d.get("read_ms_saved_per_day"),
+        write_ms_added_per_day=d.get("write_ms_added_per_day"), revert_sql=d.get("revert_sql"),
+        notes=list(d.get("notes") or []), current_rank=d.get("current_rank"), after_since=_time(d.get("after_since")))
+
+
+def _other_user_from(d: dict, days: float) -> OtherUser:
+    heaviest = [_statement(d["role"], "", s["statement"], s["calls"], s["mean_ms"], s["blocks_per_call"], 0.0, None,
+                           days) for s in d["heaviest"]]
+    return OtherUser(rolname=d["role"], share_pct=d["share_pct"], hours=d["hours"], heaviest=heaviest,
+                     slow_statements=d["slow_statements"])
+
+
+def review_from_dict(doc: dict[str, Any]) -> Review:
+    """A review from the document `review_to_dict` made, for rendering it again. The document leaves out a few
+    details the reports can show (plan node names, what a candidate index touches, the vacuum table, the roles
+    table), so a report rendered from it lacks those parts."""
+    if not isinstance(doc, dict) or "error" in doc:
+        raise ReviewDocumentError("the document is an error document, not a review")
+    if doc.get("schema") != SCHEMA_VERSION:
+        raise ReviewDocumentError(f"unsupported schema {doc.get('schema')!r}; this Mirqab reads schema "
+                                  f"{SCHEMA_VERSION}")
+    try:
+        return _review_from(doc)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ReviewDocumentError(f"the document is not a complete review: {type(exc).__name__} {exc}") from None
+
+
+def _review_from(doc: dict[str, Any]) -> Review:
+    p = doc.get("period")
+    period = None if p is None else Period(statements=[], start=_time(p["start"]), end=_time(p["end"]),
+                                           first_run=p["first_run"])
+    days = period.days if period is not None else 1.0
+    summary = doc.get("trial")
+    trial_database = (summary or {}).get("database") or ""
+    findings = [_finding_from(f, days, trial_database) for f in doc["findings"]]
+    roles, thresholds = doc["roles"], doc["thresholds"]
+    llm = doc.get("llm")
+    explained = {f["rank"]: Explanation(**f["explained"]) for f in doc["findings"] if f.get("explained")}
+    t = doc.get("projection")
+    hypopg = doc.get("hypopg")
+    slack = doc.get("slack") or {}
+    scope_total_ms = 0.0
+    if findings and findings[0].share_pct > 0:
+        scope_total_ms = findings[0].statement.total_exec_time / (findings[0].share_pct / 100)
+    return Review(
+        database=doc["database"], source_name=doc["source"], server_version=doc["server_version"],
+        generated_at=_time(doc["generated_at"]), period=period, findings=findings,
+        hygiene=_hygiene_from(doc["hygiene"]), app_roles=list(roles["reviewed"]),
+        ignored_roles={r["role"]: r["reason"] for r in roles["ignored"]}, roles_auto_selected=roles["auto_selected"],
+        min_calls=thresholds["min_calls"], min_share_pct=thresholds["min_share_pct"], scope_total_ms=scope_total_ms,
+        notes=list(doc["notes"]), stopped=doc.get("stopped") or "",
+        other_users=[_other_user_from(u, days) for u in doc["other_users"]],
+        llm=None if llm is None else LlmExplanations(model=llm["model"], overview=llm.get("overview") or "",
+                                                     findings=explained),
+        previous_reading=_time(doc.get("previous_reading")),
+        inactive=[InactiveStatement(label=s["label"], share_pct=s["share_pct"], calls=s["calls_per_day"] * days,
+                                    days=days, expected_calls=s["expected_calls"]) for s in doc["inactive"]],
+        hypopg=None if hypopg is None else HypopgSummary(
+            installed_version=hypopg.get("installed_version"), available_version=hypopg.get("available_version"),
+            used=hypopg.get("used", False), note=hypopg.get("note") or "", suggestion=hypopg.get("suggestion") or ""),
+        trial=None if summary is None else TrialSummary(
+            database=summary.get("database") or "", host=summary.get("host") or "", role=summary.get("role") or "",
+            candidates=summary["candidates"], tested=summary["tested"], statistics=summary.get("statistics", 0),
+            statistics_tested=summary.get("statistics_tested", 0),
+            statistics_distinct=summary.get("statistics_distinct", 0), reason=summary.get("reason") or "",
+            warnings=list(summary.get("warnings") or [])),
+        followups=[_followup_from(fu) for fu in doc["followups"]],
+        delivery=Delivery(posted=slack.get("posted", False), messages=slack.get("messages", 0),
+                          error=slack.get("error") or "", report_path=doc.get("report_path")),
+        projection=None if t is None else ProjectionTotal(
+            share_saved_pct=t["share_saved_pct"], hours_per_day_saved=t["hours_per_day_saved"],
+            ceiling_share_pct=t["ceiling_share_pct"], ceiling_hours_per_day=t["ceiling_hours_per_day"],
+            estimated=t["findings_estimated"], ceilings=t["findings_with_ceiling"],
+            not_counted=dict(t.get("not_counted") or {})))
+
+
+def load_review(path: Path) -> Review:
+    """A review saved with `mirqab run --json > review.json`."""
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ReviewDocumentError(f"{path} is not JSON: {exc}") from None
+    return review_from_dict(doc)
 
 
 def error_to_dict(message: str) -> dict[str, Any]:

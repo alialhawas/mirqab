@@ -4,7 +4,7 @@
 
 `mirqab run --json` prints exactly one JSON document to stdout and nothing else; progress, the dry-run preview,
 tables and warnings go to stderr. It combines with `--dry-run` (no Slack post), `--trial`/`--no-trial`, `--no-llm`,
-`--no-hypothetical`, `--no-slack` and `--output` (the Markdown report is still written).
+`--no-hypothetical`, `--no-slack` and `--output` (the Markdown and HTML reports are still written).
 
 ```bash
 mirqab run --json --dry-run --no-llm --output /tmp/mirqab.md > review.json
@@ -58,6 +58,11 @@ The document never holds secrets or the sample values used on the trial database
 `mirqab compare --json` prints a separate document, with `"kind": "compare"`
 ([`docs/compare.schema.json`](compare.schema.json), fields in [Checking a rewrite](compare.md#output)).
 
+`mirqab report review.json` renders the HTML report (or, with `--output r.md`, the Markdown report) from a saved
+document without a database. The document does not keep plan node names, what each candidate index touches, vacuum
+state or the roles table, so those parts are left out of a report rendered from it. `slack.messages` counts the
+chat messages; whether the HTML report was attached is not part of the document.
+
 The Java and .NET clients read this document: see [`clients/java`](../clients/java/README.md) and
 [`clients/dotnet`](../clients/dotnet/README.md).
 
@@ -72,8 +77,15 @@ review = mirqab.run_review(config, state_path="state.db", llm=False, trial=None,
 for finding in review.findings:
     print(finding.rank, finding.label, f"{finding.share_pct:.0f}%", finding.candidate_index or "")
 markdown = mirqab.render_markdown(review)           # the full report
+page = mirqab.render_html(review)                   # the same report as one self-contained HTML page
+mirqab.write_html(review, "mirqab-report.html")
 document = mirqab.review_to_dict(review)            # the `--json` document
 mirqab.post_to_slack(review, config)                # returns the number of messages sent
+review.delivery.attached                            # the HTML file attached in the thread, or ""
+review.delivery.not_attached                        # why it was not attached, or ""
+
+saved = mirqab.load_review("review.json")           # a saved `--json` document, to render again
+print(mirqab.render_html(saved))
 ```
 
 `run_review` applies the same read-only check as the command line and raises `mirqab.ReadOnlyError` (with the
@@ -81,7 +93,10 @@ problems in `.report`) for a source that can change data. It raises `mirqab.Conf
 configuration and `mirqab.SourceError` when the database cannot be read. `trial=None` runs the staging trial when
 it is configured, `True` asks for it, `False` turns it off. `hypothetical=None` follows
 `[review] hypothetical_indexes`, `False` turns hypothetical indexes off for this call, as `--no-hypothetical` does.
-`render_slack(review)` returns the Slack messages without sending them. `run_review` stores the review for the next
+`render_slack(review)` returns the Slack messages without sending them. `post_to_slack` with a bot token uploads
+`render_html(review)` into the summary's thread and needs the `files:write` scope; without it, or with a webhook, the
+details are posted as messages and `review.delivery.not_attached` says why. `load_review` raises
+`mirqab.ReviewDocumentError` for a file that is not a saved review (an error document, or another schema version). `run_review` stores the review for the next
 one's "Since the last review", as `mirqab run` does; pass `remember=False` to leave the state untouched, as
 `--dry-run` does. The package ships type hints (`py.typed`). `mirqab run` calls the same functions.
 

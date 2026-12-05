@@ -33,7 +33,11 @@ def test_run_dry_run_end_to_end(env):
     assert result.exit_code == 0, result.output
     assert "Slack message 1 of" in result.output and "(summary, " in result.output
     assert "(thread reply 1, detail, " in result.output
-    assert "*Mirqab review: shop* · 14 days to 2026-11-22\n" in result.output
+    assert "*Mirqab review: shop* · 2026-11-08 to 2026-11-22 (14 days)\n" in result.output
+    assert "_Full report: the HTML file in this thread; open it in a browser._\n" in result.output
+    assert "----- Attached in its thread: mirqab-shop-2026-11-22.html -----" in result.output
+    assert "----- Without the files:write scope the report is not attached; these " in result.output
+    assert (tmp / "report.html").read_text(encoding="utf-8").startswith("<!doctype html>")
     assert "nothing was sent" in result.output
     assert "hunter2" not in result.output and TOKEN not in result.output
     markdown = out.read_text()
@@ -304,3 +308,12 @@ def test_init_yes_openai_needs_a_model(tmp_path, env):
                                           "postgres", "--slack-method", "none", "--llm-provider", "openai"])
     assert result.exit_code == 2
     assert "--yes needs a value for: Model name" in result.output
+
+
+def test_output_names_the_markdown_and_html_reports_side_by_side():
+    from pathlib import Path
+
+    assert cli.report_paths(Path("out/r.md")) == (Path("out/r.md"), Path("out/r.html"))
+    assert cli.report_paths(Path("out/r.HTML")) == (Path("out/r.md"), Path("out/r.HTML"))
+    assert cli.report_paths(Path("out/r.htm")) == (Path("out/r.md"), Path("out/r.htm"))
+    assert cli.report_paths(Path("report")) == (Path("report"), Path("report.html"))

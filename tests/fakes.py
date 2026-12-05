@@ -684,8 +684,10 @@ class FakeSlack:
     """The Slack Web API calls Mirqab makes, on an httpx.MockTransport. `scopes` are the bot token's scopes; a
     method that needs a missing one answers missing_scope as Slack does."""
 
-    def __init__(self, scopes=("chat:write", "files:write"), channel_id="C0123ABCD", complete_error=None):
+    def __init__(self, scopes=("chat:write", "files:write"), channel_id="C0123ABCD", complete_error=None,
+                 upload_status=None):
         self.scopes, self.channel_id, self.complete_error = set(scopes), channel_id, complete_error
+        self.upload_status = upload_status or {}
         self.calls: list[str] = []
         self.messages: list[dict] = []
         self.uploaded: list[bytes] = []
@@ -702,7 +704,8 @@ class FakeSlack:
             assert "Authorization" not in request.headers
             self.calls.append("upload")
             self.uploaded.append(request.content)
-            return httpx.Response(200, text=f"OK - {len(request.content)}")
+            status = self.upload_status.get(len(self.uploaded), 200)
+            return httpx.Response(status, text=f"OK - {len(request.content)}")
         method = request.url.path.removeprefix("/api/")
         self.calls.append(method)
         assert request.headers["Authorization"].startswith("Bearer xoxb-")
@@ -719,7 +722,8 @@ class FakeSlack:
             if "files:write" not in self.scopes:
                 return httpx.Response(200, json={"ok": False, "error": "missing_scope", "needed": "files:write",
                                                  "provided": ",".join(sorted(self.scopes))})
-            return httpx.Response(200, json={"ok": True, "upload_url": UPLOAD_URL, "file_id": "F0123ABCD"})
+            return httpx.Response(200, json={"ok": True, "upload_url": UPLOAD_URL,
+                                             "file_id": f"F{len(self.upload_requests):04d}ABCD"})
         if method == "files.completeUploadExternal":
             body = json.loads(request.content)
             self.completed.append(body)

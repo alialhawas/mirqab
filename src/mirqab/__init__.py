@@ -1,4 +1,4 @@
-__version__ = "0.6.1"
+__version__ = "0.7.0"
 
 from mirqab.api import (  # noqa: E402
     ReadOnlyError,
@@ -7,12 +7,14 @@ from mirqab.api import (  # noqa: E402
     load_review,
     post_to_slack,
     render_comparison,
+    render_deck,
     render_html,
     render_markdown,
     render_slack,
     review_to_dict,
     run_compare,
     run_review,
+    write_deck,
     write_html,
 )
 from mirqab.compare import CompareError  # noqa: E402
@@ -40,11 +42,13 @@ __all__ = [
     "load_review",
     "post_to_slack",
     "render_comparison",
+    "render_deck",
     "render_html",
     "render_markdown",
     "render_slack",
     "review_to_dict",
     "run_compare",
     "run_review",
+    "write_deck",
     "write_html",
 ]

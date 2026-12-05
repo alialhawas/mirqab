@@ -709,10 +709,15 @@ def render_html(review: Review) -> str:
             f'<body>\n<div class="page">\n{body}\n{footer}\n</div>\n</body>\n</html>\n')
 
 
-def html_filename(review: Review) -> str:
-    """A file name for the report: mirqab-<database>-<date>.html."""
+def report_stem(review: Review) -> str:
+    """The shared start of the report file names: mirqab-<database>-<date>."""
     slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", review.database).strip("-.") or "review"
-    return f"mirqab-{slug}-{fmt.day(review.generated_at)}.html"
+    return f"mirqab-{slug}-{fmt.day(review.generated_at)}"
+
+
+def html_filename(review: Review) -> str:
+    """A file name for the full report: mirqab-<database>-<date>-details.html."""
+    return f"{report_stem(review)}-details.html"
 
 
 def write_html(review: Review, path: Path) -> Path:

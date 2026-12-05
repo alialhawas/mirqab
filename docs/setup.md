@@ -23,9 +23,9 @@
 ```bash
 uv tool install mirqab      # or: pipx install mirqab
 mirqab init                 # database, Slack, LLM; writes ~/.config/mirqab/config.toml (0600)
-mirqab run --dry-run        # prints the Slack messages, writes mirqab-YYYY-MM-DD.md and .html; sends nothing
+mirqab run --dry-run        # prints the Slack messages, writes the .md report, slides and HTML report; sends nothing
 mirqab run                  # collect, analyse, post
-mirqab report review.json   # the HTML report again from a saved `mirqab run --json`, without a database
+mirqab report review.json   # the slides and HTML report again from a saved `mirqab run --json`, no database
 mirqab schedule             # prints a crontab and a GitHub Actions workflow
 mirqab status               # what is set up, the snapshot history, and what to do next
 ```
@@ -89,8 +89,8 @@ optional.
    ([Who is "the application"?](how-it-works.md#who-is-the-application)).
 2. **Slack.** Choose `bot` (default), `webhook` or `none`.
    - `bot`: Mirqab prints a link (and opens it unless `--no-browser`) that creates a Slack app named
-     Mirqab from a manifest with two bot scopes: `chat:write` to post and `files:write` to attach the HTML
-     report. Sign in, pick the workspace, Create, Install to Workspace, then copy the "Bot User OAuth Token"
+     Mirqab from a manifest with two bot scopes: `chat:write` to post and `files:write` to attach the slides
+     and the HTML report. Sign in, pick the workspace, Create, Install to Workspace, then copy the "Bot User OAuth Token"
      (`xoxb-…`). Mirqab checks the token with `auth.test`, shows the workspace and bot name, and warns when the
      token is a user token, lacks `files:write`, or has more scopes than these two. An app created before
      Mirqab attached the report has only `chat:write`: add `files:write` under OAuth & Permissions and
@@ -208,20 +208,21 @@ See [Checking a rewrite](compare.md) for what `mirqab compare` does.
 ## Slack
 
 - **Bot token** (`chat:write`, `files:write`): the summary goes to a channel id (`C…`, invite the bot) or a user id
-  (`U…`, a direct message), and the full report goes into its thread as one HTML file
-  (`mirqab-<database>-<date>.html`) to open in a browser. Mirqab uploads the file with Slack's
-  `files.getUploadURLExternal`, sends the bytes to the URL it returns, posts the summary with
-  `chat.postMessage`, and completes the upload into the summary's thread with `files.completeUploadExternal`,
-  using the channel id and `ts` that `chat.postMessage` returned.
+  (`U…`, a direct message), and two HTML files go into its thread, in this order:
+  [the slides](#the-slides) (`mirqab-<database>-<date>-slides.html`) and [the full report](#the-html-report)
+  (`mirqab-<database>-<date>-details.html`). Mirqab uploads each file with Slack's `files.getUploadURLExternal`
+  and sends the bytes to the URL it returns, posts the summary with `chat.postMessage`, and completes both uploads
+  into the summary's thread with one `files.completeUploadExternal` call, using the channel id and `ts` that
+  `chat.postMessage` returned.
 - **Bot token without `files:write`**: the summary is posted as before and the thread holds the detail as
   messages: "Report details" (period, notes, roles, thresholds, staging trial, statements no longer running), one
-  reply per finding, other database users and index clean-up. `mirqab run` prints one note that the report was not
+  reply per finding, other database users and index clean-up. `mirqab run` prints one note that the files were not
   attached and how to add the scope; the exit status stays 0. The same happens, with the reason, if Slack refuses
-  the upload for another reason.
+  either upload for another reason: no file is shared unless both uploaded.
 - **Incoming webhook**: one message; the detail is appended below the summary up to Slack's size
   limit, followed by the path of the full Markdown report. A webhook cannot upload files, and `mirqab run` says so.
 
-"Posted N Slack message(s)." counts the chat messages; the attached file is reported on its own line.
+"Posted N Slack message(s)." counts the chat messages; the attached files are reported on their own line.
 
 The summary is a list a reader can take in at a glance:
 
@@ -252,15 +253,50 @@ The summary is a list a reader can take in at a glance:
 - "Since the last review", when there was one.
 - An **Indexes** block: unused (with their size), duplicates, invalid, foreign keys without an index, and how many
   drop candidates the production planner found safe to drop.
-- The last line points to the attached report, or to the thread.
+- The last line points to the two attached files ("In this thread: the slides and the full report…"), or to the
+  thread.
 
 When the summary would pass Slack's size limit, the last findings lose their Tests bullet, then their Change
 bullet, and then move to the report ("and 2 more findings in the full report.").
 
+## Report files
+
+`mirqab run` writes three files side by side. `--output` names them, with or without a `.md`, `.html` or `.htm`
+extension: `--output r.md` (or `r`, or `r.html`) writes `r.md`, `r-slides.html` and `r-details.html`. Without
+`--output` the name is `mirqab-<date>`.
+
+## The slides
+
+The slides are a [Slideify](#where-the-slides-come-from) deck drawn as a transit map: each section is a line and
+each slide a station, with a strip map at the top and a NEXT sign at the bottom. Arrow keys, space, swipe or a click
+on a station move between slides; `#N` in the address opens slide N; print to PDF gives one page per slide.
+
+- **The review:** the cover, where the time goes (each finding's share of database time and its expected saving,
+  drawn to scale), and the route map of the deck.
+- **Findings:** one slide per finding in rank order, at most six per line. The rail says the problem, the change
+  and the expected saving. The diagram shows the blocks read per call now and expected after the change, or, with
+  no estimate, the blocks read against the rows returned, both to scale (a value too small to see is drawn at the
+  smallest visible size and labelled with its true number), and the route the evidence took: production planner,
+  staging trial, verdict. A deck keeps to 20 slides: findings that do not fit share one table slide.
+- **Indexes:** the hygiene counts to scale, then a table of what to fix first (invalid indexes, then the largest
+  unused ones).
+- **Next:** the findings in order of work, strongest evidence first (both tests back the index, the planner only,
+  staging only, neither, code or schema changes, manual review), other database users' share of database time, and
+  the report details.
+
+A section with nothing to show is left out, so a review with few findings gives a short deck. The full SQL, plans and
+every index stay in the full report.
+
+### Where the slides come from
+
+The deck is Slideify's `template.html`, copied unchanged into the package as `mirqab/templates/slideify.html`: its
+styles, colours, fonts, diagram markers and navigation script are Slideify's. Mirqab fills in only the slides and
+the title, and draws diagrams with the template's `dg-*` classes. Unlike the full report, the slides load their
+fonts from Google Fonts and run the template's navigation script.
+
 ## The HTML report
 
-`mirqab run` writes the HTML report next to the Markdown one: `--output r.md` writes `r.md` and `r.html`, and
-`--output r.html` writes the same two files. The page is self-contained: inline styles, no scripts, no fonts or
+The full report (`…-details.html`) is self-contained: inline styles, no scripts, no fonts or
 images from elsewhere, light and dark following the system setting, tables that scroll sideways on a phone, and a
 print stylesheet for a clean PDF. It has a summary and a table of contents, then one section per finding (what is
 wrong, the numbers, the proposed change with copyable DDL, what the tests showed, the expected saving, the
@@ -272,8 +308,9 @@ To render it again from a saved review, without a database or Slack:
 
 ```bash
 mirqab run --json > review.json          # or keep the JSON a scheduled run printed
-mirqab report review.json                # writes mirqab-<database>-<date>.html
-mirqab report review.json --output r.md  # Markdown instead
+mirqab report review.json                # writes mirqab-<database>-<date>-slides.html and -details.html
+mirqab report review.json --output r     # writes r-slides.html and r-details.html
+mirqab report review.json --output r.md  # the Markdown report instead
 ```
 
 A saved review does not keep plan node names, what each candidate index touches, vacuum state or the roles table,

@@ -22,8 +22,9 @@ HINTS = {
 
 ENABLE_ATTACHMENT = ("add the files:write bot scope under OAuth & Permissions in the Slack app, then reinstall the "
                      "app to the workspace")
-WEBHOOK_NOT_ATTACHED = ("The HTML report was not attached: an incoming webhook cannot upload files. To attach it, "
-                        "post with a bot token (method = \"bot\") that has the chat:write and files:write scopes.")
+WEBHOOK_NOT_ATTACHED = ("The slides and the HTML report were not attached: an incoming webhook cannot upload files. "
+                        "To attach them, post with a bot token (method = \"bot\") that has the chat:write and "
+                        "files:write scopes.")
 
 
 class SlackError(Exception):
@@ -34,7 +35,7 @@ class SlackError(Exception):
 
 @dataclass
 class Attachment:
-    """A file to put in the summary's thread: the full HTML report."""
+    """A file to put in the summary's thread: the slides or the full HTML report."""
     filename: str
     content: bytes
     title: str = ""
@@ -42,18 +43,18 @@ class Attachment:
 
 @dataclass
 class SendResult:
-    """messages: chat messages posted. attached: the file name when the report went into the thread. note: why it
-    did not, and how to change that."""
+    """messages: chat messages posted. attached: the file names, in order, when the files went into the thread.
+    note: why they did not, and how to change that."""
     messages: int
-    attached: str = ""
+    attached: list[str] = field(default_factory=list)
     note: str = ""
 
 
 def not_attached_note(error: SlackError) -> str:
     if error.code == "missing_scope":
-        return ("The HTML report was not attached: the bot token lacks the files:write scope, so the details were "
-                f"posted as thread replies. To attach it, {ENABLE_ATTACHMENT}.")
-    return f"The HTML report was not attached ({error}); the details were posted as thread replies."
+        return ("The slides and the HTML report were not attached: the bot token lacks the files:write scope, so "
+                f"the details were posted as thread replies. To attach them, {ENABLE_ATTACHMENT}.")
+    return f"The slides and the HTML report were not attached ({error}); the details were posted as thread replies."
 
 
 class BotTransport:
@@ -108,23 +109,23 @@ class BotTransport:
             raise SlackError(f"the report upload returned HTTP {response.status_code}")
         return file_id
 
-    def share(self, file_id: str, title: str, channel_id: str, thread_ts: str) -> None:
-        """Step 3: complete the upload into the summary's thread."""
+    def share(self, files: list[tuple[str, str]], channel_id: str, thread_ts: str) -> None:
+        """Step 3: complete the uploads, as (file id, title) in order, into the summary's thread in one call."""
         self._call("files.completeUploadExternal", "file upload",
-                   json={"files": [{"id": file_id, "title": title}], "channel_id": channel_id,
-                         "thread_ts": thread_ts})
+                   json={"files": [{"id": file_id, "title": title} for file_id, title in files],
+                         "channel_id": channel_id, "thread_ts": thread_ts})
 
-    def send_report(self, report: SlackReport, attachment: Attachment | None = None) -> SendResult:
-        """Post the summary. With an attachment, upload it into the summary's thread instead of posting the detail
-        replies; when the upload is refused (for example without files:write), post the replies as before and say
-        why in `note`."""
-        file_id, note = "", ""
-        if attachment is not None:
-            try:
-                file_id = self.upload(attachment)
-            except SlackError as exc:
-                note = not_attached_note(exc)
-        if attachment is None or not file_id:
+    def send_report(self, report: SlackReport, attachments: list[Attachment] | None = None) -> SendResult:
+        """Post the summary. With attachments, upload them, in order, into the summary's thread instead of posting
+        the detail replies; when an upload is refused (for example without files:write), post the replies as before
+        and say why in `note`."""
+        attachments = attachments or []
+        file_ids, note = [], ""
+        try:
+            file_ids = [self.upload(a) for a in attachments]
+        except SlackError as exc:
+            file_ids, note = [], not_attached_note(exc)
+        if not file_ids:
             messages = report.thread_messages()
             ts = self.post(messages[0])
             for text in messages[1:]:
@@ -137,15 +138,16 @@ class BotTransport:
             self.post(text, thread_ts=ts)
         sent = len(parts)
         try:
-            self.share(file_id, attachment.title or attachment.filename, channel_id, ts)
+            self.share([(file_id, a.title or a.filename) for file_id, a in zip(file_ids, attachments, strict=True)],
+                       channel_id, ts)
         except SlackError as exc:
-            replies = [f"_The full report could not be attached ({exc}); the details follow._",
+            replies = [f"_The slides and the full report could not be attached ({exc}); the details follow._",
                        *report.detail_messages()]
             for text in replies:
                 self.post(text, thread_ts=ts)
-            return SendResult(sent + len(replies), note=f"The HTML report was not attached ({exc}); the details "
-                                                        "were posted as thread replies.")
-        return SendResult(sent, attached=attachment.filename)
+            return SendResult(sent + len(replies), note=f"The slides and the HTML report were not attached ({exc}); "
+                                                        "the details were posted as thread replies.")
+        return SendResult(sent, attached=[a.filename for a in attachments])
 
     def close(self) -> None:
         self._client.close()
@@ -224,8 +226,8 @@ def check_token(token: str, *, transport: httpx.BaseTransport | None = None, bas
         warnings.append(f"The token has {len(extra)} more {noun} than Mirqab needs ({', '.join(extra)}). "
                         "Mirqab only needs chat:write and files:write.")
     if scopes and FILE_SCOPE not in scopes:
-        warnings.append("The token lacks files:write, so the HTML report cannot be attached to the summary's "
-                        f"thread and the details are posted as thread replies instead. To attach it, "
+        warnings.append("The token lacks files:write, so the slides and the HTML report cannot be attached to the "
+                        "summary's thread and the details are posted as thread replies instead. To attach them, "
                         f"{ENABLE_ATTACHMENT}.")
     return TokenCheck(team=str(body.get("team") or ""), bot=str(body.get("user") or ""), scopes=scopes,
                       warnings=warnings)

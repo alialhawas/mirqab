@@ -108,7 +108,7 @@ def capital(text: str) -> str:
 
 
 THREAD_POINTER = "_Full detail in the thread._"
-ATTACHED_POINTER = "_Full report: the HTML file in this thread; open it in a browser._"
+ATTACHED_POINTER = "_In this thread: the slides and the full report, two HTML files to open in a browser._"
 WEBHOOK_POINTER = "_Full detail below._"
 WEBHOOK_CUT_POINTER = "_Detail below is shortened; the full report has all of it._"
 DETAILS_IN_REPORT = " Details in the full report."
@@ -126,7 +126,7 @@ class SlackReport:
     details: list[str] = field(default_factory=list)
 
     def summary_message(self, attached: bool = False) -> str:
-        """The first message. `attached`: the full report goes into the thread as a file, not as replies."""
+        """The first message. `attached`: the slides and the full report go into the thread as files, not as replies."""
         if attached:
             return _retarget(self.summary, "in the full report", DETAILS_IN_REPORT) + "\n" + ATTACHED_POINTER
         return f"{self.summary}\n{THREAD_POINTER}" if self.details else self.summary

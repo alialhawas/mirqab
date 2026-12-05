@@ -26,6 +26,9 @@ from mirqab.export import review_to_dict as _review_to_dict
 from mirqab.models import Comparison, Review, TrialSummary
 from mirqab.pipeline import build_review
 from mirqab.readonly import ReadOnlyReport
+from mirqab.report_deck import deck_filename
+from mirqab.report_deck import render_deck as _render_deck
+from mirqab.report_deck import write_deck as _write_deck
 from mirqab.report_html import html_filename
 from mirqab.report_html import render_html as _render_html
 from mirqab.report_html import write_html as _write_html
@@ -126,19 +129,21 @@ def _run_trials(review: Review, cfg: Config, source: Source, requested: bool | N
 def post_to_slack(review: Review, config: Config) -> int:
     """Post the review to the configured Slack bot or webhook and return the number of messages sent.
 
-    The bot posts the summary and uploads the HTML report into its thread (this needs the files:write scope). When
-    the upload is refused it posts the details as thread replies instead. A webhook posts one message, which names
-    `review.delivery.report_path` when it is set. `review.delivery.attached` is the attached file's name, and
-    `review.delivery.not_attached` says why the report was not attached."""
+    The bot posts the summary and uploads two files into its thread, the slides and then the full HTML report (this
+    needs the files:write scope). When an upload is refused it posts the details as thread replies instead. A webhook
+    posts one message, which names `review.delivery.report_path` when it is set. `review.delivery.attached` lists the
+    attached file names, and `review.delivery.not_attached` says why they were not attached."""
     if not config.slack_configured():
         raise ConfigError("Slack is not configured: run `mirqab init`, or set MIRQAB_SLACK_TOKEN and a channel")
     report = _render_slack(review)
     if config.slack_method == "bot":
-        attachment = Attachment(html_filename(review), _render_html(review).encode(),
-                                f"Mirqab review: {review.database}")
+        attachments = [Attachment(deck_filename(review), _render_deck(review).encode(),
+                                  f"Mirqab review slides: {review.database}"),
+                       Attachment(html_filename(review), _render_html(review).encode(),
+                                  f"Mirqab review: {review.database}")]
         bot = BotTransport(config.slack_token, config.slack_channel)
         try:
-            result = bot.send_report(report, attachment)
+            result = bot.send_report(report, attachments)
         finally:
             bot.close()
     else:
@@ -165,6 +170,17 @@ def render_html(review: Review) -> str:
 def write_html(review: Review, path: str | Path) -> Path:
     """Write `render_html(review)` to `path` and return it."""
     return _write_html(review, Path(path))
+
+
+def render_deck(review: Review) -> str:
+    """The review as a Slideify slide deck: one HTML page that loads its fonts from Google Fonts and navigates with
+    its own script."""
+    return _render_deck(review)
+
+
+def write_deck(review: Review, path: str | Path) -> Path:
+    """Write `render_deck(review)` to `path` and return it."""
+    return _write_deck(review, Path(path))
 
 
 def load_review(path: str | Path) -> Review:

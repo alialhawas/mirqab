@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 
 from mirqab import api, cli, export
 from mirqab.config import Config, save_config
+from mirqab.report_deck import render_deck
 from mirqab.report_html import render_html
 from mirqab.report_markdown import render_markdown
 from mirqab.slack import BotTransport
@@ -133,8 +134,9 @@ def test_json_run_posts_and_reports_the_count(env, monkeypatch):
     VALIDATOR.validate(doc)
     assert doc["slack"] == {"posted": True, "messages": 1, "error": None} and len(slack.messages) == 1
     assert "Posted 1 Slack message(s)." in result.stderr
-    assert "Attached the HTML report (mirqab-shop-2026-11-22.html) in the summary's thread." in result.stderr
-    assert slack.uploaded == [(tmp / "r.html").read_bytes()]
+    assert ("Attached the slides (mirqab-shop-2026-11-22-slides.html) and the full report "
+            "(mirqab-shop-2026-11-22-details.html) in the summary's thread.") in result.stderr
+    assert slack.uploaded == [(tmp / "r-slides.html").read_bytes(), (tmp / "r-details.html").read_bytes()]
 
 
 def test_run_without_files_write_posts_the_replies_and_still_succeeds(env, monkeypatch):
@@ -149,9 +151,9 @@ def test_run_without_files_write_posts_the_replies_and_still_succeeds(env, monke
     assert len(slack.messages) > 1 and slack.completed == []
     assert f"Posted {len(slack.messages)} Slack message(s)." in result.stderr
     note = [line for line in result.stderr.splitlines() if "not attached" in line]
-    assert note == ["note: The HTML report was not attached: the bot token lacks the files:write scope, so the "
-                    "details were posted as thread replies. To attach it, add the files:write bot scope under OAuth "
-                    "& Permissions in the Slack app, then reinstall the app to the workspace."]
+    assert note == ["note: The slides and the HTML report were not attached: the bot token lacks the files:write "
+                    "scope, so the details were posted as thread replies. To attach them, add the files:write bot "
+                    "scope under OAuth & Permissions in the Slack app, then reinstall the app to the workspace."]
     assert TOKEN not in result.stderr
 
 
@@ -161,6 +163,7 @@ def test_a_saved_review_loads_back_to_the_same_document(name):
     review = export.review_from_dict(doc)
     assert json.loads(export.dumps(export.review_to_dict(review))) == doc
     assert render_html(review).startswith("<!doctype html>")
+    assert render_deck(review).startswith("<!DOCTYPE html>")
     assert render_markdown(review).startswith("# Mirqab review: shop")
 
 
@@ -175,21 +178,25 @@ def test_a_document_that_is_not_a_review_is_refused(tmp_path):
         export.load_review(bad)
 
 
-def test_report_command_renders_html_or_markdown_without_a_database(tmp_path, monkeypatch):
+def test_report_command_renders_the_slides_and_html_or_markdown_without_a_database(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "make_source", lambda cfg: (_ for _ in ()).throw(AssertionError("no database")))
     saved = FIXTURES / "review.json"
     review = export.load_review(saved)
     out = tmp_path / "r.html"
     result = CliRunner().invoke(cli.app, ["report", str(saved), "--output", str(out)])
     assert result.exit_code == 0, result.output
-    assert result.output == f"Report written to {out}\n"
-    assert out.read_text(encoding="utf-8") == render_html(review)
+    slides, details = tmp_path / "r-slides.html", tmp_path / "r-details.html"
+    assert result.output == f"Reports written to {slides} and {details}\n"
+    assert slides.read_text(encoding="utf-8") == render_deck(review)
+    assert details.read_text(encoding="utf-8") == render_html(review)
+    assert not out.exists()
     md = tmp_path / "r.md"
     assert CliRunner().invoke(cli.app, ["report", str(saved), "--output", str(md)]).exit_code == 0
     assert md.read_text() == render_markdown(review)
     monkeypatch.chdir(tmp_path)
     assert CliRunner().invoke(cli.app, ["report", str(saved)]).exit_code == 0
-    assert (tmp_path / "mirqab-shop-2026-11-22.html").exists()
+    assert (tmp_path / "mirqab-shop-2026-11-22-slides.html").exists()
+    assert (tmp_path / "mirqab-shop-2026-11-22-details.html").exists()
     missing = CliRunner().invoke(cli.app, ["report", str(tmp_path / "none.json")])
     assert missing.exit_code == 1 and "could not read" in missing.output
 

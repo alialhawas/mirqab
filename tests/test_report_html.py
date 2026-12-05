@@ -135,9 +135,9 @@ def test_stopped_review_says_why():
 
 
 def test_file_name_and_write(tmp_path, full):
-    assert html_filename(full) == "mirqab-shop-2026-11-22.html"
+    assert html_filename(full) == "mirqab-shop-2026-11-22-details.html"
     full_copy = full_review()
     full_copy.database = "my db/../x"
-    assert html_filename(full_copy) == "mirqab-my-db-..-x-2026-11-22.html"
+    assert html_filename(full_copy) == "mirqab-my-db-..-x-2026-11-22-details.html"
     path = write_html(full, tmp_path / "a" / "b.html")
     assert path.read_text(encoding="utf-8") == render_html(full)

@@ -17,11 +17,11 @@ and vacuum state. Each review then follows up the previous one's findings: appli
 
 The analysis is deterministic. An LLM is optional and only rewrites the findings in plain language from the
 measurements Mirqab already took ([what is sent](https://github.com/alialhawas/mirqab/blob/dev/docs/setup.md#what-is-sent-to-the-llm)).
-With `none`, nothing leaves your network except the Slack message and the report attached to it.
+With `none`, nothing leaves your network except the Slack message and the two files attached to it.
 
 ## Example
 
-The Slack summary. With a bot token, the full report follows in the thread as one HTML file to open in a browser;
+The Slack summary. With a bot token, two HTML files follow in the thread: the slides, then the full report;
 without the `files:write` scope, or with a webhook, each finding's detail follows as messages instead.
 
 > **Mirqab review: shop** · 2026-11-08 to 2026-11-22 (14 days)\
@@ -51,11 +51,13 @@ without the `files:write` scope, or with a webhook, each finding's detail follow
 > • Duplicates: 1\
 > • Invalid: 1\
 > • Foreign keys without an index: 1\
-> _Full report: the HTML file in this thread; open it in a browser._
+> _In this thread: the slides and the full report, two HTML files to open in a browser._
 
-The HTML report is one self-contained page (no scripts, no external requests, light and dark, printable to PDF): a
-summary and contents, then each finding with its numbers, statement, plan and trial evidence, copyable DDL and
-expected saving, and index hygiene as tables.
+The slides are a [Slideify](https://github.com/alialhawas/mirqab/blob/dev/docs/setup.md#the-slides) deck: where the
+time goes, one slide per finding with its numbers drawn to scale and how it was tested, index hygiene, and what to do
+first. The full report is one self-contained page (no scripts, no external requests, light and dark, printable to
+PDF): a summary and contents, then each finding with its numbers, statement, plan and trial evidence, copyable DDL
+and expected saving, and index hygiene as tables.
 
 ## Read-only by design
 
@@ -83,9 +85,9 @@ Full detail: [Read-only guarantee](https://github.com/alialhawas/mirqab/blob/dev
 ```bash
 uv tool install mirqab      # or: pipx install mirqab
 mirqab init                 # database, Slack, LLM; writes ~/.config/mirqab/config.toml (0600)
-mirqab run --dry-run        # prints the Slack messages, writes mirqab-YYYY-MM-DD.md and .html; sends nothing
+mirqab run --dry-run        # prints the Slack messages, writes the .md report, slides and HTML report; sends nothing
 mirqab run                  # collect, analyse, post
-mirqab report review.json   # the HTML report again from a saved `mirqab run --json`, without a database
+mirqab report review.json   # the slides and HTML report again from a saved `mirqab run --json`, no database
 mirqab schedule             # prints a crontab and a GitHub Actions workflow
 mirqab status               # what is set up, the snapshot history, and what to do next
 ```

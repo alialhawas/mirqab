@@ -80,6 +80,33 @@ and expected saving, and index hygiene as tables.
 
 Full detail: [Read-only guarantee](https://github.com/alialhawas/mirqab/blob/dev/docs/read-only.md).
 
+## Set up
+
+![Installing Mirqab, answering mirqab init, then check, snapshot, status, a dry run and schedule](media/setup.gif)
+
+A real run against a throwaway database with invented shop data
+([MP4](https://github.com/alialhawas/mirqab/blob/dev/media/setup.mp4),
+[how it was recorded](https://github.com/alialhawas/mirqab/blob/dev/media/README.md)).
+
+1. Install Mirqab.\
+   `uv tool install mirqab`
+2. Run it on its own the first time. It explains the path and offers to start `mirqab init`.\
+   `mirqab`
+3. Answer the wizard. Choose `postgres` and paste the DSN of a read-only role; `init` prints the SQL that creates
+   one. Confirm the application roles it suggests, then choose Slack and an LLM (either can be `none`) and the
+   review period. It writes `~/.config/mirqab/config.toml`.
+4. Check the connection and the role's privileges.\
+   `mirqab check`
+5. Store today's counters, then see where you stand.\
+   `mirqab snapshot` and `mirqab status`
+6. Preview a review. Nothing is sent.\
+   `mirqab run --dry-run`
+7. Schedule the daily snapshot. This prints a cron line and a GitHub Actions workflow.\
+   `mirqab schedule`
+
+The recording answers `none` for Slack and the LLM and skips the staging trial. Every question is explained in
+[Set-up](https://github.com/alialhawas/mirqab/blob/dev/docs/setup.md#mirqab-init).
+
 ## Quick start
 
 ```bash

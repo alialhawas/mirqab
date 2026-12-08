@@ -52,6 +52,7 @@ class FakeChannel:
         self.posted: list[dict] = []
         self.clock = max([NOW] + [float(m["ts"]) for t in threads.values() for m in t])
         self.under_top: dict[str, list[dict]] = {}
+        self.fail_posts = False
 
     def tick(self) -> str:
         self.clock += 1
@@ -82,6 +83,8 @@ class FakeChannel:
             messages = self.threads.get(form["ts"]) or self.under_top[form["ts"]]
             return httpx.Response(200, json={"ok": True, "messages": messages})
         if method == "chat.postMessage":
+            if self.fail_posts:
+                return httpx.Response(200, json={"ok": False, "error": "not_in_channel"})
             body = json.loads(request.content)
             self.posted.append(body)
             at = self.tick()
@@ -192,7 +195,7 @@ def test_a_question_goes_to_the_llm_with_the_thread_and_the_answer_is_escaped_an
     assert texts(channel) == ["Finding 1 reads 507 blocks &lt; 1 row with ****"]
     rv, turns = seen[0]
     assert rv.database == r.database and len(rv.findings) == len(r.findings)
-    assert turns == [("assistant", "*Mirqab review: shop*"), ("user", "3"),
+    assert turns == [("user", "3"),
                      ("assistant", "Pull request for finding 3 (orders): https://x/pull/4"),
                      ("user", "why is finding 1 slow?")]
 
@@ -362,3 +365,155 @@ def test_listen_once_answers_without_a_database_or_state(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert texts(channel) == [help_text(False)]
     assert "answered thread" in result.output and TOKEN not in result.output
+
+
+# --- safety -----------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("url", ["https://evil.example.com/report.html", "http://files.slack.com/files-pri/T1-F1/r",
+                                 "https://files.slack.com.evil.example.com/r", "https://slack.com@evil.example.com/r",
+                                 "file:///etc/passwd", "not a url"])
+def test_the_token_is_sent_only_to_slack_file_hosts(url):
+    from mirqab.slack import SlackError
+
+    requests = []
+    bot = BotTransport(TOKEN, "C1", transport=httpx.MockTransport(lambda r: requests.append(r) or httpx.Response(200)))
+    with pytest.raises(SlackError):
+        bot.download(url)
+    assert requests == []
+    ok = BotTransport(TOKEN, "C1", transport=httpx.MockTransport(
+        lambda r: requests.append(r) or httpx.Response(200, content=b"page")))
+    assert ok.download(FILE_URL) == b"page" and requests[0].headers["Authorization"] == f"Bearer {TOKEN}"
+
+
+class Clock:
+    def __init__(self):
+        self.t = NOW
+
+    def __call__(self):
+        return self.t
+
+
+def test_an_unexpected_error_is_logged_and_the_thread_waits_before_a_retry():
+    r = review()
+    calls = []
+
+    def broken(rv, turns):
+        calls.append(1)
+        raise RuntimeError(f"secret detail {TOKEN}")
+
+    channel = FakeChannel({ROOT: review_thread(r, human("why?", ts(3)))}, page=render_html(r).encode())
+    logs = []
+    ear = listener(channel, answer=broken, logs=logs)
+    clock = ear.now = Clock()
+    assert ear.step() == 0
+    assert logs == [f"2027-01-15T08:00:00Z error: thread {ROOT}: RuntimeError"]
+    replies = channel.calls.count("conversations.replies")
+    clock.t += 30
+    ear.step()
+    assert calls == [1] and channel.calls.count("conversations.replies") == replies
+    clock.t += 31
+    ear.step()
+    assert calls == [1, 1] and channel.posted == []
+    assert TOKEN not in "".join(logs) and "secret" not in "".join(logs)
+
+    def interrupted(rv, turns):
+        raise KeyboardInterrupt
+
+    channel = FakeChannel({ROOT: review_thread(r, human("why?", ts(3)))}, page=render_html(r).encode())
+    with pytest.raises(KeyboardInterrupt):
+        listener(channel, answer=interrupted).step()
+
+
+def test_a_failed_post_counts_against_the_cap_and_is_not_retried_at_once():
+    r = review()
+    calls = []
+    channel = FakeChannel({ROOT: review_thread(r, human("why?", ts(3)))}, page=render_html(r).encode())
+    channel.fail_posts = True
+    logs = []
+    ear = listener(channel, answer=lambda rv, turns: calls.append(1) or "an answer", logs=logs)
+    clock = ear.now = Clock()
+    for _ in range(5):
+        ear.step()
+        clock.t += 5
+    assert calls == [1] and len(ear.threads[ROOT].answers) == 1
+    assert len(logs) == 1 and "not_in_channel" in logs[0]
+    clock.t += 60
+    channel.fail_posts = False
+    ear.step()
+    assert calls == [1, 1] and texts(channel) == ["an answer"]
+
+
+def test_a_capped_thread_is_not_read_until_an_answer_leaves_the_window():
+    r = review()
+    channel = FakeChannel({ROOT: review_thread(r)}, page=render_html(r).encode())
+    ear = listener(channel)
+    clock = ear.now = Clock()
+    for _ in range(ANSWER_CAP + 1):
+        channel.threads[ROOT].append(human("help", channel.tick()))
+        ear.step()
+    assert texts(channel)[-1].startswith("I have answered 20 times")
+    reads = channel.calls.count("conversations.replies")
+    channel.threads[ROOT].append(human("help", channel.tick()))
+    clock.t += 600
+    ear.step()
+    ear.step()
+    assert channel.calls.count("conversations.replies") == reads
+    clock.t += 3600
+    channel.threads[ROOT][-1]["ts"] = f"{clock.t - 60:.6f}"
+    ear.step()
+    assert channel.calls.count("conversations.replies") == reads + 1 and texts(channel)[-1] == help_text(False)
+
+
+# --- pull requests ----------------------------------------------------------------------------------------------------
+
+
+PR_URL = "https://github.com/example/shop/pull/9"
+
+
+def test_an_announced_pull_request_reaches_the_llm():
+    r = review()
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "PR 9 adds it."},
+                                                      "finish_reason": "stop"}], "model": "m"})
+
+    cfg = Config(llm_provider="openai", llm_model="m", llm_base_url="https://llm.example/v1")
+    thread = [bot("*Mirqab review: shop*\nthe summary line", ROOT), bot("", ts(59), files=report_files(r)),
+              bot(f"Pull request for finding 9 (orders): {PR_URL}", ts(30)), human("is the PR merged yet?", ts(2))]
+    channel = FakeChannel({ROOT: thread}, page=render_html(r).encode())
+    listener(channel, answer=lambda rv, turns: llm_mod.answer(rv, turns, cfg,
+                                                               transport=httpx.MockTransport(handler))).step()
+    assert texts(channel) == ["PR 9 adds it."]
+    system, *rest = requests[0]["messages"]
+    assert system["content"].endswith(f"{llm_mod.EARLIER_HEADING}Pull request for finding 9 (orders): {PR_URL}")
+    assert "the summary line" not in system["content"]
+    assert rest == [{"role": "user", "content": "is the PR merged yet?"}]
+
+
+def test_prs_lists_the_recorded_and_the_announced_pull_requests():
+    from datetime import UTC, datetime
+
+    from mirqab.models import DECISION_PR, FOLLOWUP_IN_PROGRESS, Decision, Followup
+
+    r = review()
+    r.followups = [Followup("SELECT on orders", "103", "shop", 5, datetime(2026, 11, 7, tzinfo=UTC),
+                            FOLLOWUP_IN_PROGRESS, current_rank=2, tables=["orders"],
+                            decision=Decision(DECISION_PR, pr_url="https://github.com/example/shop/pull/42"))]
+    other = "https://github.com/example/shop/pull/50"
+    thread = review_thread(r, bot("Pull request for finding 2 (orders): https://github.com/example/shop/pull/42",
+                                  ts(40)),
+                           bot(f"Pull request for finding 4 (events): {other}", ts(39)), human("PRs?", ts(2)))
+    channel = FakeChannel({ROOT: thread}, page=render_html(r).encode())
+    listener(channel).step()
+    assert texts(channel) == ["*Pull requests*\n"
+                              "• <https://github.com/example/shop/pull/42|PR #42>: orders (finding 2)\n"
+                              f"• finding 4 (events): {other}"]
+    empty = FakeChannel({ROOT: review_thread(review(), human("pull requests", ts(2)))},
+                        page=render_html(review()).encode())
+    listener(empty).step()
+    assert texts(empty) == ["No pull request is recorded for this review. Record one with `mirqab decide <finding> "
+                            "--pr <url>` (add `--announce` to post it here)."]
+    assert "`prs`: the pull requests" in help_text(False)

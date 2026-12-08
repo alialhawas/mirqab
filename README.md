@@ -43,7 +43,7 @@ and expected saving, and index hygiene as tables.
 
 ## Questions in Slack
 
-`mirqab listen` answers questions in a review's thread: `3` for finding 3, `sql 3` for its statement, `indexes`,
+`mirqab listen` answers questions in a review's thread: `3` for finding 3, `sql 3` for its statement, `indexes`, `prs`,
 `help`, and, with an LLM configured, any other question about the review. It reads the review from the full report
 attached in the thread, so it needs the Slack bot token (with `files:read` and `channels:history` or
 `groups:history`) and, for free-form questions, the LLM key. It needs no database and no state file. Run one copy,

@@ -325,14 +325,27 @@ free-form questions, the LLM key.
   joins and other system messages, messages that mention someone else but not the bot, and messages older than
   `--max-age-minutes`. Each pending question gets one reply in the thread.
 - **Commands** (no LLM): `3` or `finding 3` posts finding 3 in detail, `sql 3` its statement, `indexes` the index
-  clean-up, `help` the list. An unknown number names the findings that exist.
+  clean-up, `prs` (or `pull requests`) the recorded pull requests with their links and those announced in the
+  thread, `help` the list. An unknown number names the findings that exist.
 - **Other questions** go to the configured LLM with the review's data and the thread so far. It answers from that
   data only, in plain text. Without an LLM, or when the call fails, the reply is the help text (with one line saying
   why the LLM did not answer).
-- **Limits.** At most 20 answers per thread per hour; the 21st question gets one note. Every reply is redacted like
+- **Limits.** At most 20 answers per thread per hour; the 21st question gets one note, and the thread is not read
+  again until an answer leaves the hour. After a failure in a thread (Slack refuses the reply, or an unexpected
+  error) the thread is left alone for 60 seconds. Every reply is redacted like
   the rest of Mirqab's output.
 - **When the thread has no report** (the review was posted without `files:write`, or by an older Mirqab), it replies
   once that it cannot read the review and which scopes to add.
+
+### What the listener sends to the LLM
+
+For a question that is not a command, the listener sends the same review evidence that the
+[explanations](#what-is-sent-to-the-llm) send, read from the full report in the thread, plus the messages of that
+thread: the people's questions and Mirqab's earlier short replies, including announced pull requests. The long
+detail replies and the summary are left out. Nothing comes from the database: the listener has no database access.
+The evidence holds no pull-request URL; `prs` gives the links without the LLM.
+
+### Running it
 
 ```bash
 mirqab listen                     # poll the channel every 5 s until stopped

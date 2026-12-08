@@ -7,6 +7,7 @@ from mirqab import projection as P
 from mirqab.analyze.indexes import UNUSED_CAUTION
 from mirqab.analyze.statements import FIRST_RUN_NOTE
 from mirqab.models import (
+    DECISION_PR,
     FOLLOWUP_APPLIED,
     FOLLOWUP_DECLINED,
     FOLLOWUP_IN_PROGRESS,
@@ -90,6 +91,11 @@ SUMMARY_TARGET = 1100
 FOLLOWUP_PRIORITY = (FOLLOWUP_IN_PROGRESS, FOLLOWUP_DECLINED, FOLLOWUP_OPEN, FOLLOWUP_STOPPED)
 MORE_IN_THREAD = " more in the thread."
 DETAILS_BELOW = " Details below."
+STYLE_SHORT, STYLE_FULL = "short", "full"
+SHORT_FINDINGS = 5
+SHORT_LINE = 140
+SHORT_PR_LIMIT = 3
+NO_CHANGE_SHORT = "no change proposed"
 
 
 def esc(text: str) -> str:
@@ -116,6 +122,7 @@ THREAD_POINTER = "_Full detail in the thread._"
 ATTACHED_POINTER = "_In this thread: the slides and the full report, two HTML files to open in a browser._"
 WEBHOOK_POINTER = "_Full detail below._"
 WEBHOOK_CUT_POINTER = "_Detail below is shortened; the full report has all of it._"
+SHORT_ATTACHED_POINTER = "_Slides and full report in this thread. Reply here to ask about a finding._"
 DETAILS_IN_REPORT = " Details in the full report."
 MORE_IN = re.compile(r"( more(?: findings?)?) in the thread\.")
 
@@ -127,11 +134,20 @@ def _retarget(text: str, where: str, details: str) -> str:
 
 @dataclass
 class SlackReport:
+    """`style` "full": the summary has a block per finding, and the details go into the thread when the files cannot
+    be attached. "short": a line per finding, and the details stay in the full report."""
     summary: str
     details: list[str] = field(default_factory=list)
+    style: str = STYLE_FULL
+
+    @property
+    def short(self) -> bool:
+        return self.style == STYLE_SHORT
 
     def summary_message(self, attached: bool = False) -> str:
         """The first message. `attached`: the slides and the full report go into the thread as files, not as replies."""
+        if self.short:
+            return f"{self.summary}\n{SHORT_ATTACHED_POINTER}" if attached else self.summary
         if attached:
             return _retarget(self.summary, "in the full report", DETAILS_IN_REPORT) + "\n" + ATTACHED_POINTER
         return f"{self.summary}\n{THREAD_POINTER}" if self.details else self.summary
@@ -140,9 +156,16 @@ class SlackReport:
         return [part for detail in self.details for part in split_message(detail)]
 
     def thread_messages(self) -> list[str]:
+        """What the bot posts when the files are not attached: in the short style the summary alone."""
+        if self.short:
+            return split_message(self.summary_message())
         return split_message(self.summary_message()) + self.detail_messages()
 
     def webhook_message(self, report_path: str | None) -> str:
+        if self.short:
+            pointer = f"_Detail in the full report: {esc(report_path)}_" if report_path else \
+                "_Detail in the full report._"
+            return truncate(self.summary, SLACK_LIMIT - len(pointer) - 1) + "\n" + pointer
         footer = f"\n\n_Full report: {esc(report_path)}_" if report_path else ""
         summary = _retarget(self.summary, "below", DETAILS_BELOW)
         if not self.details:
@@ -655,10 +678,143 @@ def render_other_users(review: Review) -> str | None:
     return "\n".join(lines)
 
 
-def render_slack(review: Review) -> SlackReport:
-    report = SlackReport(render_summary(review))
+KIND_PREFIX = re.compile(r"^[A-Z]+ on ")
+PR_NUMBER = re.compile(r"/(\d+)/?(?:[?#].*)?$")
+LINK_SAFE = re.compile(r"https?://[^\s|<>]+")
+
+
+def _tables_subject(tables: list[str]) -> str:
+    names = [t.rsplit(".", 1)[-1] for t in tables]
+    return ", ".join(names) if len(names) <= 2 else f"{names[0]} +{len(names) - 1}"
+
+
+def label_subject(label: str, tables: list[str] | tuple = ()) -> str:
+    """A stored or followed-up finding's subject in a few words: its caller, or its tables without the statement kind
+    and the schema."""
+    match = KIND_PREFIX.match(label)
+    if match is None:
+        return label
+    return _tables_subject(list(tables) or label[match.end():].split(", "))
+
+
+def subject(f: Finding) -> str:
+    if f.caller:
+        return f.caller
+    return _tables_subject(f.tables) if f.tables else f.kind
+
+
+def short_change(f: Finding) -> str:
+    if f.candidate_index:
+        return f"add {index_text(f.candidate_index)}"
+    if f.option:
+        clause = _first_clause(f.option).rstrip(".")
+        return esc(clause[:1].lower() + clause[1:] if clause[1:2].islower() else clause)
+    if (c := f.statistics) is not None:
+        return f"add extended statistics on {esc(c.qualified)} ({esc(', '.join(c.columns))})"
+    return NO_CHANGE_SHORT
+
+
+def pr_label(url: str) -> str:
+    match = PR_NUMBER.search(url)
+    return f"PR #{match.group(1)}" if match else "pull request"
+
+
+def pr_link(url: str) -> str:
+    """A Slack link to a pull request, labelled with its number when the URL ends in one."""
+    if LINK_SAFE.fullmatch(url):
+        return f"<{url.replace('&', '&amp;')}|{pr_label(url)}>"
+    return f"{pr_label(url)} {esc(url)}"
+
+
+def pull_requests(review: Review) -> list[Followup]:
+    """The follow-ups with a recorded pull request."""
+    return [fu for fu in review.followups if fu.decision is not None and fu.decision.kind == DECISION_PR
+            and fu.decision.pr_url]
+
+
+def _cut(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    cut = re.sub(r"&[a-z]*$", "", text[: max(0, limit - 1)].rstrip())
+    if cut.count("`") % 2:
+        cut = cut[: cut.rindex("`")].rstrip()
+    return cut + "…"
+
+
+def finding_line(f: Finding, prs: dict[str, str]) -> str:
+    line = _cut(f"{f.rank}. {esc(subject(f))} · {fmt.pct(f.share_pct)} · {short_change(f)}", SHORT_LINE)
+    if url := prs.get(f.statement.queryid):
+        line += f" · {pr_link(url)}"
+    return line
+
+
+def overview_line(review: Review) -> str:
+    parts = [fmt.plural(len(review.findings), "finding"), f"{fmt.pct(review.covered_share_pct)} of database time"]
+    t = review.projection
+    if t is not None and (t.estimated or t.ceilings or t.not_counted):
+        if not nothing_counted(t):
+            parts.append(f"expected saving ~{fmt.pct(t.share_saved_pct)}")
+        elif t.ceilings:
+            parts.append(f"up to {fmt.pct(t.ceiling_share_pct)} from changes Mirqab cannot test")
+    if review.period is not None and review.period.first_run:
+        parts.append("totals since the statistics reset")
+    return " · ".join(parts)
+
+
+def index_line(review: Review) -> str:
+    h = review.hygiene
+    parts = []
+    if h.unused:
+        parts.append(f"{len(h.unused)} unused ({fmt.size(h.unused_bytes)})")
+    if h.duplicates:
+        parts.append(fmt.plural(len(h.duplicates), "duplicate"))
+    if h.invalid:
+        parts.append(f"{len(h.invalid)} invalid")
+    if h.fk_missing:
+        parts.append(fmt.plural(len(h.fk_missing), "foreign key without an index", "foreign keys without an index"))
+    return "Indexes: " + " · ".join(parts) if parts else ""
+
+
+def pull_request_line(followups: list[Followup]) -> str:
+    items = [f"{pr_link(fu.decision.pr_url)} ({esc(label_subject(fu.label, fu.tables))})"
+             for fu in followups[:SHORT_PR_LIMIT]]
+    more = f" +{len(followups) - SHORT_PR_LIMIT} more" if len(followups) > SHORT_PR_LIMIT else ""
+    return "Pull requests: " + ", ".join(items) + more
+
+
+def render_short_summary(review: Review) -> str:
+    """The short first Slack message: a line per top finding, recorded pull requests and the index counts."""
+    if not review.findings:
+        return _retarget(render_summary(review), "in the full report", DETAILS_IN_REPORT)
+    recorded = pull_requests(review)
+    prs = {fu.queryid: fu.decision.pr_url for fu in recorded}
+    shown = review.findings[:SHORT_FINDINGS]
+    lines = [header_line(review), overview_line(review), *(finding_line(f, prs) for f in shown)]
+    if rest := len(review.findings) - len(shown):
+        lines.append(f"+{rest} more in the full report")
+    on_lines = {f.statement.queryid for f in shown}
+    seen: set[tuple[str, str]] = set()
+    others = []
+    for fu in recorded:
+        key = (fu.queryid, fu.decision.pr_url)
+        if fu.queryid not in on_lines and key not in seen:
+            seen.add(key)
+            others.append(fu)
+    if others:
+        lines.append(pull_request_line(others))
+    if indexes := index_line(review):
+        lines.append(indexes)
+    return "\n".join(lines)
+
+
+def render_slack(review: Review, style: str = STYLE_FULL) -> SlackReport:
+    """The Slack messages. A stopped review is one message in either style."""
     if review.stopped:
-        return report
+        return SlackReport(render_summary(review))
+    if style == STYLE_SHORT:
+        report = SlackReport(render_short_summary(review), style=STYLE_SHORT)
+    else:
+        report = SlackReport(render_summary(review))
     report.details = [render_report_details(review), *(render_finding(f, review) for f in review.findings)]
     if followups := render_followups(review):
         report.details.append(followups)

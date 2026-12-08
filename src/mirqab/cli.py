@@ -34,6 +34,7 @@ from mirqab.config import (
     save_config,
     to_toml,
 )
+from mirqab.listen import CHANNEL_ID, Listener, llm_answer
 from mirqab.models import (
     COMPARE_IMPROVED,
     DECISION_DECLINED,
@@ -48,7 +49,16 @@ from mirqab.readonly import ReadOnlyReport
 from mirqab.report_deck import deck_filename, write_deck
 from mirqab.report_html import html_filename, write_html
 from mirqab.report_markdown import write_markdown
-from mirqab.slack import WEBHOOK_NOT_ATTACHED, BotTransport, SlackError, WebhookTransport, check_token, create_app_url
+from mirqab.report_slack import esc, label_subject
+from mirqab.slack import (
+    WEBHOOK_NOT_ATTACHED,
+    BotTransport,
+    SlackError,
+    WebhookTransport,
+    check_token,
+    create_app_url,
+    not_attached_note,
+)
 from mirqab.sources import make_source, source_name
 from mirqab.sources.base import Source, SourceError
 from mirqab.sources.postgres import build_dsn
@@ -397,14 +407,14 @@ def _run(dry_run: bool, period_days: int | None, output: Path | None, no_slack: 
     review.delivery.report_path = str(path)
     write_markdown(review, path)
     write_deck(review, slides_path)
-    write_html(review, html_path)
+    write_html(review, html_path, cfg.secrets())
     if dry_run:
         _print_dry_run(review, cfg, path, say)
     else:
         say(f"Reports written to {path}, {slides_path} and {html_path}")
     if not (dry_run or no_slack):
         try:
-            sent = api.post_to_slack(review, cfg)
+            sent = api.post_to_slack(review, cfg, state_path=state or default_state_path())
         except SlackError as exc:
             review.delivery.error = redact(str(exc), cfg.secrets())
             if json_out:
@@ -448,12 +458,27 @@ def _emit(review: Review, cfg: Config) -> None:
 
 
 def _print_dry_run(review: Review, cfg: Config, path: Path, say) -> None:
-    report = api.render_slack(review)
+    report = api.render_slack(review, cfg.slack_style)
+    say(f"----- Slack style: {cfg.slack_style} ([slack] style is \"short\" or \"full\") -----")
     if cfg.slack_method == "webhook":
         text = report.webhook_message(str(path))
-        say(f"----- Slack message 1 of 1 (webhook: summary, then detail, {len(text)} chars) -----")
+        what = "summary" if report.short else "summary, then detail"
+        say(f"----- Slack message 1 of 1 (webhook: {what}, {len(text)} chars) -----")
         say(text)
         say(f"----- {WEBHOOK_NOT_ATTACHED} -----")
+    elif report.short:
+        summary = report.summary_message(attached=True)
+        say(f"----- Slack message 1 of 1 (summary, {len(summary)} chars) -----")
+        say(summary)
+        say(f"----- Attached in its thread: the slides ({deck_filename(review)}), then the full report "
+            f"({html_filename(review)}) -----")
+        fallback = [*report.thread_messages(), f"_{not_attached_note(SlackError('', code='missing_scope'), True)}_"]
+        say("----- Without the files:write scope the report is not attached; the summary and one thread reply are "
+            "posted instead -----")
+        for i, text in enumerate(fallback):
+            label = "summary" if i == 0 else "thread reply"
+            say(f"----- Slack message {i + 1} of {len(fallback)} ({label}, {len(text)} chars) -----")
+            say(text)
     else:
         summary = report.summary_message(attached=True)
         say(f"----- Slack message 1 of 1 (summary, {len(summary)} chars) -----")
@@ -577,12 +602,17 @@ def decide(
     = None,
     pr: Annotated[str | None, typer.Option("--pr", help="URL of the pull request that makes the change.")] = None,
     clear: Annotated[bool, typer.Option("--clear", help="Remove the recorded decision.")] = False,
+    announce: Annotated[bool, typer.Option(
+        "--announce", help="With --pr: also post the pull request in the Slack thread of the review that holds the "
+                           "finding (bot token only).")] = False,
     config: ConfigOpt = None,
     state: StateOpt = None,
 ) -> None:
     """Record what was decided about a finding; later reviews report it under "Since the last review"."""
     if sum((declined is not None, pr is not None, clear)) != 1:
         _fail("give exactly one of --declined \"reason\", --pr <url> or --clear", code=2)
+    if announce and pr is None:
+        _fail("--announce goes with --pr", code=2)
     if (declined is not None and not declined.strip()) or (pr is not None and not pr.strip()):
         _fail("--declined needs a reason and --pr a pull request URL", code=2)
     cfg = _load(config)
@@ -608,11 +638,74 @@ def decide(
         decision = (Decision(DECISION_DECLINED, reason=declined.strip()) if declined is not None
                     else Decision(DECISION_PR, pr_url=pr.strip()))
         store.set_decision(stored.source_key, f.queryid, decision)
+        what = (f"declined ({decision.reason})" if decision.kind == DECISION_DECLINED
+                else f"change in progress ({decision.pr_url})")
+        typer.echo(f"Recorded for {where}: {what}. It applies to later reviews until "
+                   f"`mirqab decide {f.queryid} --clear`.")
+        if announce:
+            _announce(cfg, store, stored, f, decision.pr_url)
     finally:
         store.close()
-    what = (f"declined ({decision.reason})" if decision.kind == DECISION_DECLINED
-            else f"change in progress ({decision.pr_url})")
-    typer.echo(f"Recorded for {where}: {what}. It applies to later reviews until `mirqab decide {f.queryid} --clear`.")
+
+
+def _announce(cfg: Config, store: StateStore, stored, f, url: str) -> None:
+    """Post the pull request in the review's thread. Every refusal is a note: the decision is recorded either way."""
+    def note(text: str) -> None:
+        err.print(f"[yellow]note:[/yellow] {escape(redact(text, cfg.secrets()))}", soft_wrap=True)
+
+    if cfg.slack_method != "bot" or not cfg.slack_configured():
+        return note("not announced in Slack: posting in a thread needs [slack] method = \"bot\" with a token.")
+    thread = store.thread(stored.id)
+    if thread is None:
+        return note(f"not announced in Slack: the review of {fmt.day(stored.generated_at)} has no stored Slack thread "
+                    "(it was not posted with a bot token by this version of Mirqab).")
+    if store.announced(stored.id, f.queryid, url):
+        return note("not announced again: this pull request was already posted in the review's thread.")
+    channel_id, thread_ts = thread
+    text = f"Pull request for finding {f.rank} ({esc(label_subject(f.label, f.tables))}): {esc(url)}"
+    bot = BotTransport(cfg.slack_token, channel_id)
+    try:
+        bot.post(text, thread_ts=thread_ts)
+    except SlackError as exc:
+        return note(f"not announced in Slack: {exc}")
+    finally:
+        bot.close()
+    store.save_announcement(stored.id, f.queryid, url)
+    typer.echo("Posted it in the review's Slack thread.")
+
+
+@app.command()
+def listen(
+    poll_seconds: Annotated[float, typer.Option("--poll-seconds", min=2, help="Seconds between two looks at the "
+                                                                              "channel.")] = 5,
+    days: Annotated[int, typer.Option("--days", min=1, help="How far back review threads are watched.")] = 7,
+    max_age_minutes: Annotated[int, typer.Option(
+        "--max-age-minutes", min=1, help="Messages older than this are never answered, so a restart does not answer "
+                                         "old messages.")] = 60,
+    once: Annotated[bool, typer.Option("--once", help="Look once, answer, and exit.")] = False,
+    config: ConfigOpt = None,
+) -> None:
+    """Answer questions in the threads of the reviews in the Slack channel. Needs [slack] with a bot token and,
+    optionally, [llm]; no database and no state file. Runs until stopped (Ctrl-C or SIGTERM)."""
+    cfg = _load(config)
+    if cfg.slack_method != "bot" or not cfg.slack_token:
+        _fail("listening needs a Slack bot token: set [slack] method = \"bot\" and MIRQAB_SLACK_TOKEN", cfg, code=2)
+    if not CHANNEL_ID.fullmatch(cfg.slack_channel):
+        _fail("set [slack] channel to the channel id (C… or G…); a name or a member id cannot be read", cfg, code=2)
+    bot = BotTransport(cfg.slack_token, cfg.slack_channel)
+    listener = Listener(cfg, bot, answer=llm_answer(cfg), days=days, max_age_minutes=max_age_minutes)
+    try:
+        try:
+            listener.start()
+        except SlackError as exc:
+            _fail(f"could not check the bot token: {exc}", cfg, code=2)
+        answers = "with the LLM" if cfg.llm_enabled() else "commands only (no LLM configured)"
+        err.print(escape(f"Listening in {cfg.slack_channel} as {listener.user_id}, {answers}. Threads from the last "
+                         f"{fmt.plural(days, 'day')}; messages older than {max_age_minutes} min are not answered."),
+                  soft_wrap=True)
+        listener.run(poll_seconds, once=once)
+    finally:
+        bot.close()
 
 
 @app.command()
@@ -701,7 +794,8 @@ A webhook posts one message per review and cannot attach the HTML report; detail
 Markdown report."""
 
 SLACK_BOT_STEPS = """1. Sign in and pick the workspace.
-2. Check the summary (two bot scopes: chat:write to post, files:write to attach the HTML report) and click Create.
+2. Check the summary and click Create. The bot scopes: chat:write to post, files:write to attach the reports, and,
+   for answering questions in Slack (`mirqab listen`, optional), files:read with channels:history or groups:history.
 3. Click Install to Workspace and allow it.
 4. Open OAuth & Permissions and copy the "Bot User OAuth Token" (it starts with xoxb-)."""
 
@@ -1012,8 +1106,8 @@ def _print_trial_check(dsn: str, cfg: Config) -> trial_mod.TrialCheck:
 
 def _slack_app_guide(no_browser: bool) -> None:
     url = create_app_url()
-    console.print("Create a Slack app for Mirqab from this link. It is prefilled with two bot scopes, chat:write and "
-                  "files:write:")
+    console.print("Create a Slack app for Mirqab from this link. It is prefilled with its bot scopes: chat:write and "
+                  "files:write to post, files:read, channels:history and groups:history to answer questions:")
     console.print(url, soft_wrap=True, markup=False)
     if not no_browser:
         try:
@@ -1040,6 +1134,8 @@ def _ask_slack_token(cfg: Config, ask, yes: bool) -> str:
         console.print(f"Token works: workspace {escape(result.team)}, bot {escape(result.bot)}.")
         for warning in result.warnings:
             err.print(f"[yellow]warning:[/yellow] {escape(warning)}")
+        for note in result.notes:
+            console.print(escape(note), soft_wrap=True)
         return token
 
 

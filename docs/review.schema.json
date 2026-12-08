@@ -132,7 +132,24 @@
           "properties": {
             "posted": {"type": "boolean"},
             "messages": {"type": "integer", "minimum": 0},
-            "error": {"$ref": "#/$defs/nullableString"}
+            "error": {"$ref": "#/$defs/nullableString"},
+            "channel_id": {
+              "$ref": "#/$defs/nullableString",
+              "description": "The channel id the bot posted the summary to; null for a webhook or when nothing was posted. Missing in documents of earlier engines."
+            },
+            "thread_ts": {
+              "$ref": "#/$defs/nullableString",
+              "description": "The Slack ts of the bot's summary, the thread later replies go into; null for a webhook or when nothing was posted. Missing in documents of earlier engines."
+            },
+            "attached": {
+              "type": "array",
+              "items": {"type": "string"},
+              "description": "The file names attached in the summary's thread, in order; empty when none were. Missing in documents of earlier engines."
+            },
+            "not_attached": {
+              "$ref": "#/$defs/nullableString",
+              "description": "Why the files were not attached, and how to change that; null when they were or nothing was posted. Missing in documents of earlier engines."
+            }
           }
         },
         "report_path": {"$ref": "#/$defs/nullableString", "description": "The Markdown report written by this run."}

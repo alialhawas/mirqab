@@ -932,6 +932,8 @@ class Delivery:
     report_path: str | None = None
     attached: list[str] = field(default_factory=list)
     not_attached: str = ""
+    channel_id: str = ""
+    thread_ts: str = ""
 
 
 @dataclass
@@ -966,6 +968,7 @@ class Review:
     followups: list[Followup] = field(default_factory=list)
     delivery: Delivery = field(default_factory=Delivery)
     projection: ProjectionTotal | None = None
+    stored_id: int | None = None
 
     @property
     def covered_share_pct(self) -> float:

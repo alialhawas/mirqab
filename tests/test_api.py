@@ -110,10 +110,12 @@ def test_post_to_slack_bot_and_webhook(source, tmp_path, monkeypatch):
     slack = FakeSlack()
     monkeypatch.setattr(api, "BotTransport", lambda token, channel: BotTransport(
         token, channel, transport=slack.transport))
+    page = mirqab.render_html(review)
     sent = mirqab.post_to_slack(review, cfg(slack_method="bot", slack_token="xoxb-1", slack_channel="C1"))
     assert sent == len(slack.messages) == 1
     assert slack.messages[0]["text"] == mirqab.render_slack(review).summary_message(attached=True)
-    assert slack.uploaded == [mirqab.render_deck(review).encode(), mirqab.render_html(review).encode()]
+    assert slack.uploaded == [mirqab.render_deck(review).encode(), page.encode()]
+    assert (review.delivery.channel_id, review.delivery.thread_ts) == ("C0123ABCD", "1700000000.000001")
     names = ["mirqab-shop-2026-11-22-slides.html", "mirqab-shop-2026-11-22-details.html"]
     assert [r["filename"] for r in slack.upload_requests] == names
     assert [f["title"] for f in slack.completed[0]["files"]] == ["Mirqab review slides: shop", "Mirqab review: shop"]
@@ -121,14 +123,15 @@ def test_post_to_slack_bot_and_webhook(source, tmp_path, monkeypatch):
     assert review.delivery.attached == names and review.delivery.not_attached == ""
     slack = FakeSlack(scopes=("chat:write",))
     sent = mirqab.post_to_slack(review, cfg(slack_method="bot", slack_token="xoxb-1", slack_channel="C1"))
-    assert sent == len(slack.messages) == len(mirqab.render_slack(review).thread_messages())
+    assert sent == len(slack.messages) == len(mirqab.render_slack(review).thread_messages()) + 1 == 2
     assert review.delivery.attached == [] and "files:write" in review.delivery.not_attached
+    assert slack.messages[1]["text"] == f"_{review.delivery.not_attached}_"
     hooks = []
     monkeypatch.setattr(api, "WebhookTransport", lambda url: WebhookTransport(
         url, transport=httpx.MockTransport(lambda r: hooks.append(json.loads(r.content)) or httpx.Response(200))))
     review.delivery.report_path = "/reports/shop.md"
     assert mirqab.post_to_slack(review, cfg(slack_method="webhook", slack_webhook_url="https://hooks.example/x")) == 1
-    assert hooks[0]["text"].endswith("_Full report: /reports/shop.md_")
+    assert hooks[0]["text"].endswith("_Detail in the full report: /reports/shop.md_")
     assert review.delivery.attached == [] and "webhook cannot upload files" in review.delivery.not_attached
     with pytest.raises(mirqab.SlackError):
         monkeypatch.setattr(api, "WebhookTransport", lambda url: WebhookTransport(

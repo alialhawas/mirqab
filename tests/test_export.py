@@ -89,7 +89,9 @@ def test_full_fixture_covers_what_the_wrappers_test():
 
 def test_review_to_dict_matches_the_document_the_fixtures_hold():
     assert export.review_to_dict(full_review())["findings"][1]["trial"]["status"] == "confirmed"
-    assert export.review_to_dict(stopped_review())["slack"] == {"posted": True, "messages": 1, "error": None}
+    assert export.review_to_dict(stopped_review())["slack"] == {
+        "posted": True, "messages": 1, "error": None, "channel_id": None, "thread_ts": None, "attached": [],
+        "not_attached": None}
 
 
 # --- mirqab run --json ----------------------------------------------------------------------------------------
@@ -117,7 +119,8 @@ def test_json_dry_run_prints_one_document_and_nothing_else(env):
     doc = json.loads(result.stdout)
     VALIDATOR.validate(doc)
     assert doc["database"] == "shop" and len(doc["findings"]) == 7
-    assert doc["slack"] == {"posted": False, "messages": 0, "error": None}
+    assert doc["slack"] == {"posted": False, "messages": 0, "error": None,
+                            "channel_id": None, "thread_ts": None, "attached": [], "not_attached": None}
     assert doc["report_path"] == str(tmp / "r.md") and (tmp / "r.md").exists()
     assert "----- Slack message 1 of" in result.stderr and "nothing was sent" in result.stderr
     assert "hunter2" not in result.stdout and TOKEN not in result.stdout
@@ -132,14 +135,17 @@ def test_json_run_posts_and_reports_the_count(env, monkeypatch):
     assert result.exit_code == 0, result.output
     doc = json.loads(result.stdout)
     VALIDATOR.validate(doc)
-    assert doc["slack"] == {"posted": True, "messages": 1, "error": None} and len(slack.messages) == 1
+    names = ["mirqab-shop-2026-11-22-slides.html", "mirqab-shop-2026-11-22-details.html"]
+    assert doc["slack"] == {"posted": True, "messages": 1, "error": None, "channel_id": "C0123ABCD",
+                            "thread_ts": "1700000000.000001", "attached": names, "not_attached": None}
+    assert len(slack.messages) == 1
     assert "Posted 1 Slack message(s)." in result.stderr
     assert ("Attached the slides (mirqab-shop-2026-11-22-slides.html) and the full report "
             "(mirqab-shop-2026-11-22-details.html) in the summary's thread.") in result.stderr
     assert slack.uploaded == [(tmp / "r-slides.html").read_bytes(), (tmp / "r-details.html").read_bytes()]
 
 
-def test_run_without_files_write_posts_the_replies_and_still_succeeds(env, monkeypatch):
+def test_run_without_files_write_posts_the_summary_and_the_note_and_still_succeeds(env, monkeypatch):
     tmp, config = env
     slack = FakeSlack(scopes=("chat:write",))
     monkeypatch.setattr(api, "BotTransport", lambda token, channel: BotTransport(
@@ -147,13 +153,15 @@ def test_run_without_files_write_posts_the_replies_and_still_succeeds(env, monke
     result = run(tmp, config)
     assert result.exit_code == 0, result.output
     doc = json.loads(result.stdout)
-    assert doc["slack"] == {"posted": True, "messages": len(slack.messages), "error": None}
-    assert len(slack.messages) > 1 and slack.completed == []
-    assert f"Posted {len(slack.messages)} Slack message(s)." in result.stderr
-    note = [line for line in result.stderr.splitlines() if "not attached" in line]
-    assert note == ["note: The slides and the HTML report were not attached: the bot token lacks the files:write "
-                    "scope, so the details were posted as thread replies. To attach them, add the files:write bot "
-                    "scope under OAuth & Permissions in the Slack app, then reinstall the app to the workspace."]
+    note = ("The slides and the HTML report were not attached: the bot token lacks the files:write scope. To attach "
+            "them, add the files:write bot scope under OAuth & Permissions in the Slack app, then reinstall the app "
+            "to the workspace.")
+    assert doc["slack"] == {"posted": True, "messages": 2, "error": None, "channel_id": "C0123ABCD",
+                            "thread_ts": "1700000000.000001", "attached": [], "not_attached": note}
+    assert len(slack.messages) == 2 and slack.completed == []
+    assert slack.messages[1]["text"] == f"_{note}_"
+    assert "Posted 2 Slack message(s)." in result.stderr
+    assert [line for line in result.stderr.splitlines() if "not attached" in line] == [f"note: {note}"]
     assert TOKEN not in result.stderr
 
 
@@ -165,6 +173,12 @@ def test_a_saved_review_loads_back_to_the_same_document(name):
     assert render_html(review).startswith("<!doctype html>")
     assert render_deck(review).startswith("<!DOCTYPE html>")
     assert render_markdown(review).startswith("# Mirqab review: shop")
+
+
+def test_load_review_takes_a_parsed_document_too():
+    doc = json.loads((FIXTURES / "review.json").read_text())
+    assert export.review_to_dict(export.load_review(doc)) == export.review_to_dict(export.load_review(
+        FIXTURES / "review.json"))
 
 
 def test_a_document_that_is_not_a_review_is_refused(tmp_path):

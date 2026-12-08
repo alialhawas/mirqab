@@ -16,6 +16,7 @@ from mirqab.models import (
     HYPO_WOULD_NOT_USE,
     HYPO_WOULD_USE,
     RESULT_WORSE,
+    RUN_MEASURED,
     STATS_CONFIRMED,
     STATS_NOT_REPRODUCED,
     STATS_PLAN_UNCHANGED,
@@ -36,7 +37,9 @@ from mirqab.report_markdown import (
     EXPECTED_LABEL,
     HYPOTHETICAL_LABEL,
     LLM_LABEL,
+    MEASURED_TITLE,
     REVERT_TEXT,
+    candidate_note,
     compared_pair,
     evidence,
     followup_bullets,
@@ -54,6 +57,8 @@ from mirqab.report_markdown import (
     llm_footer,
     llm_lines,
     low_volume_text,
+    measured_cells,
+    measured_points,
     movement,
     nothing_counted,
     nothing_counted_reason,
@@ -204,6 +209,8 @@ INDEX_TARGET = re.compile(r'^CREATE\s+(UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?
                           r'(?:"(?:[^"]|"")*"|\S+)\s+ON\s+(.+?);?\s*$', re.IGNORECASE | re.DOTALL)
 NO_CHANGE = {"lock_wait": "none: the statement waits on locks, and an index will not help."}
 MANUAL_EXPLAIN = "none proposed; needs a manual EXPLAIN (ANALYZE, BUFFERS)."
+MEASURED_NO_CHANGE = "none proposed; no known pattern matched. See what the run on production measured."
+NOT_SUPPORTED_SHORT = " Not supported by the measured plan."
 PLANNER_PLAIN = {HYPO_WOULD_USE: "would use it", HYPO_WOULD_NOT_USE: "would not use it"}
 STATISTICS_PLAIN = {STATS_CONFIRMED: "they help", STATS_SMALL_GAIN: "small gain", STATS_PLAN_UNCHANGED: "no change",
                     STATS_NOT_REPRODUCED: "inconclusive"}
@@ -240,8 +247,12 @@ def change_text(f: Finding) -> str:
         text = f"code or schema change. {esc(_first_clause(f.option))}"
     elif f.statistics is not None:
         text = ""
+    elif f.diagnosis in NO_CHANGE:
+        return NO_CHANGE[f.diagnosis]
     else:
-        return NO_CHANGE.get(f.diagnosis, MANUAL_EXPLAIN)
+        return MEASURED_NO_CHANGE if f.measured is not None and f.measured.status == RUN_MEASURED else MANUAL_EXPLAIN
+    if f.candidate_index and f.measured is not None and f.measured.candidate_supported is False:
+        text += NOT_SUPPORTED_SHORT
     if (c := f.statistics) is not None:
         statistics = f"extended statistics on {esc(c.qualified)} ({esc(', '.join(c.columns))})."
         text = f"{text} Also: {statistics}" if text else f"add {statistics}"
@@ -309,7 +320,8 @@ def tests_text(f: Finding) -> str:
 
 def finding_bullets(f: Finding, level: int = FULL) -> list[str]:
     """The finding's title and bullets: the problem, the change, what the tests showed and the expected saving.
-    NO_TESTS leaves out the tests; BRIEF keeps the problem and the expected saving only."""
+    NO_TESTS leaves out the tests; BRIEF keeps the problem and the expected saving only (no change, tests or
+    measured run)."""
     new = " · new" if f.new else ""
     lines = [bold(f"{f.rank}. {esc(short_label(f))} · {fmt.pct(f.share_pct)}{new}")]
     lines.append(f"• *Problem:* {esc(f.reason or capital(f.headline) + '.')}")
@@ -317,6 +329,8 @@ def finding_bullets(f: Finding, level: int = FULL) -> list[str]:
         lines.append(f"• *Change:* {change}")
     if level < NO_TESTS and (tests := tests_text(f)):
         lines.append(f"• *Tests:* {esc(tests)}")
+    if level < BRIEF and f.measured is not None and f.measured.summary:
+        lines.append(f"• *Measured:* {esc(f.measured.summary)}")
     if saving := saving_text(f):
         lines.append(f"• *Expected saving:* {saving}")
     return lines
@@ -507,8 +521,11 @@ def render_finding(f: Finding, review: Review | None = None) -> str:
     lines += ["", "*What is wrong*", esc(f.explanation)]
     if f.option_projection is not None:
         lines.append(f"*{EXPECTED_LABEL}:* {esc(projection_sentence(f.option_projection))}")
+    lines += measured_bullets(f)
     if f.candidate_index:
         lines += ["", f"*What to try* · {SLACK_CANDIDATE_LABEL}", f"{FENCE}{esc(f.candidate_index)}{FENCE}"]
+        if note := candidate_note(f):
+            lines.append(italic(esc(note)))
     if hypothetical_line(f.hypothetical):
         lines.append(f"*{HYPOTHETICAL_LABEL}:* {esc(hypothetical_sentence(f.hypothetical))}")
     if f.trial is not None:
@@ -530,6 +547,20 @@ def render_finding(f: Finding, review: Review | None = None) -> str:
     if f.plan_note:
         lines.append(italic(esc(f"Plan: {f.plan_note}")))
     return "\n".join(lines)
+
+
+def measured_bullets(f: Finding) -> list[str]:
+    m = f.measured
+    if m is None:
+        return []
+    if m.status != RUN_MEASURED:
+        return ["", f"*{MEASURED_TITLE}:* {esc(m.status)} ({esc(m.reason)})."]
+    lines = ["", bold(MEASURED_TITLE)]
+    lines += [f"• *{label}:* {esc(text)}" if label else f"• {esc(text)}" for label, text in measured_points(m, f)]
+    for n in m.nodes:
+        node, blocks, share, loops, per_loop = measured_cells(n)[:5]
+        lines.append(f"• {esc(node)}: {blocks} blocks ({share}), {loops} loops, {per_loop} rows per loop")
+    return lines
 
 
 def _joined(items: list[str], limit: int = CONSEQUENCE_LIMIT) -> str:

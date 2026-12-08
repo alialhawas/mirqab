@@ -6,11 +6,13 @@ import httpx
 from mirqab import fmt
 from mirqab.config import Config
 from mirqab.models import (
+    RUN_MEASURED,
     Explanation,
     Finding,
     Followup,
     HypotheticalResult,
     LlmExplanations,
+    MeasuredRun,
     Review,
     StatementRef,
     StatisticsTrial,
@@ -127,6 +129,8 @@ def finding_evidence(f: Finding) -> dict:
         item["staging_trial"] = trial_evidence(f.trial)
     if f.statistics is not None and f.statistics.trial is not None:
         item["staging_trial_of_statistics"] = statistics_evidence(f.statistics.trial)
+    if f.measured is not None:
+        item["measured_on_production"] = measured_evidence(f.measured)
     c = f.consequences
     if c is not None:
         item["candidate_consequences"] = {
@@ -138,6 +142,31 @@ def finding_evidence(f: Finding) -> dict:
             "benefit_upper_bound_pct": _round(c.benefit_upper_bound_pct),
         }
     return item
+
+
+def measured_evidence(m: MeasuredRun) -> dict:
+    """One EXPLAIN (ANALYZE, BUFFERS) run with values sampled from production's statistics. The values, conditions
+    and filters are not part of it."""
+    if m.status != RUN_MEASURED:
+        return {"status": m.status, "reason": m.reason}
+    return {
+        "status": m.status, "note": "one run with parameter values sampled from production's statistics",
+        "execution_ms": None if m.ms is None else _round(m.ms, 2),
+        "shared_blocks": None if m.blocks is None else round(m.blocks),
+        "blocks_read_from_disk": None if m.blocks_read is None else round(m.blocks_read),
+        "io_read_ms": None if m.io_ms is None else _round(m.io_ms, 2),
+        "rows_returned": None if m.rows is None else round(m.rows),
+        "top_nodes": [{"node": n.node, "relation": n.relation, "index": n.index, "loops": round(n.loops),
+                       "rows_per_loop": _round(n.rows_per_loop, 2), "exclusive_blocks": round(n.blocks),
+                       "share_of_blocks_pct": _round(n.share_pct),
+                       "rows_removed_by_filter": None if n.rows_removed_by_filter is None
+                       else round(n.rows_removed_by_filter),
+                       "heap_fetches": None if n.heap_fetches is None else round(n.heap_fetches)} for n in m.nodes],
+        "observations": [o.sentence for o in m.observations],
+        "plan_differences_from_generic_plan": [d.sentence for d in m.disagreements],
+        "diagnosis_supported_by_measured_plan": m.rule_supported,
+        "candidate_index_supported_by_measured_plan": m.candidate_supported,
+    }
 
 
 def hypothetical_evidence(h: HypotheticalResult) -> dict:

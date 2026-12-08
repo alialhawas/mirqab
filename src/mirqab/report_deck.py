@@ -17,6 +17,7 @@ from mirqab.models import (
     HIDE_SAFE,
     HYPO_NOT_RUN,
     HYPO_WOULD_USE,
+    RUN_MEASURED,
     STATS_UNTESTED,
     TRIAL_CONFIRMED,
     TRIAL_SMALL_GAIN,
@@ -31,7 +32,9 @@ from mirqab.report_markdown import compared_pair, hide_counts, hide_short, movem
 from mirqab.report_slack import (
     INDEX_TARGET,
     MANUAL_EXPLAIN,
+    MEASURED_NO_CHANGE,
     NO_CHANGE,
+    NOT_SUPPORTED_SHORT,
     STATISTICS_PLAIN,
     _first_clause,
     _unquote,
@@ -256,8 +259,12 @@ def change_words(f: Finding) -> str:
         text = _first_clause(f.option)
     elif f.statistics is not None:
         text = ""
+    elif f.diagnosis in NO_CHANGE:
+        return NO_CHANGE[f.diagnosis]
     else:
-        return NO_CHANGE.get(f.diagnosis, MANUAL_EXPLAIN)
+        return MEASURED_NO_CHANGE if _measured(f) else MANUAL_EXPLAIN
+    if f.candidate_index and f.measured is not None and f.measured.candidate_supported is False:
+        text += NOT_SUPPORTED_SHORT
     if (c := f.statistics) is not None:
         statistics = f"extended statistics on {c.qualified} ({', '.join(c.columns)})."
         text = f"{text} Also: {statistics}" if text else f"add {statistics}"
@@ -271,7 +278,13 @@ def change_kind(f: Finding) -> str:
         return "code or schema change"
     if f.statistics is not None:
         return "extended statistics"
-    return "no change: lock waits" if f.diagnosis == "lock_wait" else "manual EXPLAIN"
+    if f.diagnosis == "lock_wait":
+        return "no change: lock waits"
+    return "no change: measured" if _measured(f) else "manual EXPLAIN"
+
+
+def _measured(f: Finding) -> bool:
+    return f.measured is not None and f.measured.status == RUN_MEASURED
 
 
 def verdict_words(f: Finding) -> str:
@@ -445,7 +458,9 @@ def finding_slide(review: Review, f: Finding) -> Slide:
     saving = saving_text(f) or "not estimated."
     stops = (f'<ul class="stops tight">\n<li><strong>Problem:</strong> {e(sentence(f.reason or f.headline))}</li>\n'
              f"<li><strong>Change:</strong> {e(sentence(change_words(f)))}</li>\n"
-             f"<li><strong>Saving:</strong> {e(sentence(saving))}</li>\n</ul>")
+             + (f"<li><strong>Measured:</strong> {e(sentence(f.measured.summary))}</li>\n"
+                if f.measured is not None and f.measured.summary else "")
+             + f"<li><strong>Saving:</strong> {e(sentence(saving))}</li>\n</ul>")
     estimate = blocks_estimate(f)
     notes = []
     if estimate is not None:

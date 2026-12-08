@@ -5,6 +5,7 @@ Rewrite the files after a deliberate change with: uv run python tests/client_fix
 
 import itertools
 import json
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ import httpx
 from fakes import (
     DAYS,
     NOW,
+    TRIAL_STATS,
     TRIAL_TABLES,
     FakeHypopg,
     FakeSource,
@@ -32,9 +34,10 @@ from fakes import (
 )
 
 from mirqab import export, llm, trial
-from mirqab.config import Config, TrialSettings
+from mirqab.config import MEASURE_ALL, Config, ReviewSettings, TrialSettings
 from mirqab.models import Review
 from mirqab.pipeline import build_review
+from mirqab.production_run import MEASURED_PREFIX
 from mirqab.report_slack import render_slack
 from mirqab.state import StateStore
 
@@ -44,10 +47,14 @@ CONFIG = Config(source_type="postgres", postgres_dsn=f"postgresql://reader:{SECR
                 trial_dsn=f"postgresql://mirqab_trial:{SECRETS[1]}@staging.internal:5432/staging",
                 trial=TrialSettings(confirmed_not_production=True), llm_provider="openai",
                 llm_model="fixture-model", llm_base_url="http://llm.local/v1")
+MEASURED_CONFIG = replace(CONFIG, review=ReviewSettings(measure_findings=MEASURE_ALL))
 EVENTS_SORT = "105"
+MEASURED_PLANS = [(MEASURED_PREFIX + "SELECT * FROM orders", "measured_orders_seq_scan.json"),
+                  (MEASURED_PREFIX + "SELECT o.id, (SELECT count(*)", "measured_orders_subplans.json")]
 
 
-def _source(now, unchanged=frozenset(), *, with_pss: bool = True, hypopg: bool = False) -> FakeSource:
+def _source(now, unchanged=frozenset(), *, with_pss: bool = True, hypopg: bool = False,
+            measured: bool = False) -> FakeSource:
     reset = NOW - timedelta(days=DAYS)
     scale = (now - reset) / timedelta(days=DAYS)
     before = {r["queryid"]: r for r in demo_statements()}
@@ -58,7 +65,11 @@ def _source(now, unchanged=frozenset(), *, with_pss: bool = True, hypopg: bool =
         responses["extension"] = []
     if hypopg:
         responses["hypopg"] = [hypopg_row("1.4.5")]
-    return FakeSource(responses, demo_explains(), hypopg=FakeHypopg(uses=("orders",)) if hypopg else None)
+    explains = demo_explains()
+    if measured:
+        responses.update(trial_stats=TRIAL_STATS, trial_reltuples=[], compare_functions=[])
+        explains = [(needle, plan_fixture(name)) for needle, name in MEASURED_PLANS] + explains
+    return FakeSource(responses, explains, hypopg=FakeHypopg(uses=("orders",)) if hypopg else None)
 
 
 def _llm_answer(review: Review) -> httpx.MockTransport:
@@ -87,8 +98,8 @@ def full_review() -> Review:
     store = StateStore(":memory:")
     remember_previous(store)
     build_review(_source(NOW), CONFIG, store)
-    source = _source(NOW + timedelta(hours=2), frozenset({EVENTS_SORT}), hypopg=True)
-    review = build_review(source, CONFIG, store)
+    source = _source(NOW + timedelta(hours=2), frozenset({EVENTS_SORT}), hypopg=True, measured=True)
+    review = build_review(source, MEASURED_CONFIG, store)
     store.close()
     existing = {"UserPresenceSessions": [existing_index_row("IX_UserPresenceSessions_ConnectionId_Open",
                                                             ["ConnectionId"], '("DisconnectedAt" IS NULL)')]}

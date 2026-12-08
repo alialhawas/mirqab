@@ -1,4 +1,5 @@
-"""The full report as one self-contained HTML file: inline CSS, no scripts, no external requests."""
+"""The full report as one self-contained HTML file: inline CSS, no external requests, and no script that runs. The
+review document travels in an inert JSON data element, so `mirqab listen` can answer from the file alone."""
 
 import re
 from html import escape
@@ -8,6 +9,7 @@ from mirqab import fmt
 from mirqab import hypothetical as H
 from mirqab import projection as P
 from mirqab.analyze.indexes import UNUSED_CAUTION
+from mirqab.export import embedded_review
 from mirqab.models import (
     HIDE_KEEP,
     HIDE_NOT_RUN,
@@ -690,8 +692,9 @@ def _stopped(review: Review) -> str:
     return f'<section id="summary"><h2>Review stopped</h2><pre class="plain">{e(review.stopped)}</pre></section>'
 
 
-def render_html(review: Review) -> str:
-    """The full report as one HTML page that works offline and prints cleanly."""
+def render_html(review: Review, secrets: list[str] | None = None) -> str:
+    """The full report as one HTML page that works offline and prints cleanly. It carries the review document
+    (`review_to_dict`, with `secrets` redacted) in a data element that no browser runs."""
     title = review_title(review) + (f" · {fmt.day(review.period.end)}" if review.period else "")
     if review.stopped:
         body = _header(review) + _stopped(review)
@@ -706,7 +709,8 @@ def render_html(review: Review) -> str:
             '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
             '<meta name="color-scheme" content="light dark">\n'
             f"<title>{e(title)}</title>\n<style>\n{css}\n</style>\n</head>\n"
-            f'<body>\n<div class="page">\n{body}\n{footer}\n</div>\n</body>\n</html>\n')
+            f'<body>\n<div class="page">\n{body}\n{footer}\n</div>\n{embedded_review(review, secrets)}\n</body>\n'
+            '</html>\n')
 
 
 def report_stem(review: Review) -> str:
@@ -720,7 +724,7 @@ def html_filename(review: Review) -> str:
     return f"{report_stem(review)}-details.html"
 
 
-def write_html(review: Review, path: Path) -> Path:
+def write_html(review: Review, path: Path, secrets: list[str] | None = None) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_html(review), encoding="utf-8")
+    path.write_text(render_html(review, secrets), encoding="utf-8")
     return path

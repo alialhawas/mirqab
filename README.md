@@ -21,43 +21,35 @@ With `none`, nothing leaves your network except the Slack message and the two fi
 
 ## Example
 
-The Slack summary. With a bot token, two HTML files follow in the thread: the slides, then the full report;
-without the `files:write` scope, or with a webhook, each finding's detail follows as messages instead.
+The Slack summary. With a bot token, two HTML files follow in the thread: the slides, then the full report.
+Set `[slack] style = "full"` for the longer summary with each finding's problem, change and tests.
 
 > **Mirqab review: shop** · 2026-11-08 to 2026-11-22 (14 days)\
-> • 7 findings cover 98% of database time.\
-> • Expected saving if all are applied: ~20% of database time, plus up to 16% from changes Mirqab cannot test.\
-> • First run: totals since the pg_stat_statements reset.
->
-> **1. UPDATE on sessions · 46%**\
-> • **Problem:** Index scan reads 507 blocks per call to return 1 row.\
-> • **Change:** add a partial index on sessions (ConnectionId).\
-> • **Tests:** Staging: already has this index.
->
-> **2. SELECT on orders · 20%**\
-> • **Problem:** Scans all ~2.4M rows of orders: 25,000 blocks per call.\
-> • **Change:** add an index on orders (customer_id, status).\
-> • **Tests:** Production planner: would use it; staging: used, and it helps (5,200 → 24 blocks per call).\
-> • **Expected saving:** ~20% of database time.
->
-> …
->
-> **Since the last review**\
-> • UPDATE on sessions: index applied, worse: 20 → 36 ms per call; revert suggested.\
-> • +2 more in the full report.
->
-> **Indexes**\
-> • Unused: 2 (350.0 MB)\
-> • Duplicates: 1\
-> • Invalid: 1\
-> • Foreign keys without an index: 1\
-> _In this thread: the slides and the full report, two HTML files to open in a browser._
+> 7 findings · 98% of database time · up to 23% from changes Mirqab cannot test · totals since the statistics reset\
+> 1\. CheckoutSessions · 46% · add a partial index on CheckoutSessions (ConnectionId)\
+> 2\. orders · 20% · add a partial index on orders (customer_id) · [PR #42](https://github.com/example/shop/pull/42)\
+> 3\. GetCurrentUser · 8.4% · reduce the number of calls: cache the result, poll less often, or batch\
+> 4\. route=/api/orders controller=orders action=index · 7.5% · rewrite the query (one join or one subquery); no index needed\
+> 5\. events · 7.0% · an index that matches the WHERE columns followed by the ORDER BY columns lets it stop early\
+> +2 more in the full report\
+> Indexes: 2 unused (350.0 MB) · 1 duplicate · 1 invalid · 1 foreign key without an index\
+> _Slides and full report in this thread. Reply here to ask about a finding._
 
 The slides are a [Slideify](https://github.com/alialhawas/mirqab/blob/dev/docs/setup.md#the-slides) deck: where the
 time goes, one slide per finding with its numbers drawn to scale and how it was tested, index hygiene, and what to do
-first. The full report is one self-contained page (no scripts, no external requests, light and dark, printable to
-PDF): a summary and contents, then each finding with its numbers, statement, plan and trial evidence, copyable DDL
+first. The full report is one self-contained page (no script that runs, no external requests, light and dark, printable
+to PDF): a summary and contents, then each finding with its numbers, statement, plan and trial evidence, copyable DDL
 and expected saving, and index hygiene as tables.
+
+## Questions in Slack
+
+`mirqab listen` answers questions in a review's thread: `3` for finding 3, `sql 3` for its statement, `indexes`,
+`help`, and, with an LLM configured, any other question about the review. It reads the review from the full report
+attached in the thread, so it needs the Slack bot token (with `files:read` and `channels:history` or
+`groups:history`) and, for free-form questions, the LLM key. It needs no database and no state file. Run one copy,
+for example as a one-replica Kubernetes Deployment
+([set-up](https://github.com/alialhawas/mirqab/blob/dev/docs/setup.md#answering-in-slack-mirqab-listen)).
+`mirqab decide 2 --pr <url> --announce` posts the pull request in the review's thread.
 
 ## Read-only by design
 

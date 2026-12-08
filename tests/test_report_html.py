@@ -19,14 +19,23 @@ def full():
     return full_review()
 
 
+DATA_ELEMENT = '<script type="application/json" id="mirqab-review">'
+
+
 class Tags(HTMLParser):
+    """The page's tags, without the one inert JSON data element that carries the review."""
+
     def __init__(self):
         super().__init__()
         self.tags: list[str] = []
         self.ids: list[str] = []
         self.attrs: list[tuple[str, str | None]] = []
+        self.data_elements = 0
 
     def handle_starttag(self, tag, attrs):
+        if tag == "script" and attrs == [("type", "application/json"), ("id", "mirqab-review")]:
+            self.data_elements += 1
+            return
         self.tags.append(tag)
         self.attrs += attrs
         self.ids += [v for k, v in attrs if k == "id" and v]
@@ -57,7 +66,8 @@ def test_hostile_text_is_escaped_everywhere():
     assert "script" not in tags.tags and "img" not in tags.tags
     assert not any(k.startswith("on") for k, _ in tags.attrs)
     assert "&lt;/pre&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in page
-    assert "<script" not in page and "</pre><script>" not in page
+    assert tags.data_elements == 1 and page.count("<script") == 1 and page.count("</script>") == 1
+    assert "</pre><script>" not in page
     assert page.count("<pre") == page.count("</pre>")
 
 
@@ -115,6 +125,7 @@ def test_the_page_is_self_contained_and_themed(full):
         assert page.startswith("<!doctype html>") and "<title>" in page
         tags = parsed(page)
         assert not {"script", "link", "iframe", "img", "object", "embed"} & set(tags.tags)
+        assert tags.data_elements == 1 and page.count("<script") == 1
         for pattern in ("src=", 'href="http', "href='http", "url(", "@import", "//fonts.", "<base"):
             assert pattern not in page
         assert all(v is None or v.startswith("#") for k, v in tags.attrs if k == "href")
@@ -141,3 +152,23 @@ def test_file_name_and_write(tmp_path, full):
     assert html_filename(full_copy) == "mirqab-my-db-..-x-2026-11-22-details.html"
     path = write_html(full, tmp_path / "a" / "b.html")
     assert path.read_text(encoding="utf-8") == render_html(full)
+
+
+def test_the_review_rides_in_the_page_and_survives_a_closing_script_tag_in_a_statement():
+    from mirqab.api import review_from_html
+    from mirqab.export import ReviewDocumentError, review_to_dict
+
+    review = demo()
+    review.findings[0].statement.query = f"SELECT 1 /* {HOSTILE} </SCRIPT > <!-- */"
+    page = render_html(review, ["hunter2"])
+    assert page.count("</script>") == 1 and page.index(DATA_ELEMENT) > page.index("</footer>")
+    data = page.split(DATA_ELEMENT, 1)[1].split("</script>", 1)[0]
+    assert "<" not in data and "\\u003c/script>" in data
+    loaded = review_from_html(page.encode())
+    assert review_to_dict(loaded) == review_to_dict(review)
+    assert loaded.findings[0].statement.query == review.findings[0].statement.query
+    review.notes.append("dsn postgresql://u:hunter2@db/app")
+    data = render_html(review, ["hunter2"]).split(DATA_ELEMENT, 1)[1]
+    assert "hunter2" not in data and "postgresql://u:****@db/app" in data
+    with pytest.raises(ReviewDocumentError, match="no review"):
+        review_from_html(b"<!doctype html><title>old report</title>")

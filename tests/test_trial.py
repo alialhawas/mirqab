@@ -603,7 +603,7 @@ def test_llm_evidence_has_only_status_and_numbers():
 @pytest.fixture
 def run_env(tmp_path, monkeypatch, fake_trial):
     config = tmp_path / "config.toml"
-    save_config(Config(source_type="postgres", slack_method="bot", slack_channel="C0123",
+    save_config(Config(source_type="postgres", slack_method="bot", slack_channel="C0123", slack_style="full",
                        trial=TrialSettings(confirmed_not_production=True)), config)
     monkeypatch.setenv("MIRQAB_POSTGRES_DSN", "postgresql://reader:hunter2hunter2@db.internal:5432/shop")
     monkeypatch.setenv("MIRQAB_SLACK_TOKEN", "xoxb-9999-8888-TOPSECRETTOKEN")

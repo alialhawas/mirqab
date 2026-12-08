@@ -28,13 +28,15 @@ mirqab run                  # collect, analyse, post
 mirqab report review.json   # the slides and HTML report again from a saved `mirqab run --json`, no database
 mirqab schedule             # prints a crontab and a GitHub Actions workflow
 mirqab status               # what is set up, the snapshot history, and what to do next
+mirqab listen               # answer questions in the review threads in Slack (optional; bot token)
 ```
 
 Other commands: `mirqab check` (connection, read-only access, privileges, Slack, LLM, hypothetical indexes and
 staging trial settings),
 `mirqab snapshot` (store counters; run daily), `mirqab compare --queryid <id> --after <file>` (check a rewritten
 query; see [Checking a rewrite](compare.md)), `mirqab decide <finding> --declined "reason" | --pr <url> | --clear`
-(record what was decided about a finding of the configured database; see [Since the last review](how-it-works.md#since-the-last-review)). Every command runs without prompts when the config
+(record what was decided about a finding of the configured database; see [Since the last review](how-it-works.md#since-the-last-review);
+with `--pr <url> --announce` it also posts the pull request in the review's Slack thread). Every command runs without prompts when the config
 file or the environment provides what it needs; `mirqab init --yes` accepts defaults.
 
 ### Before set-up
@@ -89,13 +91,15 @@ optional.
    ([Who is "the application"?](how-it-works.md#who-is-the-application)).
 2. **Slack.** Choose `bot` (default), `webhook` or `none`.
    - `bot`: Mirqab prints a link (and opens it unless `--no-browser`) that creates a Slack app named
-     Mirqab from a manifest with two bot scopes: `chat:write` to post and `files:write` to attach the slides
-     and the HTML report. Sign in, pick the workspace, Create, Install to Workspace, then copy the "Bot User OAuth Token"
-     (`xoxb-…`). Mirqab checks the token with `auth.test`, shows the workspace and bot name, and warns when the
-     token is a user token, lacks `files:write`, or has more scopes than these two. An app created before
-     Mirqab attached the report has only `chat:write`: add `files:write` under OAuth & Permissions and
-     reinstall the app, or keep it as it is and get the detail as thread replies. Then give a channel id (`C…`; run `/invite @Mirqab` there
-     first) or a member id (`U…`; profile → ⋮ → Copy member ID) for direct messages.
+     Mirqab from a manifest with five bot scopes: `chat:write` to post, `files:write` to attach the slides
+     and the HTML report, and `files:read`, `channels:history` and `groups:history` to
+     [answer questions in Slack](#answering-in-slack-mirqab-listen). Sign in, pick the workspace, Create, Install to
+     Workspace, then copy the "Bot User OAuth Token" (`xoxb-…`). Mirqab checks the token with `auth.test`, shows the
+     workspace and bot name, and warns when the token is a user token, lacks `files:write`, or has scopes Mirqab does
+     not use. When only the scopes for answering are missing, it says so as information. An app created earlier has
+     fewer scopes; see [Adding scopes to an existing app](#adding-scopes-to-an-existing-app). Then give a channel id
+     (`C…`; run `/invite @Mirqab` there first) or a member id (`U…`; profile → ⋮ → Copy member ID) for direct
+     messages.
    - `webhook`: Slack app → Incoming Webhooks → Add New Webhook, then paste the URL.
 3. **LLM.** Choose `anthropic` (default), `openai` (any OpenAI-compatible Chat Completions
    endpoint) or `none`.
@@ -139,7 +143,7 @@ precedence and are never written to the file by `init`:
 |---|---|
 | `MIRQAB_POSTGRES_DSN` | direct connection string |
 | `MIRQAB_METABASE_API_KEY` | Metabase API key |
-| `MIRQAB_SLACK_TOKEN` | Slack bot token (`chat:write` and `files:write` scopes) |
+| `MIRQAB_SLACK_TOKEN` | Slack bot token (`chat:write` and `files:write`; `files:read` and `channels:history` or `groups:history` for `mirqab listen`) |
 | `MIRQAB_SLACK_WEBHOOK_URL` | Slack incoming webhook |
 | `MIRQAB_LLM_API_KEY` | LLM API key (Anthropic or OpenAI-compatible) |
 | `MIRQAB_TRIAL_DSN` | staging trial database connection string |
@@ -207,6 +211,16 @@ See [Checking a rewrite](compare.md) for what `mirqab compare` does.
 
 ## Slack
 
+`[slack] style` chooses the summary: `"short"` (default) or `"full"`. `mirqab run --dry-run` prints the style it
+uses.
+
+```toml
+[slack]
+method = "bot"
+channel = "C0123ABCD"
+style = "short"
+```
+
 - **Bot token** (`chat:write`, `files:write`): the summary goes to a channel id (`C…`, invite the bot) or a user id
   (`U…`, a direct message), and two HTML files go into its thread, in this order:
   [the slides](#the-slides) (`mirqab-<database>-<date>-slides.html`) and [the full report](#the-html-report)
@@ -214,15 +228,49 @@ See [Checking a rewrite](compare.md) for what `mirqab compare` does.
   and sends the bytes to the URL it returns, posts the summary with `chat.postMessage`, and completes both uploads
   into the summary's thread with one `files.completeUploadExternal` call, using the channel id and `ts` that
   `chat.postMessage` returned.
-- **Bot token without `files:write`**: the summary is posted as before and the thread holds the detail as
+- **Bot token without `files:write`**: in the short style the summary is posted with one thread reply that says the
+  files were not attached and how to add the scope. In the full style the thread holds the detail as
   messages: "Report details" (period, notes, roles, thresholds, staging trial, statements no longer running), one
   reply per finding, other database users and index clean-up. `mirqab run` prints one note that the files were not
   attached and how to add the scope; the exit status stays 0. The same happens, with the reason, if Slack refuses
   either upload for another reason: no file is shared unless both uploaded.
-- **Incoming webhook**: one message; the detail is appended below the summary up to Slack's size
-  limit, followed by the path of the full Markdown report. A webhook cannot upload files, and `mirqab run` says so.
+- **Incoming webhook**: one message. In the short style it is the summary and the path of the full Markdown report.
+  In the full style the detail is appended below the summary up to Slack's size limit, followed by that path. A
+  webhook cannot upload files, and `mirqab run` says so.
 
 "Posted N Slack message(s)." counts the chat messages; the attached files are reported on their own line.
+
+### The short summary
+
+One message of about 12 lines and at most about 1,200 characters:
+
+```
+*Mirqab review: Voxa* · 2026-10-09 to 2026-11-24 (46 days)
+12 findings · 41% of database time · expected saving ~7.9%
+1. WhatsAppMessages +3 · 6.6% · no change proposed
+2. CallContactSuggestions, Calls · 4.4% · no change proposed
+3. ConversationEvents, Conversations · 2.9% · no change proposed
+4. Contacts, BlockedContacts · 2.5% · add a partial index on Contacts (WorkspaceId) · PR #12
+5. UserPresenceSessions · 2.5% · no change proposed
++7 more in the full report
+Pull requests: PR #15 (WhatsAppMessages)
+Indexes: 5 unused (1.3 GB) · 33 duplicates · 2 foreign keys without an index
+_Slides and full report in this thread. Reply here to ask about a finding._
+```
+
+- The second line leaves out the parts that do not apply. On a first run it ends with "totals since the statistics
+  reset".
+- One line for each of the top five findings: rank, the tables, the share of database time and the change in a few
+  words, cut to about 140 characters. A pull request recorded with `mirqab decide <finding> --pr <url>` for the
+  finding's statement is linked at the end of its line.
+- "Pull requests:" lists up to three recorded pull requests for statements not on a finding line.
+- The indexes line has only the counts that are not zero.
+- The last line points to the attached files. Without them it is left out (bot) or names the Markdown report
+  (webhook).
+
+A stopped review and a review without findings keep the messages of the full style.
+
+### The full summary
 
 The summary is a list a reader can take in at a glance:
 
@@ -258,6 +306,122 @@ The summary is a list a reader can take in at a glance:
 
 When the summary would pass Slack's size limit, the last findings lose their Tests bullet, then their Change
 bullet, and then move to the report ("and 2 more findings in the full report.").
+
+### Announcing a pull request
+
+`mirqab decide 3 --pr <url> --announce` records the decision and posts "Pull request for finding 3 (Contacts):
+<url>" in the thread of the review that holds the finding. Mirqab stores the channel and the summary's `ts` of
+each review it posts with a bot token. When it cannot post (no bot token, no stored thread, or Slack refuses), it
+prints a one-line note and still exits 0. The same URL is not posted twice for the same finding.
+
+## Answering in Slack (`mirqab listen`)
+
+`mirqab listen` answers questions in the threads of Mirqab's reviews. It reads the review from the full report
+attached in the thread, so it needs no database and no state file: only the config, the Slack bot token and, for
+free-form questions, the LLM key.
+
+- **What it answers.** A message from a person in a review thread, sent after the bot's last message there. It also
+  answers a message that mentions the bot outside a thread, from the newest review in the channel. It skips bots,
+  joins and other system messages, messages that mention someone else but not the bot, and messages older than
+  `--max-age-minutes`. Each pending question gets one reply in the thread.
+- **Commands** (no LLM): `3` or `finding 3` posts finding 3 in detail, `sql 3` its statement, `indexes` the index
+  clean-up, `prs` (or `pull requests`) the recorded pull requests with their links and those announced in the
+  thread, `help` the list. An unknown number names the findings that exist.
+- **Other questions** go to the configured LLM with the review's data and the thread so far. It answers from that
+  data only, in plain text. Without an LLM, or when the call fails, the reply is the help text (with one line saying
+  why the LLM did not answer).
+- **Limits.** At most 20 answers per thread per hour; the 21st question gets one note, and the thread is not read
+  again until an answer leaves the hour. After a failure in a thread (Slack refuses the reply, or an unexpected
+  error) the thread is left alone for 60 seconds. Every reply is redacted like
+  the rest of Mirqab's output.
+- **When the thread has no report** (the review was posted without `files:write`, or by an older Mirqab), it replies
+  once that it cannot read the review and which scopes to add.
+
+### What the listener sends to the LLM
+
+For a question that is not a command, the listener sends the same review evidence that the
+[explanations](#what-is-sent-to-the-llm) send, read from the full report in the thread, plus the messages of that
+thread: the people's questions and Mirqab's earlier short replies, including announced pull requests. The long
+detail replies and the summary are left out. Nothing comes from the database: the listener has no database access.
+The evidence holds no pull-request URL; `prs` gives the links without the LLM.
+
+### Running it
+
+```bash
+mirqab listen                     # poll the channel every 5 s until stopped
+mirqab listen --once              # one pass, then exit (for a test or a cron job)
+mirqab listen --poll-seconds 10 --days 14 --max-age-minutes 120
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--poll-seconds` | 5 | seconds between two looks at the channel (at least 2) |
+| `--days` | 7 | how far back to look for review threads |
+| `--max-age-minutes` | 60 | questions older than this are left unanswered |
+| `--once` | off | one pass, then exit |
+
+It needs `[slack] method = "bot"` and `channel` set to the channel id (`C…` or `G…`); a direct-message target does
+not work. It checks the token with `auth.test` first. Any of these problems ends it with exit status 2 and one line
+saying what to fix. While it runs it prints one line per answer (the thread `ts` and the kind of answer, never the
+text) and one line per error, and keeps going. It waits as long as Slack asks after a rate limit. Ctrl-C or SIGTERM
+stops it cleanly.
+
+The listener polls `conversations.history` and `conversations.replies` with the bot token. It needs no public URL,
+no Events API and no Socket Mode.
+
+### Adding scopes to an existing app
+
+An app created by an older Mirqab has `chat:write` (and maybe `files:write`) only. To let it answer:
+
+1. Open the app at <https://api.slack.com/apps> → OAuth & Permissions → Scopes → Bot Token Scopes.
+2. Add `files:read`, and `channels:history` for a public channel or `groups:history` for a private one. Add
+   `files:write` too if it is missing: without it the report is not attached and there is nothing to read.
+3. Click "reinstall your app" in the banner and allow it. The token stays the same.
+4. Run `mirqab check` to see the scopes the token has.
+
+When a scope is missing, `mirqab listen` logs "add the <scope> bot scope and reinstall the app".
+
+### Running it on Kubernetes
+
+Run one replica. Two would answer every question twice. It keeps no data, so it needs no volume.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mirqab-listen
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: mirqab-listen}
+  template:
+    metadata:
+      labels: {app: mirqab-listen}
+    spec:
+      containers:
+        - name: mirqab
+          image: ghcr.io/your-org/mirqab:latest   # an image with `uv tool install mirqab`
+          args: ["listen"]
+          env:
+            - {name: MIRQAB_CONFIG, value: /etc/mirqab/config.toml}
+            - name: MIRQAB_SLACK_TOKEN
+              valueFrom: {secretKeyRef: {name: mirqab, key: slack-token}}
+            - name: MIRQAB_LLM_API_KEY
+              valueFrom: {secretKeyRef: {name: mirqab, key: llm-api-key}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/mirqab, readOnly: true}
+          resources:
+            requests: {cpu: 10m, memory: 96Mi}
+            limits: {memory: 256Mi}
+      volumes:
+        - name: config
+          configMap: {name: mirqab-config}
+```
+
+The config map holds `config.toml` with `[slack]` (`method = "bot"`, `channel`) and `[llm]`. No database setting
+or DSN is needed.
 
 ## Report files
 
@@ -296,7 +460,7 @@ fonts from Google Fonts and run the template's navigation script.
 
 ## The HTML report
 
-The full report (`…-details.html`) is self-contained: inline styles, no scripts, no fonts or
+The full report (`…-details.html`) is self-contained: inline styles, no script that runs, no fonts or
 images from elsewhere, light and dark following the system setting, tables that scroll sideways on a phone, and a
 print stylesheet for a clean PDF. It has a summary and a table of contents, then one section per finding (what is
 wrong, the numbers, the proposed change with copyable DDL, what the tests showed, the expected saving, the
@@ -315,6 +479,10 @@ mirqab report review.json --output r.md  # the Markdown report instead
 
 A saved review does not keep plan node names, what each candidate index touches, vacuum state or the roles table,
 so a report rendered from one leaves those parts out.
+
+The page also carries the review itself as JSON, in an inert `<script type="application/json" id="mirqab-review">`
+element that the browser does not run. It is the same document as `mirqab run --json`, with secrets masked.
+`mirqab listen` reads it, and `mirqab.review_from_html()` returns it as a `Review`. The slides do not carry it.
 
 ## What is sent to the LLM
 

@@ -89,6 +89,18 @@ CREATE TABLE IF NOT EXISTS decisions (
     decided_at TEXT NOT NULL,
     PRIMARY KEY (source_key, queryid)
 );
+CREATE TABLE IF NOT EXISTS review_threads (
+    review_id INTEGER PRIMARY KEY REFERENCES reviews (id) ON DELETE CASCADE,
+    channel_id TEXT NOT NULL,
+    thread_ts TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS announcements (
+    review_id INTEGER NOT NULL REFERENCES reviews (id) ON DELETE CASCADE,
+    queryid TEXT NOT NULL,
+    pr_url TEXT NOT NULL,
+    announced_at TEXT NOT NULL,
+    PRIMARY KEY (review_id, queryid, pr_url)
+);
 """
 
 
@@ -261,6 +273,28 @@ class StateStore:
             cur = self.conn.execute("DELETE FROM decisions WHERE source_key = ? AND queryid = ?",
                                     (source_key, queryid))
         return cur.rowcount > 0
+
+
+    def save_thread(self, review_id: int, channel_id: str, thread_ts: str) -> None:
+        """Where the review's Slack summary was posted, so later replies can go into its thread."""
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO review_threads VALUES (?, ?, ?)",
+                              (review_id, channel_id, thread_ts))
+
+    def thread(self, review_id: int) -> tuple[str, str] | None:
+        row = self.conn.execute("SELECT channel_id, thread_ts FROM review_threads WHERE review_id = ?",
+                                (review_id,)).fetchone()
+        return None if row is None else (row[0], row[1])
+
+    def announced(self, review_id: int, queryid: str, pr_url: str) -> bool:
+        row = self.conn.execute("SELECT 1 FROM announcements WHERE review_id = ? AND queryid = ? AND pr_url = ?",
+                                (review_id, queryid, pr_url)).fetchone()
+        return row is not None
+
+    def save_announcement(self, review_id: int, queryid: str, pr_url: str) -> None:
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO announcements VALUES (?, ?, ?, ?)",
+                              (review_id, queryid, pr_url, _iso(datetime.now(UTC))))
 
 
 def pick_previous_review(candidates: list[StoredReview], period_start: datetime, now: datetime,

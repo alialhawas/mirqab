@@ -17,6 +17,7 @@ ENV_SECRETS = {
 
 LLM_PROVIDERS = ("anthropic", "openai", "none")
 HYPOTHETICAL_MODES = ("auto", "off")
+SLACK_STYLES = ("short", "full")
 
 
 class ConfigError(Exception):
@@ -81,6 +82,7 @@ class Config:
     slack_token: str = ""
     slack_channel: str = ""
     slack_webhook_url: str = ""
+    slack_style: str = "short"
     llm_provider: str = ""
     llm_model: str = ""
     llm_base_url: str = ""
@@ -141,6 +143,8 @@ def load_config(path: Path | None = None, *, env: dict[str, str] | None = None) 
     unknown = sorted(set(compare_raw) - set(CompareSettings.__dataclass_fields__))
     if unknown:
         raise ConfigError(f"unknown [compare] settings in {path}: {', '.join(unknown)}")
+    if slack.get("style", "short") not in SLACK_STYLES:
+        raise ConfigError(f'[slack] style in {path} must be "short" or "full"')
     provider = llm.get("provider", "")
     if provider and provider not in LLM_PROVIDERS:
         raise ConfigError(f"[llm] provider in {path} must be one of {', '.join(LLM_PROVIDERS)}")
@@ -154,6 +158,7 @@ def load_config(path: Path | None = None, *, env: dict[str, str] | None = None) 
         slack_token=slack.get("token", ""),
         slack_channel=slack.get("channel", ""),
         slack_webhook_url=slack.get("webhook_url", ""),
+        slack_style=slack.get("style", "short"),
         llm_provider=provider,
         llm_model=llm.get("model", ""),
         llm_base_url=llm.get("base_url", ""),
@@ -194,6 +199,8 @@ def to_toml(cfg: Config, *, include_secrets: bool = True) -> str:
         slack |= {"token": keep(cfg.slack_token), "channel": cfg.slack_channel}
     elif cfg.slack_method == "webhook":
         slack |= {"webhook_url": keep(cfg.slack_webhook_url)}
+    if cfg.slack_method and cfg.slack_style != "short":
+        slack["style"] = cfg.slack_style
     doc = {"source": _drop_empty(source), "slack": _drop_empty(slack)}
     if cfg.llm_provider:
         llm: dict = {"provider": cfg.llm_provider}

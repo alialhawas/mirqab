@@ -22,6 +22,7 @@ from mirqab.compare_report import comparison_to_dict as _comparison_to_dict
 from mirqab.compare_report import render_comparison as _render_comparison
 from mirqab.config import Config, ConfigError, default_state_path, redact
 from mirqab.export import load_review as _load_review
+from mirqab.export import review_from_html as _review_from_html
 from mirqab.export import review_to_dict as _review_to_dict
 from mirqab.models import Comparison, Review, TrialSummary
 from mirqab.pipeline import build_review
@@ -33,7 +34,7 @@ from mirqab.report_html import html_filename
 from mirqab.report_html import render_html as _render_html
 from mirqab.report_html import write_html as _write_html
 from mirqab.report_markdown import render_markdown as _render_markdown
-from mirqab.report_slack import SlackReport
+from mirqab.report_slack import STYLE_SHORT, SlackReport
 from mirqab.report_slack import render_slack as _render_slack
 from mirqab.slack import Attachment, BotTransport, WebhookTransport
 from mirqab.sources import make_source
@@ -126,20 +127,25 @@ def _run_trials(review: Review, cfg: Config, source: Source, requested: bool | N
         say(f"Tested {summary.tested} of {tested} on {summary.database}.")
 
 
-def post_to_slack(review: Review, config: Config) -> int:
+def post_to_slack(review: Review, config: Config, *, state_path: str | Path | None = None) -> int:
     """Post the review to the configured Slack bot or webhook and return the number of messages sent.
 
     The bot posts the summary and uploads two files into its thread, the slides and then the full HTML report (this
-    needs the files:write scope). When an upload is refused it posts the details as thread replies instead. A webhook
-    posts one message, which names `review.delivery.report_path` when it is set. `review.delivery.attached` lists the
-    attached file names, and `review.delivery.not_attached` says why they were not attached."""
+    needs the files:write scope). `[slack] style` "short" (the default) posts a line per finding; when an upload is
+    refused one thread reply says why. "full" posts a block per finding and, when an upload is refused, the details as
+    thread replies. A webhook posts one message, which names `review.delivery.report_path` when it is set.
+    `review.delivery.attached` lists the attached file names, `review.delivery.not_attached` says why they were not
+    attached, and `channel_id` and `thread_ts` say where the bot's summary went.
+
+    state_path: the state database `run_review` stored the review in; when given, the summary's thread is stored
+    with the review so `mirqab decide --announce` can reply in it."""
     if not config.slack_configured():
         raise ConfigError("Slack is not configured: run `mirqab init`, or set MIRQAB_SLACK_TOKEN and a channel")
-    report = _render_slack(review)
+    report = _render_slack(review, config.slack_style)
     if config.slack_method == "bot":
         attachments = [Attachment(deck_filename(review), _render_deck(review).encode(),
                                   f"Mirqab review slides: {review.database}"),
-                       Attachment(html_filename(review), _render_html(review).encode(),
+                       Attachment(html_filename(review), _render_html(review, config.secrets()).encode(),
                                   f"Mirqab review: {review.database}")]
         bot = BotTransport(config.slack_token, config.slack_channel)
         try:
@@ -154,6 +160,13 @@ def post_to_slack(review: Review, config: Config) -> int:
             hook.close()
     review.delivery.posted, review.delivery.messages = True, result.messages
     review.delivery.attached, review.delivery.not_attached = result.attached, result.note
+    review.delivery.channel_id, review.delivery.thread_ts = result.channel_id, result.ts
+    if state_path is not None and review.stored_id is not None and result.ts:
+        store = StateStore(state_path)
+        try:
+            store.save_thread(review.stored_id, result.channel_id, result.ts)
+        finally:
+            store.close()
     return result.messages
 
 
@@ -162,14 +175,21 @@ def render_markdown(review: Review) -> str:
     return _render_markdown(review)
 
 
-def render_html(review: Review) -> str:
-    """The full report as one self-contained HTML page: inline styles, no scripts, no external requests."""
-    return _render_html(review)
+def render_html(review: Review, secrets: list[str] | None = None) -> str:
+    """The full report as one self-contained HTML page: inline styles, no external requests, and no script that runs.
+    It carries the review document (`review_to_dict`, with `secrets` redacted) in an inert JSON data element, which
+    `review_from_html` reads back."""
+    return _render_html(review, secrets)
 
 
-def write_html(review: Review, path: str | Path) -> Path:
-    """Write `render_html(review)` to `path` and return it."""
-    return _write_html(review, Path(path))
+def write_html(review: Review, path: str | Path, secrets: list[str] | None = None) -> Path:
+    """Write `render_html(review, secrets)` to `path` and return it."""
+    return _write_html(review, Path(path), secrets)
+
+
+def review_from_html(content: bytes | str) -> Review:
+    """The review a full HTML report carries. Raises mirqab.ReviewDocumentError when the page carries none."""
+    return _review_from_html(content)
 
 
 def render_deck(review: Review) -> str:
@@ -183,16 +203,18 @@ def write_deck(review: Review, path: str | Path) -> Path:
     return _write_deck(review, Path(path))
 
 
-def load_review(path: str | Path) -> Review:
-    """Read a review saved by `mirqab run --json` (docs/review.schema.json), to render it again without a database.
+def load_review(path: str | Path | dict[str, Any]) -> Review:
+    """Read a review saved by `mirqab run --json` (docs/review.schema.json), or that document already parsed into a
+    dict, to render it again without a database.
     A saved review has no plan node names, consequences, vacuum details or role table, so those parts are left out.
     Raises mirqab.ReviewDocumentError when the file is not a saved review."""
-    return _load_review(Path(path))
+    return _load_review(path if isinstance(path, dict) else Path(path))
 
 
-def render_slack(review: Review) -> SlackReport:
-    """The Slack summary and thread messages, without sending them."""
-    return _render_slack(review)
+def render_slack(review: Review, style: str = STYLE_SHORT) -> SlackReport:
+    """The Slack summary and thread messages, without sending them. `style`: "short" (the `[slack] style` default) or
+    "full"."""
+    return _render_slack(review, style)
 
 
 def review_to_dict(review: Review) -> dict[str, Any]:

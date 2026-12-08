@@ -65,10 +65,11 @@ and expected saving, and index hygiene as tables.
   can write, create objects or own tables.
 - Every query passes a guard: only `SELECT`, `WITH`, `EXPLAIN` and `SHOW`, one statement at a time, nothing that
   changes server state.
-- `mirqab run` plans with `EXPLAIN` without `ANALYZE`, so the reviewed statements are never executed.
-  `mirqab compare` runs a rewrite and its original once each on production, with `EXPLAIN (ANALYZE, BUFFERS)`.
-  It does this only for one plain `SELECT` that passes a separate guard, under a mean-time ceiling, and you can turn
-  it off ([details](https://github.com/alialhawas/mirqab/blob/dev/docs/read-only.md#the-one-place-mirqab-runs-a-statement-on-the-reviewed-database)).
+- `mirqab run` plans with `EXPLAIN` without `ANALYZE`, so by default the reviewed statements are never executed.
+  `mirqab compare` runs a rewrite and its original once each on production, with `EXPLAIN (ANALYZE, BUFFERS)`, and
+  `mirqab run` does the same once per finding when you turn on `[review] measure_findings` (off by default).
+  Either runs only one plain `SELECT` that passes a separate guard, in a read-only transaction with a timeout, under
+  a mean-time ceiling, and you can turn it off ([details](https://github.com/alialhawas/mirqab/blob/dev/docs/read-only.md#the-one-place-mirqab-runs-a-statement-on-the-reviewed-database)).
 - A direct connection also runs with `default_transaction_read_only = on` and a 60-second statement timeout.
 - When hypopg is installed, Mirqab asks the production planner about each candidate with a hypothetical index, and
   about each duplicate and unused index by hiding it: both live only in Mirqab's session, affect only plain
@@ -149,6 +150,10 @@ stores the counters and should run daily. See [Set-up](https://github.com/alialh
 | `high_frequency` | cheap per call but ≥ 50,000 calls/day; reduce the calls |
 | `heavy_read` | ≥ 1,000 blocks per call and no pattern matched; run `EXPLAIN (ANALYZE, BUFFERS)` yourself |
 | `review_manually` | listed for its share of time only |
+
+With `[review] measure_findings = "unexplained"` (or `"all"`), Mirqab runs that `EXPLAIN (ANALYZE, BUFFERS)` for
+you, once per finding with values sampled from production's statistics, and shows where the blocks go
+([measured runs](https://github.com/alialhawas/mirqab/blob/dev/docs/how-it-works.md#measured-runs)).
 
 When the fix is a rewrite rather than an index (`repeated_subquery`, and `join_then_filter` when the filter is
 selective), check the rewritten query with

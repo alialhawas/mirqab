@@ -24,12 +24,16 @@ from mirqab.models import (
     InactiveStatement,
     IndexInfo,
     LlmExplanations,
+    MeasuredNode,
+    MeasuredRun,
     Measurement,
     MissingFkIndex,
+    Observation,
     OtherUser,
     PerCall,
     Period,
     PeriodStatement,
+    PlanDisagreement,
     PlanSummary,
     Projection,
     ProjectionTotal,
@@ -185,6 +189,26 @@ def _hypothetical(h: HypotheticalResult | None) -> dict | None:
             "cost_after": _num(h.cost_after), "index_bytes": h.index_bytes, "plan_node": h.plan_node}
 
 
+def _measured(m: MeasuredRun | None) -> dict | None:
+    if m is None:
+        return None
+    return {
+        "status": m.status, "reason": m.reason or None, "sample_values": m.sample_values or None,
+        "ms": _num(m.ms), "blocks": _num(m.blocks), "blocks_read": _num(m.blocks_read), "io_ms": _num(m.io_ms),
+        "rows": _num(m.rows), "temp_blocks": _num(m.temp_blocks), "top_node": m.top_node,
+        "nodes": [{"node": n.node, "relation": n.relation, "index": n.index, "relationship": n.relationship,
+                   "loops": _num(n.loops), "rows_per_loop": _num(n.rows_per_loop), "rows": _num(n.rows),
+                   "rows_removed_by_filter": _num(n.rows_removed_by_filter), "heap_fetches": _num(n.heap_fetches),
+                   "blocks": _num(n.blocks), "blocks_per_loop": _num(n.blocks_per_loop), "share_pct": _num(n.share_pct)}
+                  for n in m.nodes],
+        "observations": [{"kind": o.kind, "sentence": o.sentence, "short": o.short} for o in m.observations],
+        "disagreements": [{"table": d.table, "planned": d.planned, "measured": d.measured, "sentence": d.sentence}
+                          for d in m.disagreements],
+        "rule_supported": m.rule_supported, "candidate_supported": m.candidate_supported,
+        "summary": m.summary or None, "caveat": m.caveat or None,
+    }
+
+
 def _hypopg(s: HypopgSummary | None) -> dict | None:
     if s is None:
         return None
@@ -243,6 +267,7 @@ def _finding(f: Finding, review: Review) -> dict:
         "index_projection": _projection(f.index_projection),
         "option": {"text": f.option, "projection": _projection(f.option_projection)} if f.option else None,
         "rewrite": {"reason": f.rewrite.reason, "detail": f.rewrite.detail} if f.rewrite else None,
+        "measured": _measured(f.measured),
     }
 
 
@@ -433,6 +458,27 @@ def _hide_check_from(d: dict | None) -> HideCheck | None:
         for s in d.get("statements") or []])
 
 
+def _measured_from(d: dict | None) -> MeasuredRun | None:
+    if d is None:
+        return None
+    return MeasuredRun(
+        status=d["status"], reason=d.get("reason") or "", sample_values=d.get("sample_values") or "", ms=d.get("ms"),
+        blocks=d.get("blocks"), blocks_read=d.get("blocks_read"), io_ms=d.get("io_ms"), rows=d.get("rows"),
+        temp_blocks=d.get("temp_blocks"), top_node=d.get("top_node"),
+        nodes=[MeasuredNode(node=n["node"], relation=n.get("relation"), index=n.get("index"),
+                            relationship=n.get("relationship"), loops=n.get("loops") or 0.0,
+                            rows_per_loop=n.get("rows_per_loop") or 0.0, rows=n.get("rows") or 0.0,
+                            rows_removed_by_filter=n.get("rows_removed_by_filter"),
+                            heap_fetches=n.get("heap_fetches"), blocks=n.get("blocks") or 0.0,
+                            share_pct=n.get("share_pct") or 0.0) for n in d.get("nodes") or []],
+        observations=[Observation(o["kind"], o["sentence"], o.get("short") or o["sentence"])
+                      for o in d.get("observations") or []],
+        disagreements=[PlanDisagreement(x.get("table"), x["planned"], x["measured"], x["sentence"])
+                       for x in d.get("disagreements") or []],
+        rule_supported=d.get("rule_supported"), candidate_supported=d.get("candidate_supported"),
+        summary=d.get("summary") or "", caveat=d.get("caveat") or "")
+
+
 def _statement(rolname: str, queryid: str, query: str, calls: int, mean_ms: float, blocks_per_call: float,
                rows_per_call: float, disk_share: float | None, days: float) -> PeriodStatement:
     total = mean_ms * calls
@@ -463,7 +509,8 @@ def _finding_from(d: dict, days: float, trial_database: str) -> Finding:
         option=option["text"] if option else None,
         option_projection=_projection_from(option.get("projection")) if option else None,
         index_projection=_projection_from(d.get("index_projection")), new=d.get("new"),
-        rewrite=RewriteCandidate(rewrite["reason"], rewrite["detail"]) if rewrite else None)
+        rewrite=RewriteCandidate(rewrite["reason"], rewrite["detail"]) if rewrite else None,
+        measured=_measured_from(d.get("measured")))
 
 
 def _index(ids: dict[tuple[str, str], int], schema: str, table: str, name: str, nbytes: int = 0, scans: int = 0,

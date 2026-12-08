@@ -171,7 +171,8 @@
           "sentence": "up to 67% of database time (~12 min/day): the statement's whole share. Mirqab cannot apply or test a code change."
         }
       },
-      "rewrite": null
+      "rewrite": null,
+      "measured": null
     },
     {
       "rank": 2,
@@ -328,7 +329,8 @@
         "sentence": "not counted. If production used it: ~33% of database time (~6 min/day) · blocks per call 4,200 → ~72 · basis: production statistics only; rows: production statistics corrected by staging dependencies. Staging's planner did not use it; installing hypopg lets the production planner decide. The range on CreatedAt uses the planner's default for an unknown range (one third of the rows). Terms of the partial-index condition without production statistics are not counted. Blocks per row: the default for an index-only scan. Low confidence: neither the production planner nor staging measured it."
       },
       "option": null,
-      "rewrite": null
+      "rewrite": null,
+      "measured": null
     }
   ],
   "inactive": [],

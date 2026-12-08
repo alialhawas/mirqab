@@ -221,7 +221,83 @@
             {"type": "null"}
           ],
           "description": "Set when the fix is rewriting the statement rather than an index; check a rewrite with mirqab compare. Absent in documents of earlier engines."
+        },
+        "measured": {
+          "oneOf": [{"$ref": "#/$defs/measuredRun"}, {"type": "null"}],
+          "description": "One EXPLAIN (ANALYZE, BUFFERS) of the statement on the reviewed database with parameter values sampled from its statistics ([review] measure_findings). Null when measuring is off or the finding was not selected. Absent in documents of earlier engines."
         }
+      }
+    },
+    "measuredRun": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reason", "sample_values", "ms", "blocks", "blocks_read", "io_ms", "rows", "temp_blocks", "top_node", "nodes", "observations", "disagreements", "rule_supported", "candidate_supported", "summary", "caveat"],
+      "properties": {
+        "status": {"enum": ["measured", "skipped", "failed"]},
+        "reason": {"type": ["string", "null"], "description": "Why the run was skipped or failed."},
+        "sample_values": {"type": ["string", "null"], "description": "Where the parameter values came from. The values themselves are never exported."},
+        "ms": {"type": ["number", "null"], "description": "Execution time of the one run."},
+        "blocks": {"type": ["number", "null"], "description": "Shared blocks hit and read by the run; null when the plan carries no buffer counts."},
+        "blocks_read": {"type": ["number", "null"], "description": "Shared blocks read from outside shared_buffers."},
+        "io_ms": {"type": ["number", "null"], "description": "Time spent reading, when track_io_timing is on."},
+        "rows": {"type": ["number", "null"], "description": "Rows the statement returned."},
+        "temp_blocks": {"type": ["number", "null"], "description": "Temporary blocks read and written, when any."},
+        "top_node": {"type": ["string", "null"]},
+        "nodes": {
+          "type": "array",
+          "description": "The plan nodes that read the most blocks. blocks is exclusive: the node's own blocks over all loops, without its children's. Over every node of the plan, not only these, the exclusive blocks add up to the run's blocks.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["node", "relation", "index", "relationship", "loops", "rows_per_loop", "rows", "rows_removed_by_filter", "heap_fetches", "blocks", "blocks_per_loop", "share_pct"],
+            "properties": {
+              "node": {"type": "string"},
+              "relation": {"type": ["string", "null"]},
+              "index": {"type": ["string", "null"]},
+              "relationship": {"type": ["string", "null"], "description": "InitPlan or SubPlan when the node heads one."},
+              "loops": {"type": "number"},
+              "rows_per_loop": {"type": "number"},
+              "rows": {"type": "number"},
+              "rows_removed_by_filter": {"type": ["number", "null"]},
+              "heap_fetches": {"type": ["number", "null"]},
+              "blocks": {"type": "number"},
+              "blocks_per_loop": {"type": "number"},
+              "share_pct": {"type": "number"}
+            }
+          }
+        },
+        "observations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "sentence", "short"],
+            "properties": {
+              "kind": {"type": "string", "description": "repeated_probe, filter_after_read, spill, heap_fetches or disk_bound. A newer engine may add kinds."},
+              "sentence": {"type": "string"},
+              "short": {"type": "string"}
+            }
+          }
+        },
+        "disagreements": {
+          "type": "array",
+          "description": "Where the measured plan reads a table differently from the plan the finding was diagnosed from.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["table", "planned", "measured", "sentence"],
+            "properties": {
+              "table": {"type": ["string", "null"]},
+              "planned": {"type": "string"},
+              "measured": {"type": "string"},
+              "sentence": {"type": "string"}
+            }
+          }
+        },
+        "rule_supported": {"type": ["boolean", "null"], "description": "For a rule that reads the planned access path (seq_scan_big_table, index_then_filter, join_then_filter, sort_before_limit): false when the measured plan reads the diagnosed table another way. Null for other rules."},
+        "candidate_supported": {"type": ["boolean", "null"], "description": "False when the finding's candidate_index rests on an access path the measured plan does not use. Null without a candidate or for a rule that does not depend on the access path."},
+        "summary": {"type": ["string", "null"]},
+        "caveat": {"type": ["string", "null"]}
       }
     },
     "projection": {

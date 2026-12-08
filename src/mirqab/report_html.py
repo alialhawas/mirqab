@@ -12,6 +12,7 @@ from mirqab.models import (
     HIDE_KEEP,
     HIDE_NOT_RUN,
     HIDE_SAFE,
+    RUN_MEASURED,
     Consequences,
     Finding,
     Followup,
@@ -22,9 +23,12 @@ from mirqab.report_markdown import (
     HIDE_LABEL,
     HYPOTHETICAL_LABEL,
     LLM_LABEL,
+    MEASURED_COLUMNS,
+    MEASURED_TITLE,
     REVERT_TEXT,
     STATISTICS_LABEL,
     VACUUM_RULE,
+    candidate_note,
     dead_rows_text,
     followup_bullets,
     followup_intro,
@@ -37,6 +41,8 @@ from mirqab.report_markdown import (
     llm_footer,
     llm_lines,
     low_volume_text,
+    measured_cells,
+    measured_points,
     other_statement_parts,
     projection_sentence,
     projection_total_text,
@@ -268,6 +274,8 @@ def change_kind(f: Finding) -> str:
         return "Extended statistics"
     if f.diagnosis == "lock_wait":
         return "None: waits on locks"
+    if f.measured is not None and f.measured.status == RUN_MEASURED:
+        return "None: measured on production"
     return "Manual EXPLAIN needed"
 
 
@@ -418,6 +426,8 @@ def _change(f: Finding) -> list[str]:
     if f.candidate_index:
         out += [_p("Candidate index. Test it on a copy of the database before applying it."),
                 _pre(f.candidate_index, "ddl")]
+        if note := candidate_note(f):
+            out.append(_p(note, "callout warn"))
     if f.option:
         out.append(f"<p><strong>Code or schema change:</strong> {e(f.option)}</p>")
         if f.rewrite is not None:
@@ -429,9 +439,26 @@ def _change(f: Finding) -> list[str]:
     if not (f.candidate_index or f.option or f.statistics):
         if f.diagnosis == "lock_wait":
             out.append(_p("None: the statement waits on locks, and an index will not help.", "prose"))
+        elif f.measured is not None and f.measured.status == RUN_MEASURED:
+            out.append(_p("None proposed. No known pattern matched: see what the run on production measured above.",
+                          "prose"))
         else:
             out.append(_p("None proposed. No known pattern matched: run EXPLAIN (ANALYZE, BUFFERS) on this statement "
                           "to find the cause.", "prose"))
+    return out
+
+
+def _measured(f: Finding) -> list[str]:
+    m = f.measured
+    if m is None:
+        return []
+    out = [f"<h4>{e(MEASURED_TITLE)}</h4>"]
+    if m.status != RUN_MEASURED:
+        return out + [_p(f"{m.status.capitalize()}: {m.reason}.", "muted")]
+    out.append(_labelled(measured_points(m, f)))
+    if m.nodes:
+        rows = [[e(cells[0]), *(_num(c) for c in cells[1:])] for cells in (measured_cells(n) for n in m.nodes)]
+        out.append(_table(list(MEASURED_COLUMNS), rows, num=tuple(range(1, len(MEASURED_COLUMNS)))))
     return out
 
 
@@ -478,6 +505,7 @@ def _finding(f: Finding, review: Review) -> str:
     if f.flags:
         out.append(_p("Also: " + " · ".join(f.flags), "muted small"))
     out += ["<h4>What is wrong</h4>", _p(f.explanation, "prose")]
+    out += _measured(f)
     out += _change(f)
     out += _tests(f)
     out += _expected(f)

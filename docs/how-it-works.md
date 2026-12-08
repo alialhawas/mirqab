@@ -206,7 +206,7 @@ Each finding has one diagnosis:
 | `join_then_filter` | a join looks up one row per outer row and filters after the lookup; no single-table index resolves it |
 | `sort_before_limit` | sorts all matching rows to return a few |
 | `high_frequency` | cheap per call but ≥ 50,000 calls/day; reduce the calls |
-| `heavy_read` | ≥ 1,000 blocks per call and no pattern matched; run `EXPLAIN (ANALYZE, BUFFERS)` yourself |
+| `heavy_read` | ≥ 1,000 blocks per call and no pattern matched; run `EXPLAIN (ANALYZE, BUFFERS)` yourself, or let a [measured run](#measured-runs) do it |
 | `review_manually` | listed for its share of time only |
 
 A `repeated_subquery` finding, and a `join_then_filter` finding whose option is to start the query from the filtered
@@ -256,6 +256,46 @@ it has 3 or fewer distinct values), the explanation says so: "Status does not na
 covers 59% of SaleItems." When the outer scan has a selective `=` column (more than 100 distinct
 values), the option names it: "copy Sales.UserId onto SaleItems and index (StoreId, UserId, Status,
 CreatedAt DESC, Id DESC)". Without those statistics the explanation keeps the general advice.
+
+### Measured runs
+
+With `[review] measure_findings = "unexplained"` (the `heavy_read` and `review_manually` findings) or `"all"` (every
+finding), `mirqab run` runs `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` of each selected finding's statement once on
+the reviewed database, after the plain-EXPLAIN work (planning, hypothetical indexes, drop checks) and before the
+staging trial and the LLM. It is off by default. What it runs, and when it is skipped, is in
+[Measured runs in a review](read-only.md#measured-runs-in-a-review). Parameter values are sampled from production's
+`pg_stats`, as for `mirqab compare`; a statement without a sample for every parameter is skipped.
+
+From the one run Mirqab derives, without reading the plan's conditions:
+
+- totals: execution time, shared blocks hit and read, blocks read from disk, the time spent reading when
+  `track_io_timing` is on, rows returned, temporary blocks;
+- where the blocks go: each node's exclusive blocks, that is its own buffers minus its children's, over all its
+  loops. EXPLAIN reports buffers inclusive of everything that ran while a node ran. An InitPlan or a CTE runs where
+  its output is first used, which can be below the node it hangs from, so its blocks are taken back from that node
+  and its ancestors. The exclusive blocks of all nodes add up to the run's total. The report lists the three nodes
+  that read the most and any other with at least 10% of the blocks, with loops, rows per loop, rows removed by a
+  filter and heap fetches;
+- named patterns, each with its numbers: a repeated probe (a node run at least 100 times that reads at least 25% of
+  the blocks), a filter after the read (a filter that removes at least 1,000 rows and ten times what it returns), a
+  sort, hash or aggregate spilling to disk, an index-only scan that still visits the table for at least 30% of its
+  rows, and a run bound by disk (reading takes at least half the time, or without `track_io_timing` at least half
+  the blocks came from disk);
+- where the measured plan reads a table through another node type or index than the generic plan the finding was
+  diagnosed from: "With sampled values the planner uses an Index Scan on orders using orders_status_idx, not a Seq
+  Scan on orders as in the generic plan."
+
+`seq_scan_big_table`, `index_then_filter`, `join_then_filter` and `sort_before_limit` read their pattern in the
+generic plan's access path to one table. When the measured plan reads that table another way (or, for
+`sort_before_limit`, no longer sorts below the limit), the finding keeps its diagnosis and its candidate index, and
+the measured result says the plan does not support them: `measured.rule_supported` and
+`measured.candidate_supported` are `false` in the JSON, and the reports print "Not supported by the measured plan"
+under the candidate. The hypothetical-index and staging-trial results are not changed.
+
+The run is one execution with one set of sampled values, not the statement's average: the report puts its blocks
+next to `pg_stat_statements`' average blocks per call, and says when the two are more than a factor of two apart.
+For a measured `heavy_read` finding the advice to run `EXPLAIN (ANALYZE, BUFFERS)` yourself is replaced by what the
+run found.
 
 ### Consequences
 

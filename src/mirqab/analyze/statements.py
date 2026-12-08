@@ -209,6 +209,7 @@ class Diagnosis:
     option: str | None = None
     candidate_scan: CandidateScan | None = None
     rewrite: RewriteCandidate | None = None
+    table: str | None = None
 
 
 @dataclass
@@ -269,7 +270,7 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                              f"The plan reads all of {info.qualified} (~{fmt.rows(info.reltuples)} rows) and "
                              f"keeps only rows matching {P.pretty_condition(node.data['Filter'], ph)}. An index on "
                              "the filtered columns is the likely fix.", info.qualified, sql,
-                             candidate_scan=_candidate_scan(node, info, shape) if sql else None,
+                             candidate_scan=_candidate_scan(node, info, shape) if sql else None, table=node.relation,
                              reason=_fit(f"Scans all ~{fmt.rows(info.reltuples)} rows of {info.name}: "
                                          f"{_count(stmt.blocks_per_call, 'block')} per call.",
                                          f"Scans the whole table: {_count(stmt.blocks_per_call, 'block')} per call."))
@@ -300,7 +301,7 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                                                 f"{_count(stmt.blocks_per_call, 'block')} per call for "
                                                 f"{_rows(stmt.rows_per_call)}.", statistics=statistics,
                                          option=_capital(option) if option else None,
-                                         rewrite=_start_from_filtered(node, option))
+                                         rewrite=_start_from_filtered(node, option), table=node.relation)
                     if unique:
                         continue
                 shape = P.candidate_shape(idx_cond, filt_cond, extra_terms=_used_predicates(node, indexes))
@@ -326,7 +327,8 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                 return Diagnosis("index_then_filter", explanation, info.qualified, sql,
                                  reason=f"Index scan reads {_count(stmt.blocks_per_call, 'block')} per call to "
                                         f"return {_rows(stmt.rows_per_call)}.", statistics=statistics,
-                                 candidate_scan=_candidate_scan(node, info, shape) if sql else None)
+                                 candidate_scan=_candidate_scan(node, info, shape) if sql else None,
+                                 table=node.relation)
         for _limit, sort in P.limit_sorts(root):
             scans = [n for n in sort.walk() if n.type in P.SCAN_TYPES and n.relation]
             big_scan = any((t := tables.get(n.relation)) is not None and t.reltuples >= big for n in scans)
@@ -337,7 +339,9 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                                  f"returns only the first few. {SORT_OPTION}", option=SORT_OPTION,
                                  reason=f"Sorts all matches before the limit: "
                                         f"{_count(stmt.blocks_per_call, 'block')} per call for "
-                                        f"{_rows(stmt.rows_per_call)}.")
+                                        f"{_rows(stmt.rows_per_call)}.",
+                                 table=next((n.relation for n in scans if (t := tables.get(n.relation)) is not None
+                                             and t.reltuples >= big), scans[0].relation if scans else None))
     if frequent(stmt):
         return Diagnosis("high_frequency",
                          f"Each call is cheap ({stmt.mean_ms:,.1f} ms) but it runs "
@@ -346,8 +350,7 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
     if stmt.blocks_per_call >= 1000:
         why = "no plan was available" if root is None else "no known pattern matched the plan"
         return Diagnosis("heavy_read",
-                         f"It reads {stmt.blocks_per_call:,.0f} blocks per call and {why}. "
-                         "Run EXPLAIN (ANALYZE, BUFFERS) on a copy with real parameter values.",
+                         f"It reads {stmt.blocks_per_call:,.0f} blocks per call and {why}. {MANUAL_EXPLAIN_ADVICE}",
                          reason=f"Reads {_count(stmt.blocks_per_call, 'block')} per call; "
                                 + ("no plan was available." if root is None else "no known pattern matched."))
     return Diagnosis("review_manually",
@@ -357,6 +360,8 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                             f"{_count(stmt.blocks_per_call, 'block')} per call.")
 
 
+MANUAL_EXPLAIN_ADVICE = "Run EXPLAIN (ANALYZE, BUFFERS) on a copy with real parameter values."
+MEASURED_HEADLINE = "reads many blocks per call; measured on production"
 REWRITE_OPTION = "Rewrite the query (one join or one subquery); no index needed."
 SORT_OPTION = ("An index that matches the WHERE columns followed by the ORDER BY columns lets it stop "
                "early.")
@@ -719,4 +724,4 @@ def make_finding(rank: int, stmt: PeriodStatement, diag: Diagnosis, share_pct: f
                    headline=headline, explanation=diag.explanation, reason=diag.reason,
                    candidate_index=diag.candidate_index, statistics=diag.statistics,
                    flags=flags, plan_note=plan_note, option=diag.option, candidate_scan=diag.candidate_scan,
-                   rewrite=diag.rewrite)
+                   rewrite=diag.rewrite, diagnosed_table=diag.table)

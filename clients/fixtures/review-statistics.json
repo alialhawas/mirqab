@@ -372,7 +372,11 @@
   "slack": {
     "posted": true,
     "messages": 5,
-    "error": null
+    "error": null,
+    "channel_id": null,
+    "thread_ts": null,
+    "attached": [],
+    "not_attached": null
   },
   "report_path": "mirqab-2026-11-22.md"
 }

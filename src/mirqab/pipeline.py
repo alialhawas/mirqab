@@ -220,7 +220,7 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
         for f in review.findings:
             f.new = (f.statement.rolname, f.statement.queryid) not in earlier
     if remember:
-        store.save_review(snap.source_key, review, writes, indexes)
+        review.stored_id = store.save_review(snap.source_key, review, writes, indexes)
     return review
 
 

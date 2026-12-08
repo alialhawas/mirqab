@@ -1,11 +1,13 @@
 """The machine-readable review: one JSON document, described by docs/review.schema.json."""
 
 import json
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from mirqab import __version__
+from mirqab.config import redact
 from mirqab.models import (
     CONFIDENCE_NORMAL,
     Decision,
@@ -365,7 +367,9 @@ def review_to_dict(review: Review) -> dict[str, Any]:
         "llm": {"model": review.llm.model, "overview": review.llm.overview or None} if review.llm else None,
         "trial": _trial_summary(review.trial),
         "slack": {"posted": review.delivery.posted, "messages": review.delivery.messages,
-                  "error": review.delivery.error or None},
+                  "error": review.delivery.error or None, "channel_id": review.delivery.channel_id or None,
+                  "thread_ts": review.delivery.thread_ts or None, "attached": list(review.delivery.attached),
+                  "not_attached": review.delivery.not_attached or None},
         "report_path": review.delivery.report_path,
     }
 
@@ -620,7 +624,9 @@ def _review_from(doc: dict[str, Any]) -> Review:
             warnings=list(summary.get("warnings") or [])),
         followups=[_followup_from(fu) for fu in doc["followups"]],
         delivery=Delivery(posted=slack.get("posted", False), messages=slack.get("messages", 0),
-                          error=slack.get("error") or "", report_path=doc.get("report_path")),
+                          error=slack.get("error") or "", report_path=doc.get("report_path"),
+                          attached=list(slack.get("attached") or []), not_attached=slack.get("not_attached") or "",
+                          channel_id=slack.get("channel_id") or "", thread_ts=slack.get("thread_ts") or ""),
         projection=None if t is None else ProjectionTotal(
             share_saved_pct=t["share_saved_pct"], hours_per_day_saved=t["hours_per_day_saved"],
             ceiling_share_pct=t["ceiling_share_pct"], ceiling_hours_per_day=t["ceiling_hours_per_day"],
@@ -628,13 +634,41 @@ def _review_from(doc: dict[str, Any]) -> Review:
             not_counted=dict(t.get("not_counted") or {})))
 
 
-def load_review(path: Path) -> Review:
-    """A review saved with `mirqab run --json > review.json`."""
+def load_review(source: Path | dict[str, Any]) -> Review:
+    """A review saved with `mirqab run --json > review.json`, or that document already parsed."""
+    if isinstance(source, dict):
+        return review_from_dict(source)
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = json.loads(source.read_text(encoding="utf-8"))
     except ValueError as exc:
-        raise ReviewDocumentError(f"{path} is not JSON: {exc}") from None
+        raise ReviewDocumentError(f"{source} is not JSON: {exc}") from None
     return review_from_dict(doc)
+
+
+REVIEW_ELEMENT_ID = "mirqab-review"
+EMBEDDED = re.compile(r'<script type="application/json" id="' + REVIEW_ELEMENT_ID + r'">(.*?)</script>', re.DOTALL)
+
+
+def embedded_review(review: Review, secrets: list[str] | None = None) -> str:
+    """The review document as an inert data element for the full HTML report. Every `<` is written as \\u003c, so
+    no text in the review can close the element."""
+    text = redact(json.dumps(review_to_dict(review), ensure_ascii=False, allow_nan=False, separators=(",", ":")),
+                  list(secrets or []))
+    return (f'<script type="application/json" id="{REVIEW_ELEMENT_ID}">' + text.replace("<", "\\u003c")
+            + "</script>")
+
+
+def review_from_html(content: bytes | str) -> Review:
+    """The review embedded in a full HTML report. Raises ReviewDocumentError when the page carries none."""
+    text = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else content
+    match = EMBEDDED.search(text)
+    if match is None:
+        raise ReviewDocumentError("the page carries no review document")
+    try:
+        doc = json.loads(match.group(1))
+    except ValueError as exc:
+        raise ReviewDocumentError(f"the embedded review is not JSON: {exc}") from None
+    return load_review(doc)
 
 
 def error_to_dict(message: str) -> dict[str, Any]:

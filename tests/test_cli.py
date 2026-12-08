@@ -31,13 +31,19 @@ def test_run_dry_run_end_to_end(env):
     result = CliRunner().invoke(cli.app, ["run", "--dry-run", "--config", str(config), "--state",
                                           str(tmp / "state.db"), "--output", str(out)])
     assert result.exit_code == 0, result.output
+    assert '----- Slack style: short ([slack] style is "short" or "full") -----' in result.output
     assert "Slack message 1 of" in result.output and "(summary, " in result.output
-    assert "(thread reply 1, detail, " in result.output
+    assert "(thread reply 1, detail, " not in result.output and "*What is wrong*" not in result.output
     assert "*Mirqab review: shop* · 2026-11-08 to 2026-11-22 (14 days)\n" in result.output
-    assert "_In this thread: the slides and the full report, two HTML files to open in a browser._\n" in result.output
+    assert "\n1. CheckoutSessions · 46% · add a partial index on CheckoutSessions (ConnectionId)\n" in \
+        result.output
+    assert "_Slides and full report in this thread. Reply here to ask about a finding._\n" in result.output
     assert ("----- Attached in its thread: the slides (mirqab-shop-2026-11-22-slides.html), then the full report "
             "(mirqab-shop-2026-11-22-details.html) -----") in result.output
-    assert "----- Without the files:write scope the report is not attached; these " in result.output
+    assert ("----- Without the files:write scope the report is not attached; the summary and one thread reply are "
+            "posted instead -----") in result.output
+    assert "(thread reply, " in result.output and "the bot token lacks the files:write scope. To attach" in \
+        result.output
     assert (tmp / "report-details.html").read_text(encoding="utf-8").startswith("<!doctype html>")
     assert 'class="slide cover active"' in (tmp / "report-slides.html").read_text(encoding="utf-8")
     assert "nothing was sent" in result.output
@@ -49,9 +55,34 @@ def test_run_dry_run_end_to_end(env):
     assert "hunter2" not in markdown
 
 
-def test_webhook_dry_run_is_one_message_with_the_detail_below(env):
+def test_full_style_dry_run_shows_the_detail_replies(env):
+    tmp, config = env
+    save_config(Config(source_type="postgres", slack_method="bot", slack_channel="C0123", slack_style="full"),
+                config)
+    result = CliRunner().invoke(cli.app, ["run", "--dry-run", "--config", str(config), "--state",
+                                          str(tmp / "state.db"), "--output", str(tmp / "report.md")])
+    assert result.exit_code == 0, result.output
+    assert '----- Slack style: full ([slack] style is "short" or "full") -----' in result.output
+    assert "(thread reply 1, detail, " in result.output
+    assert "_In this thread: the slides and the full report, two HTML files to open in a browser._\n" in result.output
+    assert "----- Without the files:write scope the report is not attached; these " in result.output
+
+
+def test_short_webhook_dry_run_is_the_summary_and_the_report_path(env):
     tmp, config = env
     save_config(Config(source_type="postgres", slack_method="webhook"), config)
+    out = tmp / "report.md"
+    result = CliRunner().invoke(cli.app, ["run", "--dry-run", "--config", str(config), "--state",
+                                          str(tmp / "state.db"), "--output", str(out)])
+    assert result.exit_code == 0, result.output
+    assert "Slack message 1 of 1 (webhook: summary, " in result.output
+    assert f"\n_Detail in the full report: {out}_\n" in result.output
+    assert "*Report details*" not in result.output and "in the thread" not in result.output
+
+
+def test_webhook_dry_run_is_one_message_with_the_detail_below(env):
+    tmp, config = env
+    save_config(Config(source_type="postgres", slack_method="webhook", slack_style="full"), config)
     out = tmp / "report.md"
     result = CliRunner().invoke(cli.app, ["run", "--dry-run", "--config", str(config), "--state",
                                           str(tmp / "state.db"), "--output", str(out)])
@@ -239,6 +270,7 @@ def test_run_adds_llm_explanations_unless_no_llm(env, monkeypatch):
     tmp, config = env
     cfg = load_config(config, env={})
     cfg.llm_provider = "anthropic"
+    cfg.slack_style = "full"
     save_config(cfg, config)
     calls = []
     monkeypatch.setattr(cli.llm_mod, "explain", lambda review, cfg: calls.append(1) or (llm_result(), ""))
@@ -260,6 +292,7 @@ def test_run_continues_when_the_llm_fails(env, monkeypatch):
     cfg = load_config(config, env={})
     cfg.llm_provider = "openai"
     cfg.llm_model = "some-model"
+    cfg.slack_style = "full"
     save_config(cfg, config)
     monkeypatch.setattr(cli.llm_mod, "explain", lambda review, cfg: (None, "the API key was rejected (HTTP 401)"))
     result = CliRunner().invoke(cli.app, ["run", "--dry-run", "--config", str(config), "--state", str(tmp / "s.db"),

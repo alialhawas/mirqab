@@ -234,6 +234,7 @@ NO_CHANGE = {"lock_wait": "none: the statement waits on locks, and an index will
 MANUAL_EXPLAIN = "none proposed; needs a manual EXPLAIN (ANALYZE, BUFFERS)."
 MEASURED_NO_CHANGE = "none proposed; no known pattern matched. See what the run on production measured."
 NOT_SUPPORTED_SHORT = " Not supported by the measured plan."
+NOT_SUPPORTED_LINE = " (not supported by the measured plan)"
 PLANNER_PLAIN = {HYPO_WOULD_USE: "would use it", HYPO_WOULD_NOT_USE: "would not use it"}
 STATISTICS_PLAIN = {STATS_CONFIRMED: "they help", STATS_SMALL_GAIN: "small gain", STATS_PLAN_UNCHANGED: "no change",
                     STATS_NOT_REPRODUCED: "inconclusive"}
@@ -705,7 +706,8 @@ def subject(f: Finding) -> str:
 
 def short_change(f: Finding) -> str:
     if f.candidate_index:
-        return f"add {index_text(f.candidate_index)}"
+        unsupported = f.measured is not None and f.measured.candidate_supported is False
+        return f"add {index_text(f.candidate_index)}" + (NOT_SUPPORTED_LINE if unsupported else "")
     if f.option:
         clause = _first_clause(f.option).rstrip(".")
         return esc(clause[:1].lower() + clause[1:] if clause[1:2].islower() else clause)

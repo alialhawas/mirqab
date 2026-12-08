@@ -52,7 +52,7 @@ The document never holds secrets or the sample values used on the trial database
 | `hypopg` | `installed_version`, `available_version` (each `null` when absent), `used` (at least one candidate was created as a hypothetical index), `note` (why it was not used: not installed, not available, turned off, or the detection failed; else `null`), `suggestion` (when hypopg is missing or older than 1.4.0 and not turned off: what it would check and how to install or update it; else `null`; missing in documents of earlier engines); `null` when the review stopped early |
 | `llm` | `model`, `overview`, or `null` |
 | `trial` | `database`, `host`, `role`, `tested`, `candidates`, `statistics_tested`, `statistics`, `statistics_distinct` (statistics candidates with different SQL; these three are missing in documents of earlier engines), `reason`, `warnings`, or `null` |
-| `slack` | `posted`, `messages` (count), `error` |
+| `slack` | `posted`, `messages` (count), `error`; `channel_id` and `thread_ts` (where the summary was posted with a bot token, else `null`), `attached[]` (the file names attached in its thread, in order), `not_attached` (why they were not attached, else `null`). These four are missing in documents of earlier engines |
 | `report_path` | the Markdown report this run wrote, or `null` |
 
 `mirqab compare --json` prints a separate document, with `"kind": "compare"`
@@ -61,7 +61,10 @@ The document never holds secrets or the sample values used on the trial database
 `mirqab report review.json` renders the slides and the HTML report (or, with `--output r.md`, the Markdown report)
 from a saved document without a database. The document does not keep plan node names, what each candidate index touches, vacuum
 state or the roles table, so those parts are left out of a report rendered from it. `slack.messages` counts the
-chat messages; whether the slides and the HTML report were attached is not part of the document.
+chat messages; `slack.attached` names the files attached in the thread.
+
+The full HTML report carries this document, with secrets masked, in an inert
+`<script type="application/json" id="mirqab-review">` element. `mirqab.review_from_html(page)` reads it back.
 
 The Java and .NET clients read this document: see [`clients/java`](../clients/java/README.md) and
 [`clients/dotnet`](../clients/dotnet/README.md).
@@ -82,12 +85,14 @@ mirqab.write_html(review, "mirqab-report-details.html")
 deck = mirqab.render_deck(review)                   # the Slideify slides
 mirqab.write_deck(review, "mirqab-report-slides.html")
 document = mirqab.review_to_dict(review)            # the `--json` document
-mirqab.post_to_slack(review, config)                # returns the number of messages sent
+mirqab.post_to_slack(review, config, state_path="state.db")  # returns the number of messages sent
+review.delivery.channel_id, review.delivery.thread_ts  # where the summary was posted (bot token), or ""
 review.delivery.attached                            # the files attached in the thread, in order, or []
 review.delivery.not_attached                        # why they were not attached, or ""
 
-saved = mirqab.load_review("review.json")           # a saved `--json` document, to render again
+saved = mirqab.load_review("review.json")           # a saved `--json` document (a path or a parsed dict)
 print(mirqab.render_html(saved))
+same = mirqab.review_from_html(open("mirqab-shop-2026-11-22-details.html", "rb").read())
 ```
 
 `run_review` applies the same read-only check as the command line and raises `mirqab.ReadOnlyError` (with the
@@ -95,10 +100,16 @@ problems in `.report`) for a source that can change data. It raises `mirqab.Conf
 configuration and `mirqab.SourceError` when the database cannot be read. `trial=None` runs the staging trial when
 it is configured, `True` asks for it, `False` turns it off. `hypothetical=None` follows
 `[review] hypothetical_indexes`, `False` turns hypothetical indexes off for this call, as `--no-hypothetical` does.
-`render_slack(review)` returns the Slack messages without sending them. `post_to_slack` with a bot token uploads
-`render_deck(review)` and then `render_html(review)` into the summary's thread and needs the `files:write` scope; without it, or with a webhook, the
-details are posted as messages and `review.delivery.not_attached` says why. `load_review` raises
-`mirqab.ReviewDocumentError` for a file that is not a saved review (an error document, or another schema version). `run_review` stores the review for the next
+`render_slack(review, style="short")` returns the Slack messages without sending them; `style="full"` gives the
+longer summary and the detail messages. `post_to_slack` uses `[slack] style`. With a bot token it uploads
+`render_deck(review)` and then the full HTML report into the summary's thread and needs the `files:write` scope.
+Without it, the short style posts one thread reply that says why, the full style posts the details as messages, and
+`review.delivery.not_attached` says why. With a webhook only the summary is posted (short) or the summary and the
+detail (full). With `state_path`, `post_to_slack` stores the summary's thread for a review that `run_review` stored,
+so `mirqab decide --announce` can post in it. `render_html(review, secrets)` and `write_html(review, path, secrets)`
+mask those values in the embedded review. `load_review` and `review_from_html` raise
+`mirqab.ReviewDocumentError` for a file that is not a saved review (an error document, another schema version, or a
+page without the embedded review). `run_review` stores the review for the next
 one's "Since the last review", as `mirqab run` does; pass `remember=False` to leave the state untouched, as
 `--dry-run` does. The package ships type hints (`py.typed`). `mirqab run` calls the same functions.
 

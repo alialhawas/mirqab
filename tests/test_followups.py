@@ -61,7 +61,7 @@ from mirqab.report_markdown import (
     reset_note,
     result_text,
 )
-from mirqab.report_slack import MORE_IN_THREAD, SLACK_LIMIT, render_slack
+from mirqab.report_slack import MORE_IN_THREAD, SLACK_LIMIT, pr_link, render_slack
 from mirqab.sources import source_name
 from mirqab.state import SCHEMA, StateStore, pick_previous_review
 
@@ -880,7 +880,8 @@ def test_a_recorded_decision_shows_in_the_next_review(env, monkeypatch):
     assert result.exit_code == 0, result.output
     result = run(tmp, config, "--dry-run")
     assert result.exit_code == 0, result.output
-    assert "*Since the last review*" in result.output
+    assert f"\n1. CheckoutSessions · 46% · add a partial index on CheckoutSessions (ConnectionId) · " \
+           f"{pr_link(PRESENCE_PR)}\n" in result.output
     assert f"- Decision: pull request {PRESENCE_PR}" in (tmp / "r.md").read_text()
 
 
@@ -941,3 +942,86 @@ def test_followups_name_their_rank_in_this_review_and_new_findings_are_marked():
     assert f"{marked[0].rank}. **{marked[0].label}** (new) — " in markdown
     assert f"*{marked[0].rank}. " in render_slack(with_new).summary and " · new*" in render_slack(with_new).summary
     assert build_review(demo_source(), CFG, StateStore(":memory:")).findings[0].new is None
+
+
+# --- announcing a pull request in the review's thread ---------------------------------------------------------------
+
+
+@pytest.fixture
+def bot_state(configured, monkeypatch):
+    from fakes import FakeSlack
+
+    from mirqab.slack import BotTransport
+
+    save_config(Config(source_type="postgres", slack_method="bot", slack_channel="C0123ABCD"),
+                configured / "config.toml")
+    monkeypatch.setenv("MIRQAB_SLACK_TOKEN", "xoxb-1111-2222-ANNOUNCE")
+    slack = FakeSlack()
+    monkeypatch.setattr(cli, "BotTransport", lambda token, channel: BotTransport(token, channel,
+                                                                                 transport=slack.transport))
+    path = configured / "state.db"
+    store = StateStore(path)
+    review_id = store.add_review(previous_review())
+    store.close()
+    return path, review_id, slack
+
+
+def test_decide_announce_posts_the_pull_request_in_the_thread_once(bot_state):
+    path, review_id, slack = bot_state
+    store = StateStore(path)
+    store.save_thread(review_id, "C0999THREAD", "1699999999.000100")
+    store.close()
+    result = decide(path, "5", "--pr", ORDERS_PR, "--announce")
+    assert result.exit_code == 0, result.output
+    assert "Posted it in the review's Slack thread." in result.output
+    assert [(m["channel"], m["thread_ts"], m["text"]) for m in slack.messages] == [
+        ("C0999THREAD", "1699999999.000100", f"Pull request for finding 5 (orders): {ORDERS_PR}")]
+    again = decide(path, "5", "--pr", ORDERS_PR, "--announce")
+    assert again.exit_code == 0 and len(slack.messages) == 1
+    assert "not announced again" in again.stderr
+    other = decide(path, "5", "--pr", PRESENCE_PR, "--announce")
+    assert other.exit_code == 0 and len(slack.messages) == 2
+
+
+def test_decide_announce_notes_why_it_could_not_post_and_still_records(bot_state, configured, monkeypatch):
+    import httpx
+
+    from mirqab.slack import BotTransport
+
+    path, review_id, slack = bot_state
+    result = decide(path, "5", "--pr", ORDERS_PR, "--announce")
+    assert result.exit_code == 0 and slack.messages == []
+    assert "has no stored Slack thread" in result.stderr
+    assert StateStore(path).decisions(SOURCE_KEY)["103"].pr_url == ORDERS_PR
+    store = StateStore(path)
+    store.save_thread(review_id, "C0123ABCD", "1699999999.000100")
+    store.close()
+    monkeypatch.setattr(cli, "BotTransport", lambda token, channel: BotTransport(token, channel, transport=(
+        httpx.MockTransport(lambda r: httpx.Response(200, json={"ok": False, "error": "not_in_channel"})))))
+    refused = decide(path, "5", "--pr", PRESENCE_PR, "--announce")
+    assert refused.exit_code == 0 and "not announced in Slack: " in refused.stderr
+    assert "not_in_channel" in refused.stderr and not StateStore(path).announced(review_id, "103", PRESENCE_PR)
+    save_config(Config(source_type="postgres", slack_method="webhook",
+                       slack_webhook_url="https://hooks.slack.com/services/T/B/X"), configured / "config.toml")
+    webhook = decide(path, "5", "--pr", PRESENCE_PR, "--announce")
+    assert webhook.exit_code == 0 and "needs [slack] method = \"bot\"" in webhook.stderr
+    assert decide(path, "5", "--declined", "no", "--announce").exit_code == 2
+
+
+def test_a_posted_review_keeps_its_thread(tmp_path, monkeypatch):
+    from fakes import FakeSlack
+
+    import mirqab
+    from mirqab import api
+    from mirqab.slack import BotTransport
+
+    slack = FakeSlack()
+    monkeypatch.setattr(api, "BotTransport", lambda token, channel: BotTransport(token, channel,
+                                                                                 transport=slack.transport))
+    store = StateStore(tmp_path / "s.db")
+    review = build_review(demo_source(), Config(), store, remember=True)
+    store.close()
+    assert review.stored_id is not None
+    cfg = Config(slack_method="bot", slack_token="xoxb-1", slack_channel="C1")
+    mirqab.post_to_slack(review, cfg, state_path=tmp_path / "s.db")
+    assert StateStore(tmp_path / "s.db").thread(review.stored_id) == ("C0123ABCD", "1700000000.000001")

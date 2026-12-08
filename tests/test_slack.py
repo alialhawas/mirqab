@@ -325,7 +325,7 @@ def test_join_then_filter_renders_without_a_suggested_index():
     assert detail.endswith("```\n_Plan: placeholder plan_")
 
 
-def test_create_app_link_has_chat_write_and_files_write():
+def test_create_app_link_has_the_posting_and_listening_scopes():
     from urllib.parse import parse_qs, urlparse
 
     from mirqab.slack import app_manifest, create_app_url
@@ -337,7 +337,8 @@ def test_create_app_link_has_chat_write_and_files_write():
     assert manifest == app_manifest()
     assert manifest["display_information"]["name"] == "Mirqab"
     assert manifest["features"]["bot_user"]["display_name"] == "Mirqab"
-    assert manifest["oauth_config"]["scopes"] == {"bot": ["chat:write", "files:write"]}
+    assert manifest["oauth_config"]["scopes"] == {"bot": ["chat:write", "files:write", "files:read",
+                                                          "channels:history", "groups:history"]}
     assert manifest["settings"]["socket_mode_enabled"] is False
     assert " " not in url and "{" not in url
 
@@ -357,6 +358,12 @@ def test_check_token_reports_workspace_and_bot():
     result = check_token(TOKEN, transport=auth_test_transport({"ok": True, "team": "Acme", "user": "mirqab"}))
     assert (result.team, result.bot, result.scopes, result.warnings) == ("Acme", "mirqab",
                                                                          ["chat:write", "files:write"], [])
+    assert result.notes == ["To answer questions in Slack with `mirqab listen` (optional), the token also needs "
+                            "files:read and channels:history (public channel) or groups:history (private channel). "
+                            "Add them under OAuth & Permissions, then reinstall the app."]
+    every = check_token(TOKEN, transport=auth_test_transport(
+        {"ok": True, "team": "Acme", "user": "mirqab"}, "chat:write,files:write,files:read,groups:history"))
+    assert every.warnings == [] and every.notes == []
 
 
 def test_check_token_warns_when_the_report_cannot_be_attached():
@@ -365,9 +372,9 @@ def test_check_token_warns_when_the_report_cannot_be_attached():
     result = check_token(TOKEN, transport=auth_test_transport({"ok": True, "team": "Acme", "user": "mirqab"},
                                                               "chat:write"))
     assert result.warnings == [
-        "The token lacks files:write, so the slides and the HTML report cannot be attached to the summary's thread "
-        "and the details are posted as thread replies instead. To attach them, add the files:write bot scope under "
-        "OAuth & Permissions in the Slack app, then reinstall the app to the workspace."]
+        "The token lacks files:write, so the slides and the HTML report cannot be attached to the summary's thread. "
+        "To attach them, add the files:write bot scope under OAuth & Permissions in the Slack app, then reinstall "
+        "the app to the workspace."]
     unknown = check_token(TOKEN, transport=auth_test_transport({"ok": True, "team": "Acme", "user": "mirqab"}, ""))
     assert unknown.warnings == []
 
@@ -376,10 +383,12 @@ def test_check_token_warns_about_extra_scopes_and_user_tokens():
     from mirqab.slack import check_token
 
     transport = auth_test_transport({"ok": True, "team": "Acme", "user": "ali"},
-                                    "chat:write,files:write,channels:history,users:read")
+                                    "chat:write,files:write,channels:history,users:read,files:read,im:history")
     result = check_token(TOKEN, transport=transport)
-    assert result.warnings == ["The token has 2 more scopes than Mirqab needs (channels:history, users:read). "
-                               "Mirqab only needs chat:write and files:write."]
+    assert result.warnings == ["The token has 2 more scopes than Mirqab needs (im:history, users:read). Mirqab "
+                               "needs chat:write and files:write to post, and files:read with channels:history or "
+                               "groups:history to answer in Slack."]
+    assert result.notes == []
 
     def user_handler(request):
         return httpx.Response(200, json={"ok": True, "team": "Acme", "user": "ali"},
@@ -707,3 +716,182 @@ def test_a_long_review_compacts_from_the_last_finding_and_stays_under_the_limit(
     assert attached.endswith(ATTACHED_POINTER) and "in the thread" not in attached
     assert report.summary.count("• *Problem:* ") < len(review.findings)
     assert "*1. " in report.summary and "*Indexes*" in report.summary
+
+
+# --- the short style ------------------------------------------------------------------------------------------------
+
+
+def twelve_findings(**kw):
+    from mirqab.models import ProjectionTotal
+
+    findings = SHOP_FINDINGS + SHOP_FINDINGS[:4]
+    review = shop_review(**kw)
+    extra = shop_review().findings[:4]
+    for rank, f in enumerate(extra, start=9):
+        f.rank = rank
+        f.statement.queryid = str(rank)
+    review.findings = review.findings + extra
+    assert len(review.findings) == len(findings) == 12
+    review.projection = ProjectionTotal(share_saved_pct=7.9, hours_per_day_saved=1.0, ceiling_share_pct=0.0,
+                                        ceiling_hours_per_day=0.0, estimated=3, ceilings=0)
+    return review
+
+
+def pr_followup(queryid: str, url: str, label: str = "SELECT on Buyers", tables=()):
+    from datetime import UTC, datetime
+
+    from mirqab.models import DECISION_PR, FOLLOWUP_IN_PROGRESS, Decision, Followup
+
+    return Followup(label, queryid, "shop", 2, datetime(2026, 11, 10, tzinfo=UTC), FOLLOWUP_IN_PROGRESS,
+                    tables=list(tables), decision=Decision(DECISION_PR, pr_url=url))
+
+
+def test_short_summary_is_one_line_per_top_finding_and_stays_short():
+    from mirqab.report_slack import SHORT_ATTACHED_POINTER, STYLE_SHORT
+
+    review = twelve_findings()
+    review.findings[0].candidate_index = 'CREATE INDEX "IX_Buyers_StoreId" ON "Buyers" ("StoreId") ' \
+                                         'WHERE "IsDeleted" = false'
+    report = render_slack(review, STYLE_SHORT)
+    text = report.summary_message(attached=True)
+    lines = text.splitlines()
+    assert len(lines) <= 12 and len(text) <= 1200
+    assert lines == [
+        "*Mirqab review: Shop* · 2026-10-09 to 2026-11-24 (46 days)",
+        "12 findings · 41% of database time · expected saving ~7.9% · totals since the statistics reset",
+        "1. ShipmentEvents +3 · 6.6% · add a partial index on Buyers (StoreId)",
+        "2. SaleItems, Sales · 4.4% · no change proposed",
+        "3. TicketEvents, Tickets · 2.9% · no change proposed",
+        "4. Buyers, BlockedBuyers · 2.5% · no change proposed",
+        "5. CheckoutSessions · 2.5% · no change proposed",
+        "+7 more in the full report",
+        "Indexes: 5 unused (1.3 GB) · 33 duplicates · 2 foreign keys without an index",
+        SHORT_ATTACHED_POINTER]
+    assert SHORT_ATTACHED_POINTER == "_Slides and full report in this thread. Reply here to ask about a finding._"
+    assert report.summary_message() == "\n".join(lines[:-1])
+    assert report.thread_messages() == [report.summary_message()]
+    assert "*Problem:*" not in text and "in the thread" not in report.summary
+
+
+def test_short_summary_drops_what_does_not_apply():
+    from mirqab.models import Hygiene, Period
+    from mirqab.report_slack import STYLE_SHORT
+
+    review = shop_review(hygiene=Hygiene())
+    review.findings = review.findings[:3]
+    review.period = Period([], review.period.start, review.period.end, first_run=False)
+    text = render_slack(review, STYLE_SHORT).summary
+    assert text.splitlines()[1] == "3 findings · 14% of database time"
+    assert "more in the full report" not in text and "Indexes" not in text
+    assert len(text.splitlines()) == 5
+
+
+def test_short_summary_keeps_the_stopped_and_the_empty_messages():
+    from mirqab.models import Hygiene
+    from mirqab.pipeline import PSS_HELP
+    from mirqab.report_slack import STYLE_SHORT
+
+    stopped = shop_review(period=None, findings=[], stopped=PSS_HELP)
+    assert render_slack(stopped, STYLE_SHORT) == render_slack(stopped)
+    empty = render_slack(shop_review(findings=[], inactive=[], hygiene=Hygiene()), STYLE_SHORT)
+    assert empty.summary_message() == (
+        "*Mirqab review: Shop* · 2026-10-09 to 2026-11-24 (46 days)\n"
+        "• No statement passed the thresholds this period.\n"
+        "• First run: totals since the pg_stat_statements reset.\n\n"
+        "*Indexes*\n• Nothing to report.")
+
+
+def test_a_long_change_is_cut_to_keep_the_line_short():
+    from mirqab.report_slack import SHORT_LINE, STYLE_SHORT
+
+    review = shop_review()
+    cols = ", ".join(f'"VeryLongColumnName{i}"' for i in range(12))
+    review.findings[0].candidate_index = f'CREATE INDEX ix ON "ShipmentEvents" ({cols})'
+    line = render_slack(review, STYLE_SHORT).summary.splitlines()[2]
+    assert len(line) == SHORT_LINE and line.endswith("…")
+    assert line.startswith("1. ShipmentEvents +3 · 6.6% · add an index on ShipmentEvents (VeryLongColumnName0")
+
+
+def test_a_recorded_pull_request_ends_its_finding_line_and_the_rest_get_one_line():
+    from mirqab.report_slack import STYLE_SHORT
+
+    review = twelve_findings()
+    review.followups = [
+        pr_followup("4", "https://github.com/org/repo/pull/12", "SELECT on Buyers, BlockedBuyers"),
+        pr_followup("9", "https://github.com/org/repo/pull/15", "SELECT on public.ShipmentEvents"),
+        pr_followup("77", "https://git.example.com/org/repo/merge_requests/new?a=1&b=2", "GetCurrentUser"),
+        pr_followup("78", "https://github.com/org/repo/pull/16/", "UPDATE on Stages", ["public.Stages"]),
+        pr_followup("79", "https://github.com/org/repo/pull/17", "UPDATE on Stages"),
+        pr_followup("79", "https://github.com/org/repo/pull/17", "UPDATE on Stages"),
+    ]
+    lines = render_slack(review, STYLE_SHORT).summary.splitlines()
+    assert lines[5] == "4. Buyers, BlockedBuyers · 2.5% · no change proposed · " \
+                       "<https://github.com/org/repo/pull/12|PR #12>"
+    assert lines[7] == "+7 more in the full report"
+    assert lines[8] == ("Pull requests: <https://github.com/org/repo/pull/15|PR #15> (ShipmentEvents), "
+                        "<https://git.example.com/org/repo/merge_requests/new?a=1&amp;b=2|pull request> "
+                        "(GetCurrentUser), <https://github.com/org/repo/pull/16/|PR #16> (Stages) +1 more")
+    assert lines[9].startswith("Indexes: ")
+
+
+def test_the_short_style_without_files_write_posts_the_summary_and_one_note():
+    from fakes import FakeSlack
+
+    from mirqab.report_slack import STYLE_SHORT
+
+    report = render_slack(shop_review(), STYLE_SHORT)
+    slack = FakeSlack(scopes=("chat:write",))
+    result = BotTransport(TOKEN, "C0123ABCD", transport=slack.transport).send_report(report, attachments())
+    note = ("The slides and the HTML report were not attached: the bot token lacks the files:write scope. To attach "
+            "them, add the files:write bot scope under OAuth & Permissions in the Slack app, then reinstall the app "
+            "to the workspace.")
+    assert [m["text"] for m in slack.messages] == [report.summary, f"_{note}_"]
+    assert slack.messages[1]["thread_ts"] == "1700000000.000001"
+    assert (result.messages, result.note, result.ts, result.channel_id) == (2, note, "1700000000.000001",
+                                                                            "C0123ABCD")
+    assert "*Report details*" not in "".join(m["text"] for m in slack.messages)
+
+    refused = FakeSlack(complete_error="not_in_channel")
+    result = BotTransport(TOKEN, "C0123ABCD", transport=refused.transport).send_report(report, attachments())
+    texts = [m["text"] for m in refused.messages]
+    assert texts[0] == report.summary_message(attached=True) and len(texts) == 2
+    assert texts[1].startswith("_The slides and the HTML report were not attached (Slack refused the file upload: "
+                               "not_in_channel")
+    assert result.messages == 2 and result.attached == []
+
+
+def test_the_short_webhook_message_names_the_report_file():
+    from mirqab.report_slack import STYLE_SHORT
+
+    posted = []
+    hook = WebhookTransport(WEBHOOK, transport=httpx.MockTransport(
+        lambda r: posted.append(json.loads(r.content)) or httpx.Response(200, text="ok")))
+    report = render_slack(shop_review(), STYLE_SHORT)
+    assert hook.send_report(report, "/reports/shop.md").messages == 1
+    assert posted[0]["text"] == report.summary + "\n_Detail in the full report: /reports/shop.md_"
+    assert report.webhook_message(None).endswith("\n_Detail in the full report._")
+
+
+def test_a_rate_limited_call_carries_retry_after():
+    bot = BotTransport(TOKEN, "C1", transport=httpx.MockTransport(
+        lambda r: httpx.Response(429, headers={"Retry-After": "30"}, json={"ok": False, "error": "ratelimited"})))
+    with pytest.raises(SlackError) as exc:
+        bot.history(0)
+    assert exc.value.code == "ratelimited" and exc.value.retry_after == 30
+
+
+def test_slack_style_setting(tmp_path):
+    from mirqab.config import ConfigError, load_config, save_config, to_toml
+
+    path = tmp_path / "c.toml"
+    assert load_config(path, env={}).slack_style == "short"
+    path.write_text('[slack]\nmethod = "bot"\nstyle = "full"\n')
+    assert load_config(path, env={}).slack_style == "full"
+    path.write_text('[slack]\nstyle = "long"\n')
+    with pytest.raises(ConfigError, match='style .* must be "short" or "full"'):
+        load_config(path, env={})
+    cfg = Config(slack_method="bot", slack_channel="C1")
+    assert "style" not in to_toml(cfg)
+    cfg.slack_style = "full"
+    save_config(cfg, path)
+    assert 'style = "full"' in path.read_text() and load_config(path, env={}).slack_style == "full"

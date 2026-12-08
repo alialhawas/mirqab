@@ -432,8 +432,26 @@ Review data (JSON):
 """
 
 
-def answer_system(review: Review) -> str:
-    return ANSWER_PROMPT + json.dumps(evidence(review), ensure_ascii=False, indent=1, default=str)
+EARLIER_HEADING = "\n\nPosted earlier in this thread by Mirqab:\n"
+
+
+def earlier_posts(turns: list[tuple[str, str]]) -> list[str]:
+    """Mirqab's messages before the first question. The conversation must start with the user, so they go into the
+    system prompt instead."""
+    out = []
+    for role, text in turns:
+        if role == "user" and text.strip():
+            break
+        if text.strip():
+            out.append(text.strip())
+    return out
+
+
+def answer_system(review: Review, turns: list[tuple[str, str]] = ()) -> str:
+    system = ANSWER_PROMPT + json.dumps(evidence(review), ensure_ascii=False, indent=1, default=str)
+    if earlier := earlier_posts(list(turns)):
+        system += EARLIER_HEADING + "\n\n".join(earlier)
+    return system
 
 
 def answer_turns(turns: list[tuple[str, str]]) -> list[dict]:
@@ -461,7 +479,7 @@ def _anthropic_answer(cfg: Config, review: Review, turns: list[tuple[str, str]],
     response = _anthropic_call(lambda: client.beta.messages.create(
         model=model,
         max_tokens=ANSWER_MAX_TOKENS,
-        system=answer_system(review),
+        system=answer_system(review, turns),
         messages=answer_turns(turns),
         output_config={"effort": "low"},
         betas=[FALLBACK_BETA],
@@ -479,7 +497,7 @@ def _openai_answer(cfg: Config, review: Review, turns: list[tuple[str, str]],
     if not cfg.llm_model:
         raise LlmError("no model is configured ([llm] model)")
     payload = {"model": cfg.llm_model,
-               "messages": [{"role": "system", "content": answer_system(review)}, *answer_turns(turns)]}
+               "messages": [{"role": "system", "content": answer_system(review, turns)}, *answer_turns(turns)]}
     message, _ = _openai_message(_openai_post(cfg, payload, transport, timeout=ANSWER_TIMEOUT_SECONDS))
     return str(message.get("content") or "").strip()
 

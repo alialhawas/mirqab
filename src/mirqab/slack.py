@@ -119,9 +119,17 @@ class BotTransport:
         return list(body.get("messages") or [])
 
     def download(self, url: str) -> bytes:
-        """A file's bytes from its url_private (needs files:read)."""
+        """A file's bytes from its url_private (needs files:read). The bot token is sent only to Slack's own https
+        hosts; httpx drops it on a redirect to another origin."""
         try:
-            response = self._client.get(url, follow_redirects=True)
+            target = httpx.URL(url)
+        except (httpx.InvalidURL, TypeError):
+            raise SlackError("the report link is not a valid URL") from None
+        host = (target.host or "").lower()
+        if target.scheme != "https" or not (host == "slack.com" or host.endswith(".slack.com")):
+            raise SlackError(f"refused to download the report from {target.scheme}://{host}: not a Slack file URL")
+        try:
+            response = self._client.get(target, follow_redirects=True)
         except httpx.HTTPError as exc:
             raise SlackError(f"could not download the report: {type(exc).__name__}") from None
         if response.status_code == 429:

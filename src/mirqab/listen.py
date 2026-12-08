@@ -16,7 +16,16 @@ from mirqab import llm as llm_mod
 from mirqab.config import Config, redact
 from mirqab.export import ReviewDocumentError, review_from_html
 from mirqab.models import Finding, Review
-from mirqab.report_slack import FENCE, esc, render_finding, render_hygiene, split_message
+from mirqab.report_slack import (
+    FENCE,
+    esc,
+    label_subject,
+    pr_link,
+    pull_requests,
+    render_finding,
+    render_hygiene,
+    split_message,
+)
 from mirqab.slack import BotTransport, SlackError
 
 CHANNEL_ID = re.compile(r"[CG][A-Z0-9]{2,}")
@@ -25,8 +34,11 @@ MENTION = re.compile(r"<@([UW][A-Z0-9]+)(?:\|[^>]*)?>")
 FINDING_COMMAND = re.compile(r"(?:finding\s*)?#?(\d+)")
 SQL_COMMAND = re.compile(r"(?:sql|query)\s*#?(\d+)")
 INDEX_COMMANDS = ("indexes", "index", "indices")
+PR_COMMANDS = ("prs", "pr", "pull requests", "pull request")
+ANNOUNCEMENT = "Pull request for finding "
 ANSWER_CAP = 20
 CAP_WINDOW_S = 3600
+BACKOFF_S = 60
 DETAIL_CHARS = 1500
 DETAIL_HEADS = ("*Finding ", "*Report details*", "*Index clean-up*", "*Since the last review*",
                 "*Other database users*")
@@ -38,6 +50,8 @@ NO_DATA = ("I cannot read this review's data: its thread has no full report that
 NO_REVIEW = ("I cannot find a Mirqab review with its full report in this channel from the last {days}. Ask in the "
              "thread of a review.")
 CAPPED = "I have answered {cap} times in this thread in the last hour. Ask again later."
+NO_PRS = ("No pull request is recorded for this review. Record one with `mirqab decide <finding> --pr <url>` "
+          "(add `--announce` to post it here).")
 
 Answer = Callable[[Review, list[tuple[str, str]]], str]
 
@@ -46,7 +60,8 @@ def help_text(llm: bool) -> str:
     other = ("Any other question is answered from this review's data by the configured LLM." if llm else
              "Other questions need an LLM ([llm] in the config); without one I answer these commands only.")
     return ("I answer questions about this review, from its data only.\n"
-            "• `3` or `finding 3`: finding 3 in detail · `sql 3`: its statement · `indexes`: the index clean-up\n"
+            "• `3` or `finding 3`: finding 3 in detail · `sql 3`: its statement · `indexes`: the index clean-up · "
+            "`prs`: the pull requests\n"
             f"• {other}")
 
 
@@ -66,6 +81,7 @@ class ThreadState:
     seen: tuple | None = None
     answers: deque = field(default_factory=deque)
     capped: bool = False
+    retry_at: float = 0.0
 
 
 class Listener:
@@ -155,6 +171,8 @@ class Listener:
         except SlackError as exc:
             self.report(exc)
             return exc.retry_after
+        except Exception as exc:
+            self._log_error(f"{type(exc).__name__} while reading the channel")
         if not self._errors:
             self._last_error = ""
         return 0.0
@@ -165,7 +183,10 @@ class Listener:
             text = f"add the {exc.needed or 'missing'} bot scope and reinstall the app"
         else:
             text = str(exc)
-        text = redact(text, self.cfg.secrets())
+        self._log_error(redact(text, self.cfg.secrets()))
+
+    def _log_error(self, text: str) -> None:
+        self._errors = True
         if text != self._last_error:
             self.log(f"{self._stamp()} error: {text}")
             self._last_error = text
@@ -189,6 +210,15 @@ class Listener:
                 if exc.code == "ratelimited":
                     raise
                 self.report(exc)
+                self.back_off(root["ts"])
+            except Exception as exc:
+                self._log_error(f"thread {root['ts']}: {type(exc).__name__}")
+                self.back_off(root["ts"])
+
+    def back_off(self, ts: str) -> None:
+        """After a failure the thread is left alone for a while, so a failing post or a bug does not repeat (and
+        call the LLM again) on every pass."""
+        self.threads.setdefault(ts, ThreadState()).retry_at = self.now() + BACKOFF_S
 
     def serve(self, root: dict, reviews: list[dict] | None) -> None:
         """Answer one thread. `reviews`: for a mention outside a review thread, the bot's threads, newest first."""
@@ -196,20 +226,21 @@ class Listener:
         state = self.threads.setdefault(ts, ThreadState())
         count = int(root.get("reply_count") or 0)
         key = (count, root.get("latest_reply"))
-        if (reviews is None and count == 0) or state.seen == key:
+        now = self.now()
+        if (reviews is None and count == 0) or state.seen == key or now < state.retry_at:
+            return
+        while state.answers and state.answers[0] <= now - CAP_WINDOW_S:
+            state.answers.popleft()
+        if state.capped and len(state.answers) >= ANSWER_CAP:
             return
         messages = sorted(self.slack.replies(ts) if count else [root], key=_ts)
         pending = self.pending(messages)
         if not pending:
             state.seen = key
             return
-        now = self.now()
-        while state.answers and state.answers[0] <= now - CAP_WINDOW_S:
-            state.answers.popleft()
         if len(state.answers) >= ANSWER_CAP:
-            if not state.capped:
-                state.capped = True
-                self.post(ts, [CAPPED.format(cap=ANSWER_CAP)], "cap")
+            state.capped = True
+            self.post(ts, [CAPPED.format(cap=ANSWER_CAP)], "cap")
             return
         state.capped = False
         review, problem = self.newest_review(reviews) if reviews is not None else self.review_for(ts, messages)
@@ -217,11 +248,12 @@ class Listener:
             if any(self.is_self(m) and (m.get("text") or "").startswith(problem[:30]) for m in messages):
                 state.seen = key
                 return
+            state.answers.append(now)
             self.post(ts, [problem], "no review data")
         else:
-            parts, kind = self.reply(review, messages, pending)
+            state.answers.append(now)
+            parts, kind = self.reply(review, messages, pending, ts)
             self.post(ts, parts, kind)
-        state.answers.append(now)
 
     def post(self, ts: str, parts: list[str], kind: str) -> None:
         for text in parts:
@@ -255,11 +287,13 @@ class Listener:
                 return review, ""
         return None, NO_REVIEW.format(days=f"{self.days} day" + ("" if self.days == 1 else "s"))
 
-    def command(self, review: Review, question: str) -> tuple[list[str], str] | None:
+    def command(self, review: Review, question: str, messages: list[dict] = ()) -> tuple[list[str], str] | None:
         """The answer to a command, without the LLM; None when the question is not one."""
-        q = question.strip().lower().rstrip("?.! ").strip()
+        q = " ".join(question.strip().lower().rstrip("?.! ").split())
         if q == "help":
             return [help_text(self.answer is not None)], "help"
+        if q in PR_COMMANDS:
+            return split_message(self.pull_requests(review, messages)), "prs"
         if q in INDEX_COMMANDS:
             return split_message(render_hygiene(review) or "This review has no index clean-up to report."), "indexes"
         if match := SQL_COMMAND.fullmatch(q):
@@ -275,26 +309,43 @@ class Listener:
             return split_message(render_finding(f, review)), "finding"
         return None
 
-    def reply(self, review: Review, messages: list[dict], pending: list[dict]) -> tuple[list[str], str]:
-        commands = [self.command(review, self.question(m)) for m in pending]
+    def pull_requests(self, review: Review, messages: list[dict]) -> str:
+        """The review's recorded pull requests, and those announced in the thread."""
+        recorded = pull_requests(review)
+        urls = {fu.decision.pr_url for fu in recorded}
+        lines = [f"• {pr_link(fu.decision.pr_url)}: {esc(label_subject(fu.label, fu.tables))}"
+                 + (f" (finding {fu.current_rank})" if fu.current_rank else "") for fu in recorded]
+        for m in messages:
+            text = m.get("text") or ""
+            if self.is_self(m) and text.startswith(ANNOUNCEMENT):
+                if not any(url in _unescape(text) for url in urls):
+                    lines.append(f"• {text.removeprefix('Pull request for ')}")
+        if not lines:
+            return NO_PRS
+        return "*Pull requests*\n" + "\n".join(dict.fromkeys(lines))
+
+    def reply(self, review: Review, messages: list[dict], pending: list[dict], ts: str = "") -> tuple[list[str], str]:
+        commands = [self.command(review, self.question(m), messages) for m in pending]
         known = [c for c in commands if c is not None]
         if len(known) == len(commands):
             return [p for parts, _ in known for p in parts], " + ".join(dict.fromkeys(kind for _, kind in known))
         if self.answer is None:
             return [p for parts, _ in known for p in parts] + [help_text(False)], "help (no LLM)"
         try:
-            text = self.answer(review, self.turns(messages))
+            text = self.answer(review, self.turns(messages, ts))
         except llm_mod.LlmError as exc:
             return [f"{help_text(True)}\n_The LLM could not answer: {esc(str(exc))}._"], "help (LLM failed)"
         return split_message(esc(text)), "llm"
 
-    def turns(self, messages: list[dict]) -> list[tuple[str, str]]:
-        """The thread for the LLM: people as user turns, the bot's short messages as assistant turns. The long detail
-        replies are left out."""
+    def turns(self, messages: list[dict], root_ts: str = "") -> list[tuple[str, str]]:
+        """The thread for the LLM: people as user turns, the bot's short messages as assistant turns. The review
+        summary (the review data covers it) and the long detail replies are left out."""
         out = []
         for m in messages:
             text = m.get("text") or ""
             if self.is_self(m):
+                if m.get("ts") == root_ts:
+                    continue
                 if text and len(text) <= DETAIL_CHARS and not text.startswith(DETAIL_HEADS):
                     out.append(("assistant", _unescape(text)))
             elif self.is_human(m) and self.addressed(m):

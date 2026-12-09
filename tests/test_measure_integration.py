@@ -102,7 +102,7 @@ def server():
                     app.execute(WRITE, ("disabled", k))
         yield Server(port)
     finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+        subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True, timeout=60)
 
 
 def settings(**kw) -> ReviewSettings:

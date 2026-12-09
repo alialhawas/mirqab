@@ -136,7 +136,7 @@ def server():
                 app.rollback()
         yield srv
     finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+        subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True, timeout=60)
 
 
 def statement(query: str, calls: int = 1200) -> PeriodStatement:

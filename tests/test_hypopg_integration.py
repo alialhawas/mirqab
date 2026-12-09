@@ -114,7 +114,7 @@ def hypopg_postgres():
             conn.execute("SELECT pg_stat_reset()")
         yield Server(port)
     finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+        subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True, timeout=60)
 
 
 def test_hypopg_would_use_the_candidate_through_the_read_only_reader(hypopg_postgres, tmp_path):

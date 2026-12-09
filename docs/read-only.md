@@ -22,8 +22,9 @@ The guard is a second line of defence. The first is a reader role that cannot wr
 checks it every time ([Read-only check](#read-only-check)). Nothing on this page changes when the staging trial is
 turned on.
 
-`mirqab run`, `check` and `snapshot` never execute a reviewed statement. `mirqab compare` does, once per statement,
-under the separate guard described in
+`mirqab check` and `snapshot` never execute a reviewed statement, and neither does `mirqab run` with the default
+`[review] measure_findings = "off"`. `mirqab compare`, and `mirqab run` with `measure_findings` turned on, do: once
+per statement, under the separate guard described in
 [The one place Mirqab runs a statement on the reviewed database](#the-one-place-mirqab-runs-a-statement-on-the-reviewed-database).
 
 ## The one exception on the reviewed database: hypothetical and hidden indexes
@@ -77,11 +78,18 @@ Turn it off with `[review] hypothetical_indexes = "off"` or `mirqab run --no-hyp
 
 ## The one place Mirqab runs a statement on the reviewed database
 
-[`mirqab compare`](compare.md) checks a rewritten query. With `[compare] production_analyze = true` (the default)
-and unless `--no-production-analyze` is given, it runs `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` of the original and
-of the rewritten statement **once each** on the reviewed database, with sample values taken from production's
-`pg_stats`. `EXPLAIN ANALYZE` executes the statement, so this is the one place Mirqab runs a statement there. It
-goes through a separate entry point, `Source.query_measured`, and the guard above still refuses `EXPLAIN ANALYZE`
+There is one kind of statement Mirqab executes on the reviewed database: `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`
+of one plain `SELECT`, once, with parameter values taken from production's `pg_stats` (most common values and
+histogram bounds, never table rows). Two commands send it:
+
+- [`mirqab compare`](compare.md) checks a rewritten query. With `[compare] production_analyze = true` (the default)
+  and unless `--no-production-analyze` is given, it runs the original and the rewritten statement **once each**.
+- `mirqab run` (and `mirqab run --dry-run`), only when `[review] measure_findings` is `"unexplained"` or `"all"`
+  (default `"off"`), runs the statement of each selected finding **once**, in rank order. See
+  [Measured runs in a review](#measured-runs-in-a-review).
+
+`EXPLAIN ANALYZE` executes the statement, so this is the one place Mirqab runs a statement there. Both go through
+the same separate entry point, `Source.query_measured`, and the guard above still refuses `EXPLAIN ANALYZE`
 everywhere else.
 
 What `query_measured` accepts (`check_measured` and `check_production_select` in `mirqab.production_run`):
@@ -99,7 +107,7 @@ What `query_measured` accepts (`check_measured` and `check_production_select` in
   SQL text they are given (`query_to_xml`, `cursor_to_xml`, `ts_stat`, `ts_rewrite`, …) and every function the
   guard above refuses are refused either way.
 
-When it runs (see [Production run](compare.md#production-run-the-one-statement-mirqab-executes-on-production)):
+When `mirqab compare` runs it (see [Production run](compare.md#production-run-the-one-statement-mirqab-executes-on-production)):
 
 - only when both statements were originally plain `SELECT`s. An `UPDATE` or `DELETE` never runs on production,
   not even as its `SELECT` form;
@@ -134,6 +142,26 @@ from writing.
 
 The single run reads the same data the original statement reads every day in production, once. It takes the same
 locks a plain `SELECT` takes (`ACCESS SHARE`) and writes nothing.
+
+### Measured runs in a review
+
+With `[review] measure_findings = "unexplained"`, `mirqab run` measures the findings whose rule proposes nothing
+because no pattern matched (`heavy_read` and `review_manually`); with `"all"`, every finding. Each selected finding
+gets at most one run per review, in rank order, through the same `Source.query_measured`, the same guard, the same
+`READ ONLY` transaction with `SET LOCAL statement_timeout` (`[review] measure_timeout_ms`, 10,000 ms) and the same
+rollback as `mirqab compare`. A finding is skipped, with its reason in the report and in the JSON
+`findings[].measured.reason`, when:
+
+- the statement is not a plain `SELECT` (an `UPDATE`, `DELETE` or `INSERT` never runs, not even as its `SELECT`
+  form), or the guard refuses it;
+- its mean time on production is above `[review] measure_max_mean_ms` (2,000 ms);
+- production's `pg_stats` has no value for one of its parameters;
+- the source is Metabase (the reason above).
+
+A timeout or an error marks that one finding `failed` with a short reason; the review and the other findings go on.
+`mirqab run --dry-run` measures the same findings as a real run: it only skips saving the review and posting to
+Slack. The sampled values, and the conditions and filters of the measured plan that would show them, are not kept:
+not in the review JSON, the reports, Slack or what is sent to the LLM.
 
 ## The one place Mirqab writes: the optional trial database
 

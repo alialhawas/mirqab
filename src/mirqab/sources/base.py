@@ -81,7 +81,8 @@ class Source(ABC):
 
     def query_measured(self, sql: str, approved: frozenset[str] = frozenset(), timeout_ms: int = 10_000) -> list[dict]:
         """Run `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` of one plain SELECT that `mirqab.production_run` accepts;
-        anything else is refused. The only statement Mirqab executes on the reviewed database (`mirqab compare`)."""
+        anything else is refused. The only statement Mirqab executes on the reviewed database (`mirqab compare`, and
+        `mirqab run` with `[review] measure_findings` on)."""
         from mirqab.production_run import check_measured
 
         if self.measured_run_refusal:

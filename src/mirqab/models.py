@@ -556,6 +556,78 @@ class ProductionFacts:
         return self.indexes.get(name.rsplit(".", 1)[-1], [])
 
 
+@dataclass
+class MeasuredNode:
+    """One plan node of a measured run. `blocks`: its exclusive shared blocks (hit + read; its own buffers minus its
+    children's, over all loops). `rows` is the total over all loops; `rows_per_loop` what EXPLAIN shows."""
+    node: str
+    relation: str | None = None
+    index: str | None = None
+    relationship: str | None = None
+    loops: float = 1.0
+    rows_per_loop: float = 0.0
+    rows: float = 0.0
+    rows_removed_by_filter: float | None = None
+    heap_fetches: float | None = None
+    blocks: float = 0.0
+    share_pct: float = 0.0
+
+    @property
+    def blocks_per_loop(self) -> float:
+        return self.blocks / self.loops if self.loops else self.blocks
+
+
+OBSERVE_REPEATED_PROBE = "repeated_probe"
+OBSERVE_FILTER_AFTER_READ = "filter_after_read"
+OBSERVE_DISK_BOUND = "disk_bound"
+OBSERVE_HEAP_FETCHES = "heap_fetches"
+OBSERVE_SPILL = "spill"
+OBSERVATION_KINDS = (OBSERVE_REPEATED_PROBE, OBSERVE_FILTER_AFTER_READ, OBSERVE_SPILL, OBSERVE_HEAP_FETCHES,
+                     OBSERVE_DISK_BOUND)
+
+
+@dataclass
+class Observation:
+    """A named pattern in a measured plan: `sentence` for the reports, `short` for one Slack line."""
+    kind: str
+    sentence: str
+    short: str
+
+
+@dataclass
+class PlanDisagreement:
+    """The measured plan reads `table` differently from the plan the diagnosis came from (`table` is None when the
+    difference is not about one table, for example a sort that is gone)."""
+    table: str | None
+    planned: str
+    measured: str
+    sentence: str
+
+
+@dataclass
+class MeasuredRun:
+    """One EXPLAIN (ANALYZE, BUFFERS) of a finding's statement on the reviewed database, with parameter values sampled
+    from its pg_stats. `rule_supported` and `candidate_supported` are None unless the finding's rule depends on the
+    plan's access path; False when the measured plan reads the diagnosed table another way."""
+    status: str
+    reason: str = ""
+    sample_values: str = ""
+    ms: float | None = None
+    blocks: float | None = None
+    blocks_read: float | None = None
+    io_ms: float | None = None
+    rows: float | None = None
+    temp_blocks: float | None = None
+    top_node: str | None = None
+    nodes: list[MeasuredNode] = field(default_factory=list)
+    observations: list[Observation] = field(default_factory=list)
+    disagreements: list[PlanDisagreement] = field(default_factory=list)
+    rule_supported: bool | None = None
+    candidate_supported: bool | None = None
+    summary: str = ""
+    caveat: str = ""
+
+
 REWRITE_REPEATED_LOOKUP = "repeated_lookup"
 REWRITE_START_FROM_FILTERED_TABLE = "start_from_filtered_table"
 
@@ -596,6 +668,9 @@ class Finding:
     option_projection: Projection | None = None
     new: bool | None = None
     rewrite: RewriteCandidate | None = None
+    measured: MeasuredRun | None = None
+    diagnosed_table: str | None = None
+    generic_plan: dict | None = None
 
     @property
     def label(self) -> str:

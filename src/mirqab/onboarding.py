@@ -14,7 +14,7 @@ from rich.table import Table
 from mirqab import collect, fmt, readonly
 from mirqab import hypothetical as hypo_mod
 from mirqab import llm as llm_mod
-from mirqab.config import ENV_SECRETS, Config, ConfigError, ReviewSettings, redact
+from mirqab.config import ENV_SECRETS, MEASURE_ALL, MEASURE_OFF, Config, ConfigError, ReviewSettings, redact
 from mirqab.models import HypopgSummary, ServerInfo, StoredReview
 from mirqab.readonly import ReadOnlyReport
 from mirqab.sources import make_source, source_name
@@ -222,6 +222,15 @@ def _hypopg_item(summary: HypopgSummary | None, database: str) -> Item:
     return Item("hypopg", label, OK, f"hypopg {summary.installed_version} installed")
 
 
+def measure_text(review: ReviewSettings) -> str:
+    """What [review] measure_findings runs on the reviewed database, in a few words."""
+    if review.measure_findings == MEASURE_OFF:
+        return 'off (set [review] measure_findings to "unexplained" or "all")'
+    which = "every finding" if review.measure_findings == MEASURE_ALL else "findings no rule explains"
+    return (f"on for {which}: one EXPLAIN (ANALYZE, BUFFERS) of each SELECT, timeout "
+            f"{review.measure_timeout_ms:,} ms, skipped above {fmt.ms(review.measure_max_mean_ms)} per call")
+
+
 def slack_text(cfg: Config) -> str:
     if cfg.slack_method == "bot":
         return f"bot → {cfg.slack_channel}" if cfg.slack_channel else "bot, no channel"
@@ -361,7 +370,8 @@ def summary_rows(cfg: Config) -> list[tuple[str, str]]:
         source = cfg.source_type or "none"
     roles = ", ".join(cfg.review.app_roles) or "picked automatically in each review"
     return [("Source", source), ("Application roles", roles), ("Slack", slack_text(cfg)), ("LLM", llm_text(cfg)),
-            ("Staging trial", trial_text(cfg)), ("Review period", fmt.plural(cfg.review.period_days, "day"))]
+            ("Staging trial", trial_text(cfg)), ("Measured runs", measure_text(cfg.review)),
+            ("Review period", fmt.plural(cfg.review.period_days, "day"))]
 
 
 def _iso(value: datetime | None) -> str | None:

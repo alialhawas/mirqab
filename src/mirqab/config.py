@@ -17,6 +17,10 @@ ENV_SECRETS = {
 
 LLM_PROVIDERS = ("anthropic", "openai", "none")
 HYPOTHETICAL_MODES = ("auto", "off")
+MEASURE_OFF = "off"
+MEASURE_UNEXPLAINED = "unexplained"
+MEASURE_ALL = "all"
+MEASURE_MODES = (MEASURE_OFF, MEASURE_UNEXPLAINED, MEASURE_ALL)
 SLACK_STYLES = ("short", "full")
 
 
@@ -49,6 +53,9 @@ class ReviewSettings:
     unused_index_days: int = 30
     big_table_rows: int = 100_000
     hypothetical_indexes: str = "auto"
+    measure_findings: str = MEASURE_OFF
+    measure_timeout_ms: int = 10_000
+    measure_max_mean_ms: float = 2000.0
 
     def hypothetical_enabled(self) -> bool:
         return self.hypothetical_indexes != "off"
@@ -134,6 +141,13 @@ def load_config(path: Path | None = None, *, env: dict[str, str] | None = None) 
         raise ConfigError(f"unknown [review] settings in {path}: {', '.join(unknown)}")
     if review_raw.get("hypothetical_indexes", "auto") not in HYPOTHETICAL_MODES:
         raise ConfigError(f'[review] hypothetical_indexes in {path} must be "auto" or "off"')
+    if review_raw.get("measure_findings", MEASURE_OFF) not in MEASURE_MODES:
+        raise ConfigError(f'[review] measure_findings in {path} must be "off", "unexplained" or "all"')
+    for name, kinds in (("measure_timeout_ms", int), ("measure_max_mean_ms", int | float)):
+        value = review_raw.get(name, 1)
+        if isinstance(value, bool) or not isinstance(value, kinds) or value <= 0:
+            what = "a positive whole number" if kinds is int else "a positive number"
+            raise ConfigError(f"[review] {name} in {path} must be {what} of milliseconds")
     trial_raw = dict(raw.get("trial", {}))
     trial_dsn = trial_raw.pop("dsn", "")
     unknown = sorted(set(trial_raw) - set(TrialSettings.__dataclass_fields__))

@@ -1,0 +1,31 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Index Only Scan",
+      "Relation Name": "events",
+      "Alias": "events",
+      "Startup Cost": 0.0,
+      "Total Cost": 100.0,
+      "Plan Rows": 5000,
+      "Plan Width": 8,
+      "Actual Startup Time": 0.01,
+      "Actual Total Time": 1.0,
+      "Actual Rows": 5000,
+      "Actual Loops": 1,
+      "Index Name": "events_tenant_id_created_at_idx",
+      "Heap Fetches": 4100,
+      "Index Cond": "(tenant_id = 'SAMPLED-LITERAL-7Q')",
+      "Shared Hit Blocks": 4600,
+      "Shared Read Blocks": 200,
+      "Shared Dirtied Blocks": 0,
+      "Shared Written Blocks": 0,
+      "Local Hit Blocks": 0,
+      "Local Read Blocks": 0,
+      "Temp Read Blocks": 0,
+      "Temp Written Blocks": 0
+    },
+    "Planning Time": 0.2,
+    "Triggers": [],
+    "Execution Time": 12.5
+  }
+]

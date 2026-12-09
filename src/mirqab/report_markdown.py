@@ -28,6 +28,7 @@ from mirqab.models import (
     RESULT_NO_CLEAR_CHANGE,
     RESULT_TOO_EARLY,
     RESULT_WORSE,
+    RUN_MEASURED,
     SEQ_SCAN,
     SLOWER,
     STATS_CONFIRMED,
@@ -50,6 +51,8 @@ from mirqab.models import (
     Hygiene,
     HypopgSummary,
     HypotheticalResult,
+    MeasuredNode,
+    MeasuredRun,
     Measurement,
     PlanSummary,
     Projection,
@@ -69,6 +72,79 @@ CANDIDATE_LABEL = "candidate — test before applying"
 LLM_LABEL = "In plain words"
 LLM_FIELDS = (("What it does", "what_it_does"), ("Why it costs time", "why_slow"), ("What to try", "what_to_try"),
               ("Watch out", "watch_out"))
+
+
+MEASURED_TITLE = "Measured on production"
+MEASURED_COLUMNS = ("Node", "Blocks", "Share", "Loops", "Rows per loop", "Removed by filter", "Heap fetches")
+CANDIDATE_NOT_SUPPORTED = "Not supported by the measured plan"
+
+
+def measured_totals(m: MeasuredRun, f: Finding) -> str:
+    """For example "12 ms, 1,234 blocks (1,000 from disk, 3 ms reading) against 1,100 per call on average, 10 rows"."""
+    parts = [fmt.ms(m.ms)] if m.ms is not None else []
+    if m.blocks is not None:
+        blocks = fmt.count(m.blocks, "block")
+        disk = [f"{fmt.num(m.blocks_read)} from disk"] if m.blocks_read else []
+        if m.io_ms is not None and m.blocks_read:
+            disk.append(f"{fmt.ms(m.io_ms)} reading")
+        if disk:
+            blocks += f" ({', '.join(disk)})"
+        parts.append(f"{blocks} against {fmt.num(f.statement.blocks_per_call)} per call on average")
+    if m.rows is not None:
+        parts.append(fmt.count(m.rows, "row") + " returned")
+    if m.temp_blocks:
+        parts.append(fmt.count(m.temp_blocks, "temporary block"))
+    return ", ".join(parts)
+
+
+def measured_cells(n: MeasuredNode) -> list[str]:
+    label = n.node + (f" ({n.relationship})" if n.relationship else "")
+    if n.relation:
+        label += f" on {n.relation}"
+    if n.index:
+        label += f" using {n.index}"
+    return [label, fmt.num(n.blocks), fmt.pct(n.share_pct), fmt.num(n.loops), fmt.num(n.rows_per_loop),
+            "" if n.rows_removed_by_filter is None else fmt.num(n.rows_removed_by_filter),
+            "" if n.heap_fetches is None else fmt.num(n.heap_fetches)]
+
+
+def measured_points(m: MeasuredRun, f: Finding) -> list[tuple[str, str]]:
+    """The labelled lines of a measured run, without the nodes table."""
+    if m.status != RUN_MEASURED:
+        return [("", f"{m.status.capitalize()}: {m.reason}.")]
+    out = [("Run", measured_totals(m, f) + ".")]
+    out += [("Seen", o.sentence) for o in m.observations]
+    out += [("Plan", d.sentence) for d in m.disagreements]
+    if m.rule_supported is False:
+        out.append(("Diagnosis", f"the {f.diagnosis} pattern was read from the planned access path, which this run "
+                                 "did not use."))
+    if m.sample_values:
+        out.append(("Values", m.sample_values + "."))
+    out.append(("Caveat", m.caveat))
+    return out
+
+
+def measured_lines(f: Finding) -> list[str]:
+    m = f.measured
+    if m is None:
+        return []
+    if m.status != RUN_MEASURED:
+        return [f"{MEASURED_TITLE}: {m.status} ({m.reason}).", ""]
+    out = [f"{MEASURED_TITLE}:", ""]
+    out += [f"- {label}: {text}" if label else f"- {text}" for label, text in measured_points(m, f)]
+    if m.nodes:
+        out += ["", "| " + " | ".join(MEASURED_COLUMNS) + " |", "|" + "---|" * len(MEASURED_COLUMNS)]
+        out += ["| " + " | ".join(c.replace("|", "\\|") for c in measured_cells(n)) + " |" for n in m.nodes]
+    return out + [""]
+
+
+def candidate_note(f: Finding) -> str:
+    """The line printed under a candidate index the measured plan does not support."""
+    m = f.measured
+    if m is None or m.candidate_supported is not False:
+        return ""
+    why = next((d.sentence for d in m.disagreements), "")
+    return f"{CANDIDATE_NOT_SUPPORTED}: {why}".rstrip()
 
 
 def llm_footer(review: Review) -> str:
@@ -976,8 +1052,11 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
         out += ["", f.explanation, ""]
         if line := projection_line(f.option_projection):
             out += [line, ""]
+        out += measured_lines(f)
         if f.candidate_index:
             out += [f"Suggested index ({CANDIDATE_LABEL}):", "", "```sql", f.candidate_index, "```", ""]
+            if note := candidate_note(f):
+                out += [note, ""]
         if line := hypothetical_line(f.hypothetical):
             out += [line, ""]
         if f.trial is not None:

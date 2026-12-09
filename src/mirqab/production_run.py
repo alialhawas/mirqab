@@ -1,5 +1,7 @@
-"""The one statement Mirqab executes on the reviewed database: `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` of one plain
-SELECT, once, for `mirqab compare`.
+"""The one kind of statement Mirqab executes on the reviewed database: `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` of one
+plain SELECT, once. `mirqab compare` sends it for a rewrite and its original, and `mirqab run` for each finding
+`[review] measure_findings` selects (`mirqab.measure`); both through `Source.query_measured`, in a READ ONLY
+transaction with `SET LOCAL statement_timeout` that is rolled back.
 
 `check_measured` is the guard `Source.query_measured` applies before sending it, on a source that bounds the run with a
 server-side timeout (a direct connection; Metabase refuses the run). The text must be exactly that EXPLAIN prefix

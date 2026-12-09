@@ -3,7 +3,7 @@
 On the staging trial database both statements run with the same sample values in READ ONLY transactions: once to
 compare their results, then measured with EXPLAIN (ANALYZE, BUFFERS). On the reviewed database both are planned with
 EXPLAIN, and, when allowed, each plain SELECT runs once with EXPLAIN (ANALYZE, BUFFERS) through
-`Source.query_measured`, the only statement Mirqab executes there (see `mirqab.production_run`).
+`Source.query_measured`, the only kind of statement Mirqab executes there (see `mirqab.production_run`).
 """
 
 import re

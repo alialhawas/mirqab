@@ -1,6 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
-from mirqab import collect, fmt, hide_check, projection
+from mirqab import collect, fmt, hide_check, measure, projection
 from mirqab import followups as F
 from mirqab import hypothetical as H
 from mirqab.analyze import indexes as hygiene_rules
@@ -156,6 +156,7 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
         flags = S.secondary_flags(stmt, diag.code, info.track_io_timing)
         finding = S.make_finding(rank, stmt, diag, share_of(stmt), flags, _plan_note(plan))
         finding.facts = facts
+        finding.generic_plan = plan.plan
         if plan.plan is not None:
             finding.plan_shape = plan_shape(build_tree(plan.plan))
             finding.plan_cost = float(plan.plan.get("Total Cost") or 0.0)
@@ -194,6 +195,7 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
     active = [s for s in scope.statements if (s.rolname, s.queryid) not in scope.inactive]
     hide_check.run(review, source, info, active, {t.relid: t for t in table_list}, indexes_by_table, column_types)
     H.suggest(review, info)
+    measure.run(review, source, settings, column_types)
     projection.apply(review)
     writes = F.write_statements(scope.statements, scope.inactive)
     indexes = F.stored_indexes(index_list)

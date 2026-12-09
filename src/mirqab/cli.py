@@ -22,6 +22,7 @@ from mirqab.compare_report import write_comparison
 from mirqab.config import (
     ENV_SECRETS,
     LLM_PROVIDERS,
+    MEASURE_OFF,
     Config,
     ConfigError,
     default_config_path,
@@ -181,6 +182,7 @@ def check(config: ConfigOpt = None, state: StateOpt = None) -> None:
     table = _check_table(source, info, hidden, cfg, snapshots, access)
     table.add_row("Hypothetical indexes", hypo_text)
     table.add_row("Staging trial", trial_text)
+    table.add_row("Measured runs", onboarding.measure_text(cfg.review))
     console.print(table)
     _print_suggestion(hypo_suggestion)
     for warning in trial_warnings:
@@ -387,6 +389,8 @@ def _run(dry_run: bool, period_days: int | None, output: Path | None, no_slack: 
         requested, trial_reason = False, DRY_RUN_TRIAL
     elif trial and not cfg.trial_configured():
         err.print("Staging trial skipped: it is not configured. Run `mirqab init` to set it up.")
+    if dry_run and cfg.review.measure_findings != MEASURE_OFF:
+        say(f"Measured runs on production run in a dry run too: {onboarding.measure_text(cfg.review)}.")
     with _source(cfg) as source:
         try:
             review = api.run_review(cfg, state_path=state or default_state_path(), period_days=period_days,

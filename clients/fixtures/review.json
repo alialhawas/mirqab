@@ -149,7 +149,26 @@
         "sentence": "saves nothing · basis: production planner. It would not use the index."
       },
       "option": null,
-      "rewrite": null
+      "rewrite": null,
+      "measured": {
+        "status": "skipped",
+        "reason": "only a plain SELECT runs on production, and this is an UPDATE",
+        "sample_values": null,
+        "ms": null,
+        "blocks": null,
+        "blocks_read": null,
+        "io_ms": null,
+        "rows": null,
+        "temp_blocks": null,
+        "top_node": null,
+        "nodes": [],
+        "observations": [],
+        "disagreements": [],
+        "rule_supported": null,
+        "candidate_supported": null,
+        "summary": "skipped (only a plain SELECT runs on production, and this is an UPDATE).",
+        "caveat": null
+      }
     },
     {
       "rank": 2,
@@ -246,7 +265,52 @@
         "sentence": "saves ~20% of database time (~21 min/day) · blocks per call 25,000 → ~47 · basis: production planner + staging calibration; rows: production planner."
       },
       "option": null,
-      "rewrite": null
+      "rewrite": null,
+      "measured": {
+        "status": "measured",
+        "reason": null,
+        "sample_values": "most common values from production's pg_stats",
+        "ms": 412.0,
+        "blocks": 60000.0,
+        "blocks_read": 58200.0,
+        "io_ms": null,
+        "rows": 12.0,
+        "temp_blocks": 0.0,
+        "top_node": "Gather",
+        "nodes": [
+          {
+            "node": "Seq Scan",
+            "relation": "orders",
+            "index": null,
+            "relationship": null,
+            "loops": 3.0,
+            "rows_per_loop": 4.0,
+            "rows": 12.0,
+            "rows_removed_by_filter": 1999989.0,
+            "heap_fetches": null,
+            "blocks": 60000.0,
+            "blocks_per_loop": 20000.0,
+            "share_pct": 100.0
+          }
+        ],
+        "observations": [
+          {
+            "kind": "filter_after_read",
+            "sentence": "A Seq Scan on orders reads 2,000,001 rows over 3 loops and its filter removes 1,999,989 of them to return 12 rows.",
+            "short": "Seq Scan on orders removes 1,999,989 rows by its filter to return 12."
+          },
+          {
+            "kind": "disk_bound",
+            "sentence": "Most blocks came from disk: 58,200 of 60,000. The time spent reading is not known (track_io_timing is off).",
+            "short": "97% of blocks came from disk."
+          }
+        ],
+        "disagreements": [],
+        "rule_supported": true,
+        "candidate_supported": true,
+        "summary": "Seq Scan on orders removes 1,999,989 rows by its filter to return 12.",
+        "caveat": "One run with one set of parameter values sampled from production's statistics, not the statement's average: this run read 60,000 blocks against an average of 25,000 per call. That is 2.4 times the average, so these values are not typical."
+      }
     },
     {
       "rank": 3,
@@ -298,7 +362,26 @@
           "sentence": "up to 8.4% of database time (~9 min/day): the statement's whole share. Mirqab cannot apply or test a code change."
         }
       },
-      "rewrite": null
+      "rewrite": null,
+      "measured": {
+        "status": "skipped",
+        "reason": "no sample value for $1 (Users.Id) in production's statistics; Users has no statistics on production",
+        "sample_values": null,
+        "ms": null,
+        "blocks": null,
+        "blocks_read": null,
+        "io_ms": null,
+        "rows": null,
+        "temp_blocks": null,
+        "top_node": null,
+        "nodes": [],
+        "observations": [],
+        "disagreements": [],
+        "rule_supported": null,
+        "candidate_supported": null,
+        "summary": "skipped (no sample value for $1 (Users.Id) in production's statistics; Users has no statistics on production).",
+        "caveat": null
+      }
     },
     {
       "rank": 4,
@@ -354,6 +437,68 @@
       "rewrite": {
         "reason": "repeated_lookup",
         "detail": "The plan runs the same lookup on order_items 3 times per call; one join or one subquery reads it once."
+      },
+      "measured": {
+        "status": "measured",
+        "reason": null,
+        "sample_values": "most common values from production's pg_stats",
+        "ms": 3.2,
+        "blocks": 484.0,
+        "blocks_read": 0.0,
+        "io_ms": null,
+        "rows": 40.0,
+        "temp_blocks": 0.0,
+        "top_node": "Index Scan",
+        "nodes": [
+          {
+            "node": "Index Scan",
+            "relation": "order_items",
+            "index": "order_items_order_id_idx",
+            "relationship": null,
+            "loops": 40.0,
+            "rows_per_loop": 3.0,
+            "rows": 120.0,
+            "rows_removed_by_filter": null,
+            "heap_fetches": null,
+            "blocks": 160.0,
+            "blocks_per_loop": 4.0,
+            "share_pct": 33.058
+          },
+          {
+            "node": "Index Scan",
+            "relation": "order_items",
+            "index": "order_items_order_id_idx",
+            "relationship": null,
+            "loops": 40.0,
+            "rows_per_loop": 3.0,
+            "rows": 120.0,
+            "rows_removed_by_filter": null,
+            "heap_fetches": null,
+            "blocks": 160.0,
+            "blocks_per_loop": 4.0,
+            "share_pct": 33.058
+          },
+          {
+            "node": "Index Only Scan",
+            "relation": "order_items",
+            "index": "order_items_order_id_idx",
+            "relationship": null,
+            "loops": 40.0,
+            "rows_per_loop": 3.0,
+            "rows": 120.0,
+            "rows_removed_by_filter": null,
+            "heap_fetches": 0.0,
+            "blocks": 120.0,
+            "blocks_per_loop": 3.0,
+            "share_pct": 24.793
+          }
+        ],
+        "observations": [],
+        "disagreements": [],
+        "rule_supported": null,
+        "candidate_supported": null,
+        "summary": "One run read 484 blocks in 3.2 ms; no pattern stood out.",
+        "caveat": "One run with one set of parameter values sampled from production's statistics, not the statement's average: this run read 484 blocks against an average of 400 per call."
       }
     },
     {
@@ -387,7 +532,26 @@
       "trial": null,
       "index_projection": null,
       "option": null,
-      "rewrite": null
+      "rewrite": null,
+      "measured": {
+        "status": "skipped",
+        "reason": "no sample value for $1 (ledger_entries.created_at) in production's statistics; ledger_entries has no statistics on production",
+        "sample_values": null,
+        "ms": null,
+        "blocks": null,
+        "blocks_read": null,
+        "io_ms": null,
+        "rows": null,
+        "temp_blocks": null,
+        "top_node": null,
+        "nodes": [],
+        "observations": [],
+        "disagreements": [],
+        "rule_supported": null,
+        "candidate_supported": null,
+        "summary": "skipped (no sample value for $1 (ledger_entries.created_at) in production's statistics; ledger_entries has no statistics on production).",
+        "caveat": null
+      }
     },
     {
       "rank": 6,
@@ -420,7 +584,26 @@
       "trial": null,
       "index_projection": null,
       "option": null,
-      "rewrite": null
+      "rewrite": null,
+      "measured": {
+        "status": "skipped",
+        "reason": "only a plain SELECT runs on production, and this is an UPDATE",
+        "sample_values": null,
+        "ms": null,
+        "blocks": null,
+        "blocks_read": null,
+        "io_ms": null,
+        "rows": null,
+        "temp_blocks": null,
+        "top_node": null,
+        "nodes": [],
+        "observations": [],
+        "disagreements": [],
+        "rule_supported": null,
+        "candidate_supported": null,
+        "summary": "skipped (only a plain SELECT runs on production, and this is an UPDATE).",
+        "caveat": null
+      }
     }
   ],
   "inactive": [

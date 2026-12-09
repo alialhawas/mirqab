@@ -164,6 +164,13 @@ Secrets are masked in all output.
 | `unused_index_days` | 30 | on 16+, an index not scanned for this long counts as unused |
 | `big_table_rows` | 100000 | "big table" threshold for plan rules |
 | `hypothetical_indexes` | `"auto"` | `"auto"` asks the production planner about each candidate index and drop candidate when hypopg is installed; `"off"` never does and suggests nothing. `mirqab run --no-hypothetical` turns it off for one run |
+| `measure_findings` | `"off"` | `"unexplained"` runs `EXPLAIN (ANALYZE, BUFFERS)` once on the reviewed database for each finding no rule explains (`heavy_read`, `review_manually`), with parameter values sampled from production's `pg_stats`; `"all"` does it for every finding; `"off"` never does. Only a plain `SELECT` runs ([details](read-only.md#measured-runs-in-a-review)). `mirqab run --dry-run` runs it too |
+| `measure_timeout_ms` | 10000 | `statement_timeout` of each measured run; a run that takes longer is cancelled and marked failed |
+| `measure_max_mean_ms` | 2000 | a finding whose mean time on production is above this is not measured (skipped, with the reason) |
+
+`mirqab check` and the summary of `mirqab init` show a "Measured runs" row: "off (set [review] measure_findings to
+"unexplained" or "all")", or for example "on for findings no rule explains: one EXPLAIN (ANALYZE, BUFFERS) of each
+SELECT, timeout 10,000 ms, skipped above 2.0 s per call". `mirqab run --dry-run` prints the same line when it is on.
 
 `mirqab check` shows a "Hypothetical indexes" row: "hypopg 1.4.5 installed (schema public); each candidate index and
 drop candidate is checked with the production planner", that it is turned off, or why it cannot be used:
@@ -286,7 +293,9 @@ The summary is a list a reader can take in at a glance:
     11,916 blocks per call for 1 row." The Markdown report's Summary uses the same sentence.
   - **Change:** the candidate index in words ("add a partial index on orders (customer_id)."), a code or schema
     change, extended statistics, "none: the statement waits on locks…" or "none proposed; needs a manual EXPLAIN
-    (ANALYZE, BUFFERS)."
+    (ANALYZE, BUFFERS)." (for a measured finding: "none proposed; no known pattern matched. See what the run on
+    production measured."). A candidate index the measured plan does not support ends with "Not supported by the
+    measured plan."
   - **Tests:** what was tested, in plain words. The
     [production planner](how-it-works.md#hypothetical-indexes) "would use it", "would not use it" or "could not
     ask"; [staging](staging-trial.md) "used, and it helps (5,200 → 24 blocks per call)", "used, small gain (…)",
@@ -298,14 +307,18 @@ The summary is a list a reader can take in at a glance:
     known, "none expected", or, for an index estimate that is [not counted](how-it-works.md#candidate-index),
     "not counted: staging did not use the index", "…staging measured no gain", "…the row estimate is known to be
     too low" or "…neither the production planner nor staging tested the index".
+  - **Measured:** with `measure_findings` on, one line on the [measured run](how-it-works.md#measured-runs): the
+    strongest thing it showed ("87% of blocks are an Index Scan on WhatsAppBusinessAccounts run 26,794 times."),
+    a plan that does not support the diagnosis, "One run read 484 blocks in 3.2 ms; no pattern stood out.", or why
+    it did not run ("skipped (takes 3.4 s per call, above the 2.0 s ceiling of measure_max_mean_ms).").
 - "Since the last review", when there was one.
 - An **Indexes** block: unused (with their size), duplicates, invalid, foreign keys without an index, and how many
   drop candidates the production planner found safe to drop.
 - The last line points to the two attached files ("In this thread: the slides and the full report…"), or to the
   thread.
 
-When the summary would pass Slack's size limit, the last findings lose their Tests bullet, then their Change
-bullet, and then move to the report ("and 2 more findings in the full report.").
+When the summary would pass Slack's size limit, the last findings lose their Tests bullet, then their Change and
+Measured bullets, and then move to the report ("and 2 more findings in the full report.").
 
 ### Announcing a pull request
 
@@ -497,7 +510,11 @@ the tables involved with row counts, sizes and existing index names and columns,
 reviewed statements that read or write the candidate's table, and, when a staging trial ran, its status and
 the before and after numbers (blocks and time per call, estimated cost), and the name of an equivalent index the
 trial database already has; when the production planner was asked with a hypothetical index, its status, reason,
-estimated cost before and after, estimated index size and plan node. For each finding of the previous review: its label and rank, status, equivalent
+estimated cost before and after, estimated index size and plan node; when a [measured run](how-it-works.md#measured-runs)
+ran, its status or skip reason, its totals (time, blocks, blocks from disk, I/O time, rows), its top nodes (node type,
+table, index, loops, rows per loop, exclusive blocks, rows removed by a filter, heap fetches), its observations and
+where its plan differs from the generic plan. The sampled parameter values, and the conditions and filters of the
+measured plan, are never sent. For each finding of the previous review: its label and rank, status, equivalent
 index name, recorded decision (the reason, not the pull request URL), result, per-call numbers before and after,
 whether writes got slower, the read time saved and write time added per day, notes, and whether a revert is
 suggested (not the statement itself). For the database: its name, version,

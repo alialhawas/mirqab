@@ -8,7 +8,8 @@ import signal
 import sys
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -39,6 +40,7 @@ ANNOUNCEMENT = "Pull request for finding "
 ANSWER_CAP = 20
 CAP_WINDOW_S = 3600
 BACKOFF_S = 60
+START_RETRY_S = 60
 DETAIL_CHARS = 1500
 DETAIL_HEADS = ("*Finding ", "*Report details*", "*Index clean-up*", "*Since the last review*",
                 "*Other database users*")
@@ -113,6 +115,23 @@ class Listener:
         if not self.user_id:
             raise SlackError("Slack did not say which bot user the token belongs to")
 
+    def start_until_ready(self) -> bool:
+        """`start`, tried again after a SlackError (in START_RETRY_S, or as long as Slack asks) until it succeeds or
+        the listener is stopped. A reason that repeats is logged once. False when it was stopped first."""
+        with self._stoppable():
+            while not self.stopped:
+                try:
+                    self.start()
+                except SlackError as exc:
+                    wait = exc.retry_after or START_RETRY_S
+                    self._log_error(f"could not check the bot token: {self._reason(exc)}",
+                                    f"; trying again in {wait:g} s")
+                    self.pause(wait)
+                else:
+                    self._last_error = ""
+                    return True
+        return False
+
     def is_self(self, m: dict) -> bool:
         return bool(self.bot_id and m.get("bot_id") == self.bot_id) or m.get("user") == self.user_id
 
@@ -141,16 +160,19 @@ class Listener:
                         .split())
 
     def run(self, poll_seconds: float = 5, once: bool = False) -> None:
-        previous = {}
-        if not once:
-            for signum in (signal.SIGINT, signal.SIGTERM):
-                previous[signum] = signal.signal(signum, self._stop)
-        try:
+        with nullcontext() if once else self._stoppable():
             while not self.stopped:
                 wait = max(poll_seconds, self.step())
                 if once:
                     return
                 self.pause(wait)
+
+    @contextmanager
+    def _stoppable(self) -> Iterator[None]:
+        """Ctrl-C and SIGTERM set `stopped` instead of interrupting."""
+        previous = {signum: signal.signal(signum, self._stop) for signum in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            yield
         finally:
             for signum, handler in previous.items():
                 signal.signal(signum, handler)
@@ -178,17 +200,20 @@ class Listener:
         return 0.0
 
     def report(self, exc: SlackError) -> None:
-        self._errors = True
+        self._log_error(self._reason(exc))
+
+    def _reason(self, exc: SlackError) -> str:
         if exc.code == "missing_scope":
             text = f"add the {exc.needed or 'missing'} bot scope and reinstall the app"
         else:
             text = str(exc)
-        self._log_error(redact(text, self.cfg.secrets()))
+        return redact(text, self.cfg.secrets())
 
-    def _log_error(self, text: str) -> None:
+    def _log_error(self, text: str, detail: str = "") -> None:
+        """Logs `text` and `detail` unless `text` was the last error logged."""
         self._errors = True
         if text != self._last_error:
-            self.log(f"{self._stamp()} error: {text}")
+            self.log(f"{self._stamp()} error: {text}{detail}")
             self._last_error = text
 
     def _stamp(self) -> str:

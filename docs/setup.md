@@ -374,8 +374,10 @@ mirqab listen --poll-seconds 10 --days 14 --max-age-minutes 120
 | `--once` | off | one pass, then exit |
 
 It needs `[slack] method = "bot"` and `channel` set to the channel id (`C…` or `G…`); a direct-message target does
-not work. It checks the token with `auth.test` first. Any of these problems ends it with exit status 2 and one line
-saying what to fix. While it runs it prints one line per answer (the thread `ts` and the kind of answer, never the
+not work. Either problem ends it at once with exit status 2 and one line saying what to fix. It then checks the token
+with `auth.test`. When that fails (Slack is down, or refuses the token) it prints the reason and tries again 60 s later
+(or as long as Slack asks after a rate limit) until the check succeeds or it is stopped; the same reason is printed
+once, not on every try. With `--once` a failed check ends it with exit status 2 instead. While it runs it prints one line per answer (the thread `ts` and the kind of answer, never the
 text) and one line per error, and keeps going. It waits as long as Slack asks after a rate limit. Ctrl-C or SIGTERM
 stops it cleanly.
 
@@ -396,7 +398,8 @@ When a scope is missing, `mirqab listen` logs "add the <scope> bot scope and rei
 
 ### Running it on Kubernetes
 
-Run one replica. Two would answer every question twice. It keeps no data, so it needs no volume.
+Run one replica. Two would answer every question twice. It keeps no data, so it needs no volume. A failed token
+check at start does not crash-loop the pod: the listener keeps trying, and its log says why.
 
 ```yaml
 apiVersion: apps/v1

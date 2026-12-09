@@ -136,7 +136,7 @@ def server():
                 app.rollback()
         yield srv
     finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+        subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True, timeout=60)
 
 
 def statement(query: str, calls: int = 1200) -> PeriodStatement:
@@ -213,7 +213,7 @@ def test_guard_refuses_the_reviewed_database_itself(server):
         summary = run_trials(review, cfg, source)
     assert summary.reason == SAME_DATABASE
     assert all(f.trial.status == TRIAL_UNTESTED and f.trial.reason == SAME_DATABASE for f in review.findings)
-    assert "Trial: could not test." in render_summary(review)
+    assert "• *Tests:* Staging: could not test." in render_summary(review)
     assert trial_indexes(server, "postgres") == []
 
 
@@ -246,12 +246,14 @@ def test_run_dry_run_with_trial_end_to_end(server, tmp_path, monkeypatch):
     result = CliRunner().invoke(cli.app, args)
     assert result.exit_code == 0, result.output
     assert "Staging trial skipped in a dry run; add --trial to include it." in result.output
-    assert "Tested on" not in result.output
+    assert "Tested on" not in result.output and "Tested on" not in (tmp_path / "r.md").read_text()
     result = CliRunner().invoke(cli.app, args + ["--trial"])
     print("\n" + result.output)
     assert result.exit_code == 0, result.output
-    assert "*Tested on staging*" in result.output and "Trial: confirmed," in result.output
-    assert "owner" not in result.output.replace("staging_owner", "")
+    report = (tmp_path / "r.md").read_text()
+    assert "Tested 2 of 2 candidate indexes on staging." in result.output
+    assert "Tested on staging:" in report and "Trial: confirmed," in report
+    assert "owner" not in (result.output + report).replace("staging_owner", "")
     assert trial_indexes(server, "staging") == []
 
 
@@ -276,7 +278,7 @@ def test_an_equivalent_index_on_staging_is_reported_not_built(server):
         assert update.plan_after.index == "IX_CheckoutSessions_ConnectionId_Open"
         assert update.measured_after.blocks is not None and update.build_seconds is None
         assert select.existing_index is None and select.build_seconds is not None
-        assert "Trial: staging already has this index." in render_summary(review)
+        assert "• *Tests:* Staging: already has this index." in render_summary(review)
         assert trial_indexes(server, "staging") == []
     finally:
         with server.admin("staging") as conn:

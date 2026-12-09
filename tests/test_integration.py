@@ -122,7 +122,7 @@ def postgres():
                 app.rollback()
         yield Server(port)
     finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+        subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True, timeout=60)
 
 
 def test_pipeline_against_real_postgres(postgres, tmp_path):

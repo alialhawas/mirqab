@@ -686,7 +686,8 @@ def listen(
     config: ConfigOpt = None,
 ) -> None:
     """Answer questions in the threads of the reviews in the Slack channel. Needs [slack] with a bot token and,
-    optionally, [llm]; no database and no state file. Runs until stopped (Ctrl-C or SIGTERM)."""
+    optionally, [llm]; no database and no state file. Runs until stopped (Ctrl-C or SIGTERM). When the start-up token
+    check fails it says why and tries again a minute later; with --once it exits with status 2."""
     cfg = _load(config)
     if cfg.slack_method != "bot" or not cfg.slack_token:
         _fail("listening needs a Slack bot token: set [slack] method = \"bot\" and MIRQAB_SLACK_TOKEN", cfg, code=2)
@@ -695,10 +696,13 @@ def listen(
     bot = BotTransport(cfg.slack_token, cfg.slack_channel)
     listener = Listener(cfg, bot, answer=llm_answer(cfg), days=days, max_age_minutes=max_age_minutes)
     try:
-        try:
-            listener.start()
-        except SlackError as exc:
-            _fail(f"could not check the bot token: {exc}", cfg, code=2)
+        if once:
+            try:
+                listener.start()
+            except SlackError as exc:
+                _fail(f"could not check the bot token: {exc}", cfg, code=2)
+        elif not listener.start_until_ready():
+            return
         answers = "with the LLM" if cfg.llm_enabled() else "commands only (no LLM configured)"
         err.print(escape(f"Listening in {cfg.slack_channel} as {listener.user_id}, {answers}. Threads from the last "
                          f"{fmt.plural(days, 'day')}; messages older than {max_age_minutes} min are not answered."),

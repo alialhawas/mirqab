@@ -43,7 +43,7 @@ class FakeChannel:
     """conversations.history, conversations.replies, chat.postMessage and the file download, on a MockTransport."""
 
     def __init__(self, threads: dict[str, list[dict]], top: list[dict] | None = None, page: bytes | None = None,
-                 errors: dict[str, httpx.Response] | None = None):
+                 errors: dict[str, httpx.Response | list[httpx.Response]] | None = None):
         self.threads = threads
         self.top = top or []
         self.page = page
@@ -70,7 +70,12 @@ class FakeChannel:
         method = request.url.path.removeprefix("/api/")
         self.calls.append(method)
         if method in self.errors:
-            return self.errors.pop(method)
+            queued = self.errors[method]
+            if not isinstance(queued, list):
+                return self.errors.pop(method)
+            if len(queued) == 1:
+                del self.errors[method]
+            return queued.pop(0)
         if method == "auth.test":
             return httpx.Response(200, json={"ok": True, "user_id": BOT_USER, "bot_id": BOT_ID})
         if method == "conversations.history":
@@ -344,6 +349,102 @@ def test_listen_checks_its_settings_first(tmp_path, monkeypatch, cfg, message):
     save_config(cfg, path)
     result = CliRunner().invoke(cli.app, ["listen", "--once", "--config", str(path)])
     assert result.exit_code == 2 and message in " ".join(result.output.split())
+
+
+def refused() -> httpx.Response:
+    return httpx.Response(200, json={"ok": False, "error": "invalid_auth"})
+
+
+def test_a_failed_start_is_logged_once_and_tried_again_until_it_succeeds():
+    rate_limited = httpx.Response(429, headers={"Retry-After": "30"}, json={"ok": False, "error": "ratelimited"})
+    channel = FakeChannel({}, errors={"auth.test": [refused(), refused(), rate_limited]})
+    logs, slept = [], []
+    clock = Clock()
+
+    def sleep(seconds):
+        slept.append(seconds)
+        clock.t += seconds
+
+    ear = Listener(Config(slack_method="bot", slack_token=TOKEN, slack_channel="C0123ABCD"),
+                   BotTransport(TOKEN, "C0123ABCD", transport=channel.transport), now=clock, sleep=sleep,
+                   log=logs.append)
+    assert ear.start_until_ready() is True
+    assert ear.user_id == BOT_USER and channel.calls == ["auth.test"] * 4
+    assert sum(slept) == 60 + 60 + 30
+    assert [line.split(" ", 1)[1] for line in logs] == [
+        "error: could not check the bot token: Slack refused the token check: invalid_auth "
+        "(the bot token is not valid); trying again in 60 s",
+        "error: could not check the bot token: Slack rate-limited the token check; retry after 30 s; "
+        "trying again in 30 s"]
+
+
+def make_cli_listener(clock, sleep):
+    return lambda *a, **kw: Listener(*a, now=clock, sleep=sleep, **kw)
+
+
+def listen_cli(tmp_path, monkeypatch, channel: FakeChannel, *args: str):
+    monkeypatch.setenv("MIRQAB_SLACK_TOKEN", TOKEN)
+    monkeypatch.setattr(cli, "BotTransport", lambda token, channel_id: BotTransport(token, channel_id,
+                                                                                    transport=channel.transport))
+    path = tmp_path / "c.toml"
+    save_config(Config(slack_method="bot", slack_channel="C0123ABCD"), path)
+    return CliRunner().invoke(cli.app, ["listen", *args, "--config", str(path)])
+
+
+def test_listen_tries_the_token_again_and_then_listens(tmp_path, monkeypatch):
+    import os
+    import signal
+    import time
+
+    channel = FakeChannel({}, errors={"auth.test": [refused(), refused()]})
+    clock = Clock()
+    clock.t = time.time()
+
+    def sleep(seconds):
+        clock.t += seconds
+        if "conversations.history" in channel.calls:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    before = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(cli, "Listener", make_cli_listener(clock, sleep))
+    result = listen_cli(tmp_path, monkeypatch, channel)
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    assert output.count("could not check the bot token") == 1 and "trying again in 60 s" in output
+    assert "Listening in C0123ABCD as UMIRQAB" in output
+    assert channel.calls == ["auth.test"] * 3 + ["conversations.history"]
+    assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_listen_once_still_ends_on_a_failed_token_check(tmp_path, monkeypatch):
+    channel = FakeChannel({}, errors={"auth.test": refused()})
+    result = listen_cli(tmp_path, monkeypatch, channel, "--once")
+    assert result.exit_code == 2
+    assert "could not check the bot token: Slack refused the token check: invalid_auth" in " ".join(
+        result.output.split())
+    assert channel.calls == ["auth.test"]
+
+
+def test_a_stop_while_waiting_to_try_the_token_again_ends_listen(tmp_path, monkeypatch):
+    import os
+    import signal
+
+    channel = FakeChannel({}, errors={"auth.test": [refused(), refused()]})
+    clock, slept = Clock(), []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        clock.t += seconds
+        if len(slept) == 3:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    before = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(cli, "Listener", make_cli_listener(clock, sleep))
+    result = listen_cli(tmp_path, monkeypatch, channel)
+    assert result.exit_code == 0, result.output
+    assert channel.calls == ["auth.test"] and slept == [1.0, 1.0, 1.0]
+    assert "Listening in" not in result.output
+    assert signal.getsignal(signal.SIGTERM) is before
 
 
 def test_listen_once_answers_without_a_database_or_state(tmp_path, monkeypatch):

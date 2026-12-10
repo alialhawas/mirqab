@@ -37,8 +37,9 @@ staging trial settings),
 query; see [Checking a rewrite](compare.md)), `mirqab decide <finding> --declined "reason" | --pr <url> | --clear`
 (record what was decided about a finding of the configured database; see [Since the last review](how-it-works.md#since-the-last-review);
 with `--pr <url> --announce` it also posts the pull request in the review's Slack thread),
-`mirqab attempt <finding> --by <name> --reason "why" | --clear [--by <name>]` (record that an automatic attempt opened
-no pull request for a finding, and why). Every command runs without prompts when the config
+`mirqab attempt <finding> --by <name> --reason "why" [--at <time>] | --clear [--by <name>]` (record that an automatic
+attempt opened no pull request for a finding, and why; `--at` dates an attempt recorded after it happened, ISO 8601,
+UTC when no zone is given). Every command runs without prompts when the config
 file or the environment provides what it needs; `mirqab init --yes` accepts defaults.
 
 ### Before set-up

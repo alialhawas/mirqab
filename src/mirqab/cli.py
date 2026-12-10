@@ -2,7 +2,7 @@ import os
 import re
 import shutil
 import webbrowser
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 
@@ -663,6 +663,19 @@ def _stored_finding(cfg: Config, store: StateStore, name: str, finding: str):
 
 ATTEMPT_BY = re.compile(r"[a-z0-9-]{1,32}")
 ATTEMPT_REASON_CHARS = 300
+ATTEMPT_FUTURE_SLACK = timedelta(minutes=5)
+
+
+def _attempted_at(value: str) -> datetime:
+    """An ISO 8601 date-time in UTC; one without a zone is taken to be UTC."""
+    try:
+        at = datetime.fromisoformat(value.strip())
+    except ValueError:
+        _fail(f"--at {value!r} is not an ISO 8601 date-time, for example 2026-12-09T14:30:00Z", code=2)
+    at = fmt.utc(at)
+    if at > datetime.now(UTC) + ATTEMPT_FUTURE_SLACK:
+        _fail(f"--at {value!r} is in the future; give when the attempt was made", code=2)
+    return at
 
 
 @app.command()
@@ -674,6 +687,8 @@ def attempt(
                      "hyphens, at most 32 characters. Recording again for the same name replaces its attempt.")]
     = None,
     reason: Annotated[str | None, typer.Option("--reason", help="Why it opened no pull request.")] = None,
+    at: Annotated[str | None, typer.Option(
+        "--at", help="When the attempt was made (ISO 8601, UTC when no zone is given); the default is now.")] = None,
     clear: Annotated[bool, typer.Option(
         "--clear", help="Remove the recorded attempts, or only those of --by.")] = False,
     config: ConfigOpt = None,
@@ -683,13 +698,14 @@ def attempt(
     finding."""
     if by is not None and not ATTEMPT_BY.fullmatch(by):
         _fail("--by takes lower-case letters, digits and hyphens, 1 to 32 characters", code=2)
-    if clear and reason is not None:
-        _fail("--clear takes no --reason", code=2)
+    if clear and (reason is not None or at is not None):
+        _fail("--clear takes no --reason or --at", code=2)
     text = " ".join((reason or "").split())
     if not clear and (by is None or not text):
         _fail("give --by <name> and --reason \"why\", or --clear", code=2)
     if len(text) > ATTEMPT_REASON_CHARS:
         text = text[:ATTEMPT_REASON_CHARS - 1].rstrip() + "…"
+    attempted_at = _attempted_at(at) if at is not None else None
     cfg = _load(config)
     name = _source_name(cfg)
     store = _store(state)
@@ -703,8 +719,9 @@ def attempt(
             else:
                 typer.echo(f"No attempt{whose} was recorded for {where}.")
             return
-        store.set_attempt(stored.source_key, f.queryid, Attempt(by, text))
-        typer.echo(f"Recorded for {where}: tried by {by}, no pull request ({text}). Later reviews show it until "
+        store.set_attempt(stored.source_key, f.queryid, Attempt(by, text, attempted_at))
+        when = f" on {fmt.day(attempted_at)}" if attempted_at is not None else ""
+        typer.echo(f"Recorded for {where}: tried{when} by {by}, no pull request ({text}). Later reviews show it until "
                    f"`mirqab attempt {f.queryid} --by {by} --clear`.")
     finally:
         store.close()

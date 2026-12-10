@@ -12,6 +12,7 @@ from fakes import (
     demo_source,
     previous_review,
     remember_previous,
+    stored_finding,
 )
 from typer.testing import CliRunner
 
@@ -331,3 +332,63 @@ def test_attempt_on_an_unknown_finding_fails_like_decide(state):
     decide = CliRunner().invoke(cli.app, ["decide", "999", "--declined", "x", "--config",
                                           str(state.parent / "config.toml"), "--state", str(state)])
     assert decide.exit_code == 1 and " ".join(decide.output.split()) == " ".join(result.output.split())
+
+
+AT = datetime(2026, 12, 1, 8, 15, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("value", ["2026-12-01T08:15:00Z", "2026-12-01T11:15:00+03:00", "2026-12-01T08:15:00"])
+def test_attempt_at_is_stored_in_utc(state, value):
+    result = attempt(state, "2", "--by", "index", "--reason", INCLUDE, "--at", value)
+    assert result.exit_code == 0, result.output
+    assert ": tried on 2026-12-01 by index, no pull request (" in result.output
+    assert StateStore(state).attempts(SOURCE_KEY)["104"][0].attempted_at == AT
+
+
+def test_attempt_at_shows_in_the_review_json_and_the_short_line(state):
+    assert attempt(state, "104", "--by", "index", "--reason", INCLUDE, "--at", "2026-12-01T08:15:00Z").exit_code == 0
+    review = build_review(demo_source(), CFG, StateStore(state))
+    doc = export.review_to_dict(review)
+    assert {f["queryid"]: f for f in doc["findings"]}["104"]["attempts"] == [
+        {"by": "index", "reason": INCLUDE, "attempted_at": "2026-12-01T08:15:00Z"}]
+    line = finding_line(by_queryid(review)["104"], review)
+    assert line.endswith(f" · tried 2026-12-01, no pull request: {INCLUDE}")
+    assert line in render_slack(review, STYLE_SHORT).summary.splitlines()
+
+
+def test_attempt_at_a_few_minutes_ahead_is_accepted(state):
+    soon = (datetime.now(UTC) + timedelta(minutes=2)).isoformat()
+    assert attempt(state, "2", "--by", "index", "--reason", INCLUDE, "--at", soon).exit_code == 0
+
+
+@pytest.mark.parametrize(("args", "message"), [
+    (["--at", "yesterday"], "error: --at 'yesterday' is not an ISO 8601 date-time, for example 2026-12-09T14:30:00Z"),
+    (["--at", "2999-01-01T00:00:00Z"],
+     "error: --at '2999-01-01T00:00:00Z' is in the future; give when the attempt was made"),
+])
+def test_attempt_at_refuses_a_bad_or_future_time(state, args, message):
+    result = attempt(state, "2", "--by", "index", "--reason", INCLUDE, *args)
+    assert result.exit_code == 2
+    assert " ".join(result.output.split()) == message
+    assert StateStore(state).attempts(SOURCE_KEY) == {}
+
+
+def test_attempt_at_is_refused_with_clear(state):
+    result = attempt(state, "2", "--clear", "--at", "2026-12-01T08:15:00Z")
+    assert result.exit_code == 2
+    assert " ".join(result.output.split()) == "error: --clear takes no --reason or --at"
+
+
+def test_attempt_takes_a_reason_starting_with_a_dash_and_a_negative_queryid(state):
+    store = StateStore(state)
+    store.add_review(previous_review(at=NOW - timedelta(days=1), findings=[
+        stored_finding(1, -8143923257800020908, "SELECT * FROM invoices WHERE customer_id = $1", "seq_scan_big_table",
+                       50.0, 9000)]))
+    store.close()
+    result = CliRunner().invoke(cli.app, ["attempt", "--by", "index", "--reason=-starts-with-dash", "--config",
+                                          str(state.parent / "config.toml"), "--state", str(state), "--",
+                                          "-8143923257800020908"])
+    assert result.exit_code == 0, result.output
+    assert "queryid -8143923257800020908" in result.output
+    attempts = StateStore(state).attempts(SOURCE_KEY)["-8143923257800020908"]
+    assert [(a.by, a.reason) for a in attempts] == [("index", "-starts-with-dash")]

@@ -52,8 +52,8 @@ for example as a one-replica Kubernetes Deployment
 `mirqab decide 2 --pr <url> --announce` posts the pull request in the review's thread.
 
 A pull request or a reason to decline recorded with `mirqab decide`, and an automatic attempt that opened no pull
-request recorded with `mirqab attempt <finding> --by <name> --reason "<why>"`, show on the finding in every later
-review and report.
+request recorded with `mirqab attempt <finding> --by <name> --reason "<why>" [--at <time>]`, show on the finding in
+every later review and report.
 
 ## Read-only by design
 

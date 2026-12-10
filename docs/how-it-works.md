@@ -471,11 +471,14 @@ the pull request, or "declined" with its reason. The JSON carries it as `finding
 **Automatic attempts.** A service that tries a finding and opens no pull request records why with `mirqab attempt`.
 The finding resolves as with `mirqab decide`. `--by` is the service's short name (lower-case letters, digits and
 hyphens, up to 32 characters); each service has one attempt per finding, and recording again replaces it. The reason
-is put on one line and cut to 300 characters.
+is put on one line and cut to 300 characters. The attempt is dated now; a service that records it later than it
+happened gives `--at` with an ISO 8601 date-time (`2026-12-09T14:30:00Z`, an offset such as `+03:00`, or no zone for
+UTC). A time that does not parse, or one more than five minutes in the future, is refused.
 
 ```bash
 mirqab attempt 4 --by index --reason "needs an index with included columns"
-mirqab attempt 4011225593 --by rewrite --reason "the trial did not confirm the rewrite"
+mirqab attempt 4011225593 --by rewrite --reason "the trial did not confirm the rewrite" --at 2026-12-09T14:30:00Z
+mirqab attempt --by index --reason=-starts-with-a-dash -- -8143923257800020908   # a negative queryid after --
 mirqab attempt 4011225593 --clear --by rewrite   # without --by, every attempt on the finding
 ```
 

@@ -633,6 +633,22 @@ REWRITE_START_FROM_FILTERED_TABLE = "start_from_filtered_table"
 
 
 @dataclass
+class Decision:
+    kind: str
+    reason: str = ""
+    pr_url: str = ""
+    decided_at: datetime | None = None
+
+
+@dataclass
+class Attempt:
+    """An automatic attempt that opened no pull request for a finding. `by` names the service that tried it."""
+    by: str
+    reason: str
+    attempted_at: datetime | None = None
+
+
+@dataclass
 class RewriteCandidate:
     """A finding whose fix is rewriting the statement rather than an index. `reason` is a short code."""
     reason: str
@@ -671,6 +687,8 @@ class Finding:
     measured: MeasuredRun | None = None
     diagnosed_table: str | None = None
     generic_plan: dict | None = None
+    decision: Decision | None = None
+    attempts: list[Attempt] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -859,14 +877,6 @@ class StoredReview:
     findings: list[StoredFinding] = field(default_factory=list)
     writes: list[StoredWrite] = field(default_factory=list)
     indexes: list[StoredIndex] | None = None
-
-
-@dataclass
-class Decision:
-    kind: str
-    reason: str = ""
-    pr_url: str = ""
-    decided_at: datetime | None = None
 
 
 @dataclass

@@ -618,3 +618,15 @@ def test_prs_lists_the_recorded_and_the_announced_pull_requests():
     assert texts(empty) == ["No pull request is recorded for this review. Record one with `mirqab decide <finding> "
                             "--pr <url>` (add `--announce` to post it here)."]
     assert "`prs`: the pull requests" in help_text(False)
+
+
+def test_prs_lists_a_pull_request_recorded_on_a_finding_without_a_followup():
+    from mirqab.models import DECISION_PR, Decision
+
+    r = review()
+    url = "https://github.com/example/shop/pull/42"
+    r.findings[1].decision = Decision(DECISION_PR, pr_url=url)
+    assert r.followups == []
+    channel = FakeChannel({ROOT: review_thread(r, human("prs", ts(2)))}, page=render_html(r).encode())
+    listener(channel).step()
+    assert texts(channel) == [f"*Pull requests*\n• <{url}|PR #42>: orders (finding 2)"]

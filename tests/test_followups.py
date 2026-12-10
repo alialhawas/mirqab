@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -527,8 +528,9 @@ def test_slack_summary_block_is_short_and_ordered(history):
     assert len(summary) <= SLACK_LIMIT and summary.count("• *Problem:* ") == len(history.findings)
     assert summary.index("*Since the last review*") > summary.index("*7. ")
     assert summary.index("*Since the last review*") < summary.index("*Indexes*")
+    assert "• *Pull request:* <https://github.com/example/shop/pull/42|PR #42>" in summary.splitlines()
     for banned in ("fix", "Fix", "!", "DROP INDEX", "https://"):
-        assert banned not in summary
+        assert banned not in re.sub(r"<https://[^|>]+\|PR #\d+>", "", summary)
 
 
 def test_slack_summary_shows_up_to_three_when_there_is_room():
@@ -725,7 +727,8 @@ def test_json_followups(history):
         "label": "UPDATE on UserPresenceSessions", "queryid": "101", "previous_rank": 1,
         "previous_review_at": "2026-11-07T06:00:00Z", "current_rank": 1, "status": "applied",
         "index": "IX_UserPresenceSessions_ConnectionId",
-        "decision": {"kind": "pr", "reason": None, "pr_url": PRESENCE_PR}, "result": "worse",
+        "decision": {"kind": "pr", "reason": None, "pr_url": PRESENCE_PR, "decided_at": "2026-11-09T06:00:00Z"},
+        "result": "worse",
         "before": {"mean_ms": 12.0, "blocks_per_call": 480.0}, "after": {"mean_ms": 36.0, "blocks_per_call": 507.0},
         "after_since": "2026-11-08T06:00:00Z", "writes_slower": False,
         "read_ms_saved_per_day": first["read_ms_saved_per_day"], "write_ms_added_per_day": 4150.0,
@@ -736,7 +739,8 @@ def test_json_followups(history):
     assert doc["followups"][1]["write_ms_added_per_day"] is None and doc["followups"][1]["read_ms_saved_per_day"] > 0
     assert doc["followups"][2]["read_ms_saved_per_day"] is None
     declined = doc["followups"][2]
-    assert declined["decision"] == {"kind": "declined", "reason": "cached in app instead", "pr_url": None}
+    assert declined["decision"] == {"kind": "declined", "reason": "cached in app instead", "pr_url": None,
+                                    "decided_at": "2026-11-09T06:00:00Z"}
 
 
 def test_llm_evidence_has_the_followups_without_the_revert_sql(history):

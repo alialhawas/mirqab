@@ -55,6 +55,7 @@ from mirqab.report_markdown import (
     statistics_consequences,
     statistics_trial_bullets,
     statistics_trial_title,
+    status_lines,
     trial_bullets,
     trial_summary_text,
     trial_title,
@@ -491,6 +492,10 @@ def _expected(f: Finding) -> list[str]:
     return ["<h4>Expected on production</h4>", _facts(rows)]
 
 
+def _status(f: Finding, review: Review) -> list[str]:
+    return [f'<p class="callout"><strong>{e(label)}:</strong> {e(text)}</p>' for label, text in status_lines(f, review)]
+
+
 def _finding(f: Finding, review: Review) -> str:
     tags = [f'<span class="tag share">{e(fmt.pct(f.share_pct))} of database time</span>',
             f'<span class="tag">{e(f.diagnosis)}</span>',
@@ -500,7 +505,7 @@ def _finding(f: Finding, review: Review) -> str:
     lede = f"<strong>{e(_capital(f.headline))}.</strong> {e(f.reason)}" if f.reason else e(_capital(f.headline))
     out = [f'<section class="finding" id="{finding_id(f)}">',
            f'<div class="finding-head"><span class="rank">{f.rank}</span><h3>{e(f.label)}</h3></div>',
-           f'<div class="tags">{"".join(tags)}</div>', f'<p class="lede prose">{lede}</p>']
+           f'<div class="tags">{"".join(tags)}</div>', f'<p class="lede prose">{lede}</p>', *_status(f, review)]
     if plain := llm_lines(review, f):
         out += [f"<h4>{e(LLM_LABEL)}</h4>", _facts([(label, e(text)) for label, text in plain])]
     out += ["<h4>The numbers</h4>", _numbers(f)]

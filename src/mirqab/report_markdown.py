@@ -43,7 +43,9 @@ from mirqab.models import (
     UNPROVEN_SESSION,
     USAGE_LOWER_BOUND,
     USAGE_SINCE_RESET,
+    Attempt,
     Consequences,
+    Decision,
     Finding,
     Followup,
     HiddenStatement,
@@ -973,6 +975,34 @@ def followup_bullets(fu: Followup) -> list[tuple[str, str]]:
     return out
 
 
+STATUS_PR = "Pull request"
+STATUS_DECLINED = "Declined"
+
+
+def recorded_decision(f: Finding, review: Review | None = None) -> Decision | None:
+    """The finding's recorded decision. A review from an earlier engine carries it on the follow-up only."""
+    if f.decision is not None or review is None:
+        return f.decision
+    return next((fu.decision for fu in review.followups
+                 if fu.decision is not None and fu.queryid == f.statement.queryid), None)
+
+
+def attempt_label(a: Attempt) -> str:
+    when = f" {fmt.day(a.attempted_at)}" if a.attempted_at else ""
+    return f"Tried{when} by {a.by}, no pull request"
+
+
+def status_lines(f: Finding, review: Review | None = None) -> list[tuple[str, str]]:
+    """What was recorded about the finding, as (label, text): its pull request or why it was declined, or else each
+    automatic attempt that opened no pull request."""
+    d = recorded_decision(f, review)
+    if d is not None:
+        if d.kind == DECISION_DECLINED:
+            return [(STATUS_DECLINED, d.reason)]
+        return [(STATUS_PR, d.pr_url)] if d.pr_url else []
+    return [(attempt_label(a), a.reason) for a in f.attempts]
+
+
 def revert_note(fu: Followup) -> str:
     if fu.decision is not None and fu.decision.pr_url:
         return f"{REVERT_PR_NOTE} Recorded pull request: {fu.decision.pr_url}"
@@ -1049,6 +1079,7 @@ def render_markdown(review: Review, slack_preview: list[str] | None = None) -> s
             out.append(f"- Plan: {f.plan_note}")
         if f.plan_shape:
             out.append(f"- Plan nodes: {' → '.join(f.plan_shape)}")
+        out += [f"- {label}: {text}" for label, text in status_lines(f, review)]
         out += ["", f.explanation, ""]
         if line := projection_line(f.option_projection):
             out += [line, ""]

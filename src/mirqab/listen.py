@@ -20,7 +20,6 @@ from mirqab.models import Finding, Review
 from mirqab.report_slack import (
     FENCE,
     esc,
-    label_subject,
     pr_link,
     pull_requests,
     render_finding,
@@ -337,9 +336,9 @@ class Listener:
     def pull_requests(self, review: Review, messages: list[dict]) -> str:
         """The review's recorded pull requests, and those announced in the thread."""
         recorded = pull_requests(review)
-        urls = {fu.decision.pr_url for fu in recorded}
-        lines = [f"• {pr_link(fu.decision.pr_url)}: {esc(label_subject(fu.label, fu.tables))}"
-                 + (f" (finding {fu.current_rank})" if fu.current_rank else "") for fu in recorded]
+        urls = {p.url for p in recorded}
+        lines = [f"• {pr_link(p.url)}: {esc(p.subject)}" + (f" (finding {p.rank})" if p.rank else "")
+                 for p in recorded]
         for m in messages:
             text = m.get("text") or ""
             if self.is_self(m) and text.startswith(ANNOUNCEMENT):

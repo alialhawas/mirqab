@@ -7,6 +7,7 @@ from mirqab import projection as P
 from mirqab.analyze.indexes import UNUSED_CAUTION
 from mirqab.analyze.statements import FIRST_RUN_NOTE
 from mirqab.models import (
+    DECISION_DECLINED,
     DECISION_PR,
     FOLLOWUP_APPLIED,
     FOLLOWUP_DECLINED,
@@ -27,6 +28,7 @@ from mirqab.models import (
     TRIAL_NOT_USED,
     TRIAL_SMALL_GAIN,
     Consequences,
+    Decision,
     Finding,
     Followup,
     HypotheticalResult,
@@ -40,6 +42,7 @@ from mirqab.report_markdown import (
     LLM_LABEL,
     MEASURED_TITLE,
     REVERT_TEXT,
+    STATUS_PR,
     candidate_note,
     compared_pair,
     evidence,
@@ -65,6 +68,7 @@ from mirqab.report_markdown import (
     nothing_counted_reason,
     other_statement_parts,
     projection_sentence,
+    recorded_decision,
     reset_note,
     revert_note,
     review_title,
@@ -72,6 +76,7 @@ from mirqab.report_markdown import (
     slow_statements_text,
     statistics_result_sentence,
     statistics_trial_title,
+    status_lines,
     trial_bullets,
     trial_summary_text,
     trial_title,
@@ -95,6 +100,7 @@ STYLE_SHORT, STYLE_FULL = "short", "full"
 SHORT_FINDINGS = 5
 SHORT_LINE = 140
 SHORT_PR_LIMIT = 3
+SHORT_REASON = 90
 NO_CHANGE_SHORT = "no change proposed"
 
 
@@ -342,10 +348,15 @@ def tests_text(f: Finding) -> str:
     return capital("; ".join(parts)) + "." if parts else ""
 
 
-def finding_bullets(f: Finding, level: int = FULL) -> list[str]:
-    """The finding's title and bullets: the problem, the change, what the tests showed and the expected saving.
-    NO_TESTS leaves out the tests; BRIEF keeps the problem and the expected saving only (no change, tests or
-    measured run)."""
+def status_bullets(f: Finding, review: Review | None = None) -> list[str]:
+    return [f"• *{esc(label)}:* {pr_link(text) if label == STATUS_PR else esc(text)}"
+            for label, text in status_lines(f, review)]
+
+
+def finding_bullets(f: Finding, level: int = FULL, review: Review | None = None) -> list[str]:
+    """The finding's title and bullets: the problem, the change, what the tests showed, the expected saving and what
+    was recorded about it. NO_TESTS leaves out the tests; BRIEF keeps the problem, the expected saving and the record
+    only (no change, tests or measured run)."""
     new = " · new" if f.new else ""
     lines = [bold(f"{f.rank}. {esc(short_label(f))} · {fmt.pct(f.share_pct)}{new}")]
     lines.append(f"• *Problem:* {esc(f.reason or capital(f.headline) + '.')}")
@@ -357,7 +368,7 @@ def finding_bullets(f: Finding, level: int = FULL) -> list[str]:
         lines.append(f"• *Measured:* {esc(f.measured.summary)}")
     if saving := saving_text(f):
         lines.append(f"• *Expected saving:* {saving}")
-    return lines
+    return lines + status_bullets(f, review)
 
 
 def index_bullets(review: Review) -> list[str]:
@@ -396,7 +407,7 @@ def render_summary(review: Review) -> str:
     tail.append("\n".join(index_bullets(review)))
     if review.hypopg is not None and review.hypopg.suggestion:
         tail.append(esc(H.slack_suggestion(review.hypopg)))
-    blocks = ["\n".join(finding_bullets(f)) for f in review.findings]
+    blocks = ["\n".join(finding_bullets(f, review=review)) for f in review.findings]
 
     def text(shown: list[str]) -> str:
         hidden = len(review.findings) - len(shown)
@@ -407,7 +418,7 @@ def render_summary(review: Review) -> str:
         for i in reversed(range(len(blocks))):
             if len(text(blocks)) <= SUMMARY_LIMIT:
                 break
-            blocks[i] = "\n".join(finding_bullets(review.findings[i], level))
+            blocks[i] = "\n".join(finding_bullets(review.findings[i], level, review))
     while blocks and len(text(blocks)) > SUMMARY_LIMIT:
         blocks.pop()
     return text(blocks)
@@ -536,6 +547,8 @@ def render_finding(f: Finding, review: Review | None = None) -> str:
     total = len(review.findings) if review is not None else 0
     title = f"Finding {f.rank} of {total}" if total else f"Finding {f.rank}"
     lines = [bold(f"{title} · {esc(f.label)}"), f"> {bold(esc(capital(f.headline)))}", ""]
+    if status := status_bullets(f, review):
+        lines += [*status, ""]
     if review is not None and (plain := llm_lines(review, f)):
         lines += [f"*{LLM_LABEL}*", *(f"• *{label}:* {esc(text)}" for label, text in plain), ""]
     numbers = number_lines(f)
@@ -728,10 +741,30 @@ def pr_link(url: str) -> str:
     return f"{pr_label(url)} {esc(url)}"
 
 
-def pull_requests(review: Review) -> list[Followup]:
-    """The follow-ups with a recorded pull request."""
-    return [fu for fu in review.followups if fu.decision is not None and fu.decision.kind == DECISION_PR
-            and fu.decision.pr_url]
+@dataclass
+class PullRequest:
+    """A pull request recorded for a statement. `rank`: the statement's finding in this review, if it is one."""
+    url: str
+    queryid: str
+    subject: str
+    rank: int | None = None
+
+
+def _is_pr(d: Decision | None) -> bool:
+    return d is not None and d.kind == DECISION_PR and bool(d.pr_url)
+
+
+def pull_requests(review: Review) -> list[PullRequest]:
+    """The pull requests recorded for the review's findings, then those of its follow-ups that are not among them."""
+    out = [PullRequest(f.decision.pr_url, f.statement.queryid, subject(f), f.rank)
+           for f in review.findings if _is_pr(f.decision)]
+    seen = {(p.queryid, p.url) for p in out}
+    for fu in review.followups:
+        if _is_pr(fu.decision) and (fu.queryid, fu.decision.pr_url) not in seen:
+            seen.add((fu.queryid, fu.decision.pr_url))
+            out.append(PullRequest(fu.decision.pr_url, fu.queryid, label_subject(fu.label, fu.tables),
+                                   fu.current_rank))
+    return out
 
 
 def _cut(text: str, limit: int) -> str:
@@ -743,10 +776,25 @@ def _cut(text: str, limit: int) -> str:
     return cut + "…"
 
 
-def finding_line(f: Finding, prs: dict[str, str]) -> str:
+def short_status(f: Finding, review: Review | None = None) -> str:
+    """What was recorded about the finding in a few words: its pull request link, why it was declined, or the newest
+    automatic attempt. Empty when nothing was recorded."""
+    d = recorded_decision(f, review)
+    if d is not None:
+        if d.kind == DECISION_DECLINED:
+            return f"declined: {_cut(esc(d.reason), SHORT_REASON)}"
+        return pr_link(d.pr_url) if d.pr_url else ""
+    if not f.attempts:
+        return ""
+    a = f.attempts[-1]
+    when = f" {fmt.day(a.attempted_at)}" if a.attempted_at else ""
+    return f"tried{when}, no pull request: {_cut(esc(a.reason), SHORT_REASON)}"
+
+
+def finding_line(f: Finding, review: Review | None = None) -> str:
     line = _cut(f"{f.rank}. {esc(subject(f))} · {fmt.pct(f.share_pct)} · {short_change(f)}", SHORT_LINE)
-    if url := prs.get(f.statement.queryid):
-        line += f" · {pr_link(url)}"
+    if status := short_status(f, review):
+        line += f" · {status}"
     return line
 
 
@@ -777,10 +825,9 @@ def index_line(review: Review) -> str:
     return "Indexes: " + " · ".join(parts) if parts else ""
 
 
-def pull_request_line(followups: list[Followup]) -> str:
-    items = [f"{pr_link(fu.decision.pr_url)} ({esc(label_subject(fu.label, fu.tables))})"
-             for fu in followups[:SHORT_PR_LIMIT]]
-    more = f" +{len(followups) - SHORT_PR_LIMIT} more" if len(followups) > SHORT_PR_LIMIT else ""
+def pull_request_line(prs: list[PullRequest]) -> str:
+    items = [f"{pr_link(p.url)} ({esc(p.subject)})" for p in prs[:SHORT_PR_LIMIT]]
+    more = f" +{len(prs) - SHORT_PR_LIMIT} more" if len(prs) > SHORT_PR_LIMIT else ""
     return "Pull requests: " + ", ".join(items) + more
 
 
@@ -788,21 +835,12 @@ def render_short_summary(review: Review) -> str:
     """The short first Slack message: a line per top finding, recorded pull requests and the index counts."""
     if not review.findings:
         return _retarget(render_summary(review), "in the full report", DETAILS_IN_REPORT)
-    recorded = pull_requests(review)
-    prs = {fu.queryid: fu.decision.pr_url for fu in recorded}
     shown = review.findings[:SHORT_FINDINGS]
-    lines = [header_line(review), overview_line(review), *(finding_line(f, prs) for f in shown)]
+    lines = [header_line(review), overview_line(review), *(finding_line(f, review) for f in shown)]
     if rest := len(review.findings) - len(shown):
         lines.append(f"+{rest} more in the full report")
     on_lines = {f.statement.queryid for f in shown}
-    seen: set[tuple[str, str]] = set()
-    others = []
-    for fu in recorded:
-        key = (fu.queryid, fu.decision.pr_url)
-        if fu.queryid not in on_lines and key not in seen:
-            seen.add(key)
-            others.append(fu)
-    if others:
+    if others := [p for p in pull_requests(review) if p.queryid not in on_lines]:
         lines.append(pull_request_line(others))
     if indexes := index_line(review):
         lines.append(indexes)

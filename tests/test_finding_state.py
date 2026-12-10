@@ -20,10 +20,22 @@ from mirqab.config import Config, save_config
 from mirqab.models import (
     DECISION_DECLINED,
     DECISION_PR,
+    FOLLOWUP_IN_PROGRESS,
     Attempt,
     Decision,
+    Followup,
 )
 from mirqab.pipeline import build_review
+from mirqab.report_deck import render_deck
+from mirqab.report_html import render_html
+from mirqab.report_markdown import render_markdown
+from mirqab.report_slack import (
+    STYLE_SHORT,
+    finding_line,
+    pull_requests,
+    render_finding,
+    render_slack,
+)
 from mirqab.state import StateStore
 
 CFG = Config(source_type="postgres", postgres_dsn="x")
@@ -153,6 +165,98 @@ def test_the_llm_evidence_has_them(recorded):
     assert items[5]["automatic_attempts_without_pull_request"] == [
         f"rewrite (2026-11-20): {NOT_CONFIRMED}", f"index (2026-11-21): {INCLUDE}"]
     assert "decision" not in items[1] and "automatic_attempts_without_pull_request" not in items[1]
+
+
+# --- short Slack summary ----------------------------------------------------------------------------------------
+
+
+def test_each_short_line_ends_with_what_was_recorded(recorded):
+    found = by_queryid(recorded)
+    assert finding_line(found["103"], recorded) == (
+        f"2. orders · 20% · add a partial index on orders (customer_id) · <{ORDERS_PR}|PR #42>")
+    assert finding_line(found["106"], recorded) == (
+        "3. GetCurrentUser · 8.4% · reduce the number of calls: cache the result, poll less often, or batch · "
+        "declined: cached in app instead")
+    assert finding_line(found["105"], recorded) == (
+        "5. events · 7.0% · an index that matches the WHERE columns followed by the ORDER BY columns lets it stop "
+        f"early · tried 2026-11-21, no pull request: {INCLUDE}")
+    assert finding_line(found["101"], recorded) == (
+        "1. CheckoutSessions · 46% · add a partial index on CheckoutSessions (ConnectionId)")
+    summary = render_slack(recorded, STYLE_SHORT).summary
+    for f in recorded.findings[:5]:
+        assert finding_line(f, recorded) in summary.splitlines()
+
+
+def test_a_long_reason_is_cut_and_escaped_and_a_link_never_is(recorded):
+    f = by_queryid(recorded)["105"]
+    f.attempts = [Attempt("index", "a <b> & c " + "x" * 300, TRIED_AT)]
+    line = finding_line(f, recorded)
+    status = line.split(" · tried 2026-11-21, no pull request: ", 1)[1]
+    assert status.startswith("a &lt;b&gt; &amp; c x") and status.endswith("…") and len(status) <= 90
+    url = "https://github.com/example/shop/pull/12345?" + "q" * 200
+    f.decision = Decision(DECISION_PR, pr_url=url)
+    assert finding_line(f, recorded).endswith(f"early · <{url}|PR #12345>")
+
+
+def test_the_short_line_falls_back_to_the_followups_decision():
+    review = build_review(demo_source(), CFG, StateStore(":memory:"))
+    review.followups = [Followup("SELECT on orders", "103", "", 5, NOW - timedelta(days=15), FOLLOWUP_IN_PROGRESS,
+                                 tables=["orders"], decision=Decision(DECISION_PR, pr_url=ORDERS_PR))]
+    assert finding_line(by_queryid(review)["103"], review).endswith(f" · <{ORDERS_PR}|PR #42>")
+
+
+def test_pull_requests_join_findings_and_followups_without_repeats(recorded):
+    recorded.followups = [
+        Followup("SELECT on orders", "103", "", 5, NOW - timedelta(days=15), FOLLOWUP_IN_PROGRESS, tables=["orders"],
+                 current_rank=2, decision=Decision(DECISION_PR, pr_url=ORDERS_PR)),
+        Followup("SELECT on invoices", "900", "", 3, NOW - timedelta(days=15), FOLLOWUP_IN_PROGRESS,
+                 tables=["invoices"], decision=Decision(DECISION_PR, pr_url="https://github.com/example/shop/pull/7"))]
+    by_queryid(recorded)["102"].decision = Decision(DECISION_PR, pr_url="https://github.com/example/shop/pull/9")
+    prs = pull_requests(recorded)
+    assert [(p.queryid, p.url, p.subject, p.rank) for p in prs] == [
+        ("103", ORDERS_PR, "orders", 2), ("102", "https://github.com/example/shop/pull/9", "Stages", 7),
+        ("900", "https://github.com/example/shop/pull/7", "invoices", None)]
+    summary = render_slack(recorded, STYLE_SHORT).summary
+    assert ("Pull requests: <https://github.com/example/shop/pull/9|PR #9> (Stages), "
+            "<https://github.com/example/shop/pull/7|PR #7> (invoices)") in summary.splitlines()
+
+
+# --- the other renderers ----------------------------------------------------------------------------------------
+
+
+def test_the_full_slack_style_and_the_finding_detail_show_it(recorded):
+    summary = render_slack(recorded).summary
+    lines = summary.splitlines()
+    assert f"• *Pull request:* <{ORDERS_PR}|PR #42>" in lines
+    assert "• *Declined:* cached in app instead" in lines
+    assert f"• *Tried 2026-11-20 by rewrite, no pull request:* {NOT_CONFIRMED}" in lines
+    assert f"• *Tried 2026-11-21 by index, no pull request:* {INCLUDE}" in lines
+    assert "an attempt never replaces a decision" not in summary
+    detail = render_finding(by_queryid(recorded)["103"], recorded)
+    assert detail.splitlines()[3] == f"• *Pull request:* <{ORDERS_PR}|PR #42>"
+
+
+def test_the_markdown_report_shows_it(recorded):
+    page = render_markdown(recorded)
+    assert f"- Pull request: {ORDERS_PR}" in page.splitlines()
+    assert "- Declined: cached in app instead" in page.splitlines()
+    assert f"- Tried 2026-11-21 by index, no pull request: {INCLUDE}" in page.splitlines()
+
+
+def test_the_html_report_shows_it_without_an_outside_link(recorded):
+    page = render_html(recorded)
+    assert f'<p class="callout"><strong>Pull request:</strong> {ORDERS_PR}</p>' in page
+    assert '<p class="callout"><strong>Declined:</strong> cached in app instead</p>' in page
+    assert f'<p class="callout"><strong>Tried 2026-11-21 by index, no pull request:</strong> {INCLUDE}</p>' in page
+    assert 'href="http' not in page
+
+
+def test_the_slides_show_the_decision_or_the_newest_attempt(recorded):
+    deck = render_deck(recorded)
+    assert f"<li><strong>Pull request:</strong> {ORDERS_PR}</li>" in deck
+    assert "<li><strong>Declined:</strong> Cached in app instead.</li>" in deck
+    assert f"<li><strong>Tried 2026-11-21 by index, no pull request:</strong> {INCLUDE.capitalize()}.</li>" in deck
+    assert "by rewrite" not in deck
 
 
 # --- mirqab attempt ---------------------------------------------------------------------------------------------

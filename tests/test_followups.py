@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -527,8 +528,9 @@ def test_slack_summary_block_is_short_and_ordered(history):
     assert len(summary) <= SLACK_LIMIT and summary.count("• *Problem:* ") == len(history.findings)
     assert summary.index("*Since the last review*") > summary.index("*7. ")
     assert summary.index("*Since the last review*") < summary.index("*Indexes*")
+    assert "• *Pull request:* <https://github.com/example/shop/pull/42|PR #42>" in summary.splitlines()
     for banned in ("fix", "Fix", "!", "DROP INDEX", "https://"):
-        assert banned not in summary
+        assert banned not in re.sub(r"<https://[^|>]+\|PR #\d+>", "", summary)
 
 
 def test_slack_summary_shows_up_to_three_when_there_is_room():

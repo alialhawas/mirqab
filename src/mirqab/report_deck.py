@@ -28,7 +28,15 @@ from mirqab.models import (
     Review,
 )
 from mirqab.report_html import br, html_filename, report_stem
-from mirqab.report_markdown import compared_pair, hide_counts, hide_short, movement, period_text
+from mirqab.report_markdown import (
+    STATUS_PR,
+    compared_pair,
+    hide_counts,
+    hide_short,
+    movement,
+    period_text,
+    status_lines,
+)
 from mirqab.report_slack import (
     INDEX_TARGET,
     MANUAL_EXPLAIN,
@@ -54,6 +62,7 @@ OVERVIEW_LEAD_LINES = 4
 STATION_MAX = 24
 BAR_ROWS = 10
 TABLE_ROWS = 7
+STATUS_CHARS = 140
 
 SIDE_W = 1144
 VALUE_END = 1124
@@ -456,11 +465,14 @@ def finding_slide(review: Review, f: Finding) -> Slide:
     lead = (f"<strong>{e(_short_label(f))}</strong>&nbsp;· {e(fmt.pct(f.share_pct))} of database time&nbsp;· "
             f"{e(fmt.calls_rate(s.calls, s.days))}.")
     saving = saving_text(f) or "not estimated."
+    status = "".join(f"<li><strong>{e(label)}:</strong> "
+                     f"{e(text if label == STATUS_PR else sentence(shorten(text, STATUS_CHARS)))}</li>\n"
+                     for label, text in status_lines(f, review)[-1:])
     stops = (f'<ul class="stops tight">\n<li><strong>Problem:</strong> {e(sentence(f.reason or f.headline))}</li>\n'
              f"<li><strong>Change:</strong> {e(sentence(change_words(f)))}</li>\n"
              + (f"<li><strong>Measured:</strong> {e(sentence(f.measured.summary))}</li>\n"
                 if f.measured is not None and f.measured.summary else "")
-             + f"<li><strong>Saving:</strong> {e(sentence(saving))}</li>\n</ul>")
+             + f"<li><strong>Saving:</strong> {e(sentence(saving))}</li>\n{status}</ul>")
     estimate = blocks_estimate(f)
     notes = []
     if estimate is not None:

@@ -725,7 +725,8 @@ def test_json_followups(history):
         "label": "UPDATE on CheckoutSessions", "queryid": "101", "previous_rank": 1,
         "previous_review_at": "2026-11-07T06:00:00Z", "current_rank": 1, "status": "applied",
         "index": "IX_CheckoutSessions_ConnectionId",
-        "decision": {"kind": "pr", "reason": None, "pr_url": PRESENCE_PR}, "result": "worse",
+        "decision": {"kind": "pr", "reason": None, "pr_url": PRESENCE_PR, "decided_at": "2026-11-09T06:00:00Z"},
+        "result": "worse",
         "before": {"mean_ms": 12.0, "blocks_per_call": 480.0}, "after": {"mean_ms": 36.0, "blocks_per_call": 507.0},
         "after_since": "2026-11-08T06:00:00Z", "writes_slower": False,
         "read_ms_saved_per_day": first["read_ms_saved_per_day"], "write_ms_added_per_day": 4150.0,
@@ -736,7 +737,8 @@ def test_json_followups(history):
     assert doc["followups"][1]["write_ms_added_per_day"] is None and doc["followups"][1]["read_ms_saved_per_day"] > 0
     assert doc["followups"][2]["read_ms_saved_per_day"] is None
     declined = doc["followups"][2]
-    assert declined["decision"] == {"kind": "declined", "reason": "cached in app instead", "pr_url": None}
+    assert declined["decision"] == {"kind": "declined", "reason": "cached in app instead", "pr_url": None,
+                                    "decided_at": "2026-11-09T06:00:00Z"}
 
 
 def test_llm_evidence_has_the_followups_without_the_revert_sql(history):

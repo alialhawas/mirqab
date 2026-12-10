@@ -199,6 +199,11 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
     projection.apply(review)
     writes = F.write_statements(scope.statements, scope.inactive)
     indexes = F.stored_indexes(index_list)
+    decisions = store.decisions(snap.source_key)
+    attempts = store.attempts(snap.source_key)
+    for f in review.findings:
+        f.decision = decisions.get(f.statement.queryid)
+        f.attempts = attempts.get(f.statement.queryid, [])
     previous = pick_previous_review(store.reviews(snap.source_key), period.start, review.generated_at,
                                     F.PREVIOUS_REVIEW_TOLERANCE)
     if previous is not None:
@@ -211,7 +216,7 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
             if at is not None:
                 statements, since = compute_period(snap, at).statements, at.taken_at
                 review.followup_since = at.taken_at
-        review.followups = F.follow_up(review.previous_review, store.decisions(snap.source_key), statements,
+        review.followups = F.follow_up(review.previous_review, decisions, statements,
                                        frozenset(expected), indexes, writes, review.reset_since_previous, since)
         ranks = {(f.statement.rolname, f.statement.queryid): f.rank for f in review.findings}
         for fu in review.followups:

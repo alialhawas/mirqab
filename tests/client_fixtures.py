@@ -15,6 +15,7 @@ import httpx
 from fakes import (
     DAYS,
     NOW,
+    SOURCE_KEY,
     TRIAL_STATS,
     TRIAL_TABLES,
     FakeHypopg,
@@ -35,7 +36,7 @@ from fakes import (
 
 from mirqab import export, llm, trial
 from mirqab.config import MEASURE_ALL, Config, ReviewSettings, TrialSettings
-from mirqab.models import Review
+from mirqab.models import Attempt, Review
 from mirqab.pipeline import build_review
 from mirqab.production_run import MEASURED_PREFIX
 from mirqab.report_slack import render_slack
@@ -49,6 +50,7 @@ CONFIG = Config(source_type="postgres", postgres_dsn=f"postgresql://reader:{SECR
                 llm_model="fixture-model", llm_base_url="http://llm.local/v1")
 MEASURED_CONFIG = replace(CONFIG, review=ReviewSettings(measure_findings=MEASURE_ALL))
 EVENTS_SORT = "105"
+ORDERS_SUBPLANS_ID = "104"
 MEASURED_PLANS = [(MEASURED_PREFIX + "SELECT * FROM orders", "measured_orders_seq_scan.json"),
                   (MEASURED_PREFIX + "SELECT o.id, (SELECT count(*)", "measured_orders_subplans.json")]
 
@@ -97,6 +99,8 @@ def _delivered(review: Review) -> Review:
 def full_review() -> Review:
     store = StateStore(":memory:")
     remember_previous(store)
+    store.set_attempt(SOURCE_KEY, ORDERS_SUBPLANS_ID,
+                      Attempt("index", "needs an index with included columns", NOW - timedelta(hours=6)))
     build_review(_source(NOW), CONFIG, store)
     source = _source(NOW + timedelta(hours=2), frozenset({EVENTS_SORT}), hypopg=True, measured=True)
     review = build_review(source, MEASURED_CONFIG, store)

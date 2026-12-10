@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import webbrowser
 from datetime import UTC, datetime
@@ -39,6 +40,7 @@ from mirqab.models import (
     COMPARE_IMPROVED,
     DECISION_DECLINED,
     DECISION_PR,
+    Attempt,
     Comparison,
     Decision,
     HypopgSummary,
@@ -608,7 +610,8 @@ def decide(
     config: ConfigOpt = None,
     state: StateOpt = None,
 ) -> None:
-    """Record what was decided about a finding; later reviews report it under "Since the last review"."""
+    """Record what was decided about a finding; later reviews show it on the finding and under "Since the last
+    review"."""
     if sum((declined is not None, pr is not None, clear)) != 1:
         _fail("give exactly one of --declined \"reason\", --pr <url> or --clear", code=2)
     if announce and pr is None:
@@ -616,19 +619,10 @@ def decide(
     if (declined is not None and not declined.strip()) or (pr is not None and not pr.strip()):
         _fail("--declined needs a reason and --pr a pull request URL", code=2)
     cfg = _load(config)
-    try:
-        name = source_name(cfg)
-    except ConfigError as exc:
-        _fail(str(exc), cfg)
+    name = _source_name(cfg)
     store = _store(state)
     try:
-        found = store.find_finding(name, finding)
-        if found is None:
-            _fail(f"no stored review of {name} has finding {finding}. Reviews are stored by `mirqab run` (not by a "
-                  "dry run); use a rank from the latest review or a queryid.", cfg)
-        stored, f = found
-        where = (f"finding {f.rank} of the review of {fmt.day(stored.generated_at)} ({f.label}, queryid {f.queryid}, "
-                 f"database {stored.source_key.rsplit('#', 1)[-1]})")
+        stored, f, where = _stored_finding(cfg, store, name, finding)
         if clear:
             if store.clear_decision(stored.source_key, f.queryid):
                 typer.echo(f"Cleared the decision for {where}.")
@@ -644,6 +638,74 @@ def decide(
                    f"`mirqab decide {f.queryid} --clear`.")
         if announce:
             _announce(cfg, store, stored, f, decision.pr_url)
+    finally:
+        store.close()
+
+
+def _source_name(cfg: Config) -> str:
+    try:
+        return source_name(cfg)
+    except ConfigError as exc:
+        _fail(str(exc), cfg)
+
+
+def _stored_finding(cfg: Config, store: StateStore, name: str, finding: str):
+    """The stored review and finding that `finding` names, and a description of it for the output."""
+    found = store.find_finding(name, finding)
+    if found is None:
+        _fail(f"no stored review of {name} has finding {finding}. Reviews are stored by `mirqab run` (not by a "
+              "dry run); use a rank from the latest review or a queryid.", cfg)
+    stored, f = found
+    where = (f"finding {f.rank} of the review of {fmt.day(stored.generated_at)} ({f.label}, queryid {f.queryid}, "
+             f"database {stored.source_key.rsplit('#', 1)[-1]})")
+    return stored, f, where
+
+
+ATTEMPT_BY = re.compile(r"[a-z0-9-]{1,32}")
+ATTEMPT_REASON_CHARS = 300
+
+
+@app.command()
+def attempt(
+    finding: Annotated[str, typer.Argument(
+        help="The finding's rank in the latest stored review of the configured database, or its queryid.")],
+    by: Annotated[str | None, typer.Option(
+        "--by", help="Short name of the service that tried, such as index or rewrite: lower-case letters, digits and "
+                     "hyphens, at most 32 characters. Recording again for the same name replaces its attempt.")]
+    = None,
+    reason: Annotated[str | None, typer.Option("--reason", help="Why it opened no pull request.")] = None,
+    clear: Annotated[bool, typer.Option(
+        "--clear", help="Remove the recorded attempts, or only those of --by.")] = False,
+    config: ConfigOpt = None,
+    state: StateOpt = None,
+) -> None:
+    """Record that an automatic attempt opened no pull request for a finding, and why; later reviews show it on the
+    finding."""
+    if by is not None and not ATTEMPT_BY.fullmatch(by):
+        _fail("--by takes lower-case letters, digits and hyphens, 1 to 32 characters", code=2)
+    if clear and reason is not None:
+        _fail("--clear takes no --reason", code=2)
+    text = " ".join((reason or "").split())
+    if not clear and (by is None or not text):
+        _fail("give --by <name> and --reason \"why\", or --clear", code=2)
+    if len(text) > ATTEMPT_REASON_CHARS:
+        text = text[:ATTEMPT_REASON_CHARS - 1].rstrip() + "…"
+    cfg = _load(config)
+    name = _source_name(cfg)
+    store = _store(state)
+    try:
+        stored, f, where = _stored_finding(cfg, store, name, finding)
+        if clear:
+            removed = store.clear_attempts(stored.source_key, f.queryid, by)
+            whose = f" by {by}" if by is not None else ""
+            if removed:
+                typer.echo(f"Cleared {fmt.plural(removed, 'attempt')}{whose} for {where}.")
+            else:
+                typer.echo(f"No attempt{whose} was recorded for {where}.")
+            return
+        store.set_attempt(stored.source_key, f.queryid, Attempt(by, text))
+        typer.echo(f"Recorded for {where}: tried by {by}, no pull request ({text}). Later reviews show it until "
+                   f"`mirqab attempt {f.queryid} --by {by} --clear`.")
     finally:
         store.close()
 

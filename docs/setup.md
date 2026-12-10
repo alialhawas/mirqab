@@ -36,7 +36,9 @@ staging trial settings),
 `mirqab snapshot` (store counters; run daily), `mirqab compare --queryid <id> --after <file>` (check a rewritten
 query; see [Checking a rewrite](compare.md)), `mirqab decide <finding> --declined "reason" | --pr <url> | --clear`
 (record what was decided about a finding of the configured database; see [Since the last review](how-it-works.md#since-the-last-review);
-with `--pr <url> --announce` it also posts the pull request in the review's Slack thread). Every command runs without prompts when the config
+with `--pr <url> --announce` it also posts the pull request in the review's Slack thread),
+`mirqab attempt <finding> --by <name> --reason "why" | --clear [--by <name>]` (record that an automatic attempt opened
+no pull request for a finding, and why). Every command runs without prompts when the config
 file or the environment provides what it needs; `mirqab init --yes` accepts defaults.
 
 ### Before set-up
@@ -268,9 +270,12 @@ _Slides and full report in this thread. Reply here to ask about a finding._
 - The second line leaves out the parts that do not apply. On a first run it ends with "totals since the statistics
   reset".
 - One line for each of the top five findings: rank, the tables, the share of database time and the change in a few
-  words, cut to about 140 characters. A pull request recorded with `mirqab decide <finding> --pr <url>` for the
-  finding's statement is linked at the end of its line.
-- "Pull requests:" lists up to three recorded pull requests for statements not on a finding line.
+  words, cut to about 140 characters. The line ends with what was recorded for the finding's statement: the pull
+  request from `mirqab decide <finding> --pr <url>` as a link, "declined: <reason>", or the newest automatic attempt
+  from `mirqab attempt` ("tried 2026-12-09, no pull request: <reason>"). A decision is shown instead of the attempts.
+  A long reason is cut; a link never is.
+- "Pull requests:" lists up to three recorded pull requests for statements not on a finding line (findings below the
+  top five, and statements followed up from the previous review).
 - The indexes line has only the counts that are not zero.
 - The last line points to the attached files. Without them it is left out (bot) or names the Markdown report
   (webhook).
@@ -311,6 +316,8 @@ The summary is a list a reader can take in at a glance:
     strongest thing it showed ("87% of blocks are an Index Scan on ShippingPartners run 12,000 times."),
     a plan that does not support the diagnosis, "One run read 484 blocks in 3.2 ms; no pattern stood out.", or why
     it did not run ("skipped (takes 3.4 s per call, above the 2.0 s ceiling of measure_max_mean_ms).").
+  - **Pull request:** the recorded pull request as a link, or **Declined:** the reason, or, without a decision, one
+    **Tried 2026-12-09 by index, no pull request:** bullet per automatic attempt with its reason.
 - "Since the last review", when there was one.
 - An **Indexes** block: unused (with their size), duplicates, invalid, foreign keys without an index, and how many
   drop candidates the production planner found safe to drop.
@@ -338,8 +345,8 @@ free-form questions, the LLM key.
   joins and other system messages, messages that mention someone else but not the bot, and messages older than
   `--max-age-minutes`. Each pending question gets one reply in the thread.
 - **Commands** (no LLM): `3` or `finding 3` posts finding 3 in detail, `sql 3` its statement, `indexes` the index
-  clean-up, `prs` (or `pull requests`) the recorded pull requests with their links and those announced in the
-  thread, `help` the list. An unknown number names the findings that exist.
+  clean-up, `prs` (or `pull requests`) the recorded pull requests with their links (those of the review's findings
+  and of the statements followed up from the previous review) and those announced in the thread, `help` the list. An unknown number names the findings that exist.
 - **Other questions** go to the configured LLM with the review's data and the thread so far. It answers from that
   data only, in plain text. Without an LLM, or when the call fails, the reply is the help text (with one line saying
   why the LLM did not answer).
@@ -517,7 +524,9 @@ estimated cost before and after, estimated index size and plan node; when a [mea
 ran, its status or skip reason, its totals (time, blocks, blocks from disk, I/O time, rows), its top nodes (node type,
 table, index, loops, rows per loop, exclusive blocks, rows removed by a filter, heap fetches), its observations and
 where its plan differs from the generic plan. The sampled parameter values, and the conditions and filters of the
-measured plan, are never sent. For each finding of the previous review: its label and rank, status, equivalent
+measured plan, are never sent. A finding's recorded decision is sent as "declined: <reason>" or "pull request
+recorded" (not the URL), and its automatic attempts with their service, day and reason. For each finding of the
+previous review: its label and rank, status, equivalent
 index name, recorded decision (the reason, not the pull request URL), result, per-call numbers before and after,
 whether writes got slower, the read time saved and write time added per day, notes, and whether a revert is
 suggested (not the statement itself). For the database: its name, version,

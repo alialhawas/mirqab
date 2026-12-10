@@ -51,6 +51,10 @@ for example as a one-replica Kubernetes Deployment
 ([set-up](https://github.com/alialhawas/mirqab/blob/dev/docs/setup.md#answering-in-slack-mirqab-listen)).
 `mirqab decide 2 --pr <url> --announce` posts the pull request in the review's thread.
 
+A pull request or a reason to decline recorded with `mirqab decide`, and an automatic attempt that opened no pull
+request recorded with `mirqab attempt <finding> --by <name> --reason "<why>"`, show on the finding in every later
+review and report.
+
 ## Read-only by design
 
 - Mirqab never writes to the database it reviews. It checks its role on every run and refuses to run if the role

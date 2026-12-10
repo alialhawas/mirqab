@@ -465,6 +465,24 @@ mirqab decide 4011225593 --pr https://github.com/acme/shop/pull/812  # or the qu
 mirqab decide 4011225593 --clear
 ```
 
+Every later review shows the decision on the finding itself, whether or not there is a previous review to follow up:
+the pull request, or "declined" with its reason. The JSON carries it as `findings[].decision`.
+
+**Automatic attempts.** A service that tries a finding and opens no pull request records why with `mirqab attempt`.
+The finding resolves as with `mirqab decide`. `--by` is the service's short name (lower-case letters, digits and
+hyphens, up to 32 characters); each service has one attempt per finding, and recording again replaces it. The reason
+is put on one line and cut to 300 characters.
+
+```bash
+mirqab attempt 4 --by index --reason "needs an index with included columns"
+mirqab attempt 4011225593 --by rewrite --reason "the trial did not confirm the rewrite"
+mirqab attempt 4011225593 --clear --by rewrite   # without --by, every attempt on the finding
+```
+
+Later reviews show each attempt on the finding ("Tried 2026-12-09 by index, no pull request: …") until it is
+cleared, and the JSON carries them as `findings[].attempts`. An attempt is not a decision: a recorded decision is shown
+instead of the attempts, and attempts do not change the status of a previous finding.
+
 **Status** of each previous finding, checked in this order:
 
 | Status | When |

@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from mirqab.models import (
+    Attempt,
     Decision,
     Period,
     PeriodStatement,
@@ -88,6 +89,14 @@ CREATE TABLE IF NOT EXISTS decisions (
     pr_url TEXT NOT NULL,
     decided_at TEXT NOT NULL,
     PRIMARY KEY (source_key, queryid)
+);
+CREATE TABLE IF NOT EXISTS attempts (
+    source_key TEXT NOT NULL,
+    queryid TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    attempted_at TEXT NOT NULL,
+    PRIMARY KEY (source_key, queryid, actor)
 );
 CREATE TABLE IF NOT EXISTS review_threads (
     review_id INTEGER PRIMARY KEY REFERENCES reviews (id) ON DELETE CASCADE,
@@ -274,6 +283,33 @@ class StateStore:
                                     (source_key, queryid))
         return cur.rowcount > 0
 
+    def attempts(self, source_key: str) -> dict[str, list[Attempt]]:
+        """The automatic attempts recorded for each queryid, oldest first."""
+        rows = self.conn.execute(
+            "SELECT queryid, actor, reason, attempted_at FROM attempts WHERE source_key = ? "
+            "ORDER BY attempted_at, actor", (source_key,),
+        ).fetchall()
+        out: dict[str, list[Attempt]] = {}
+        for r in rows:
+            out.setdefault(r[0], []).append(Attempt(r[1], r[2], _dt(r[3])))
+        return out
+
+    def set_attempt(self, source_key: str, queryid: str, attempt: Attempt) -> None:
+        """Records the attempt, replacing the one the same actor recorded for the finding before."""
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO attempts VALUES (?, ?, ?, ?, ?)",
+                (source_key, queryid, attempt.by, attempt.reason, _iso(attempt.attempted_at or datetime.now(UTC))),
+            )
+
+    def clear_attempts(self, source_key: str, queryid: str, by: str | None = None) -> int:
+        """Removes the finding's attempts, or only those of `by`; returns how many were removed."""
+        sql, args = "DELETE FROM attempts WHERE source_key = ? AND queryid = ?", [source_key, queryid]
+        if by is not None:
+            sql, args = sql + " AND actor = ?", [*args, by]
+        with self.conn:
+            cur = self.conn.execute(sql, args)
+        return cur.rowcount
 
     def save_thread(self, review_id: int, channel_id: str, thread_ts: str) -> None:
         """Where the review's Slack summary was posted, so later replies can go into its thread."""

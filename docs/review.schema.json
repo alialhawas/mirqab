@@ -242,7 +242,37 @@
         "measured": {
           "oneOf": [{"$ref": "#/$defs/measuredRun"}, {"type": "null"}],
           "description": "One EXPLAIN (ANALYZE, BUFFERS) of the statement on the reviewed database with parameter values sampled from its statistics ([review] measure_findings). Null when measuring is off or the finding was not selected. Absent in documents of earlier engines."
+        },
+        "decision": {
+          "oneOf": [{"$ref": "#/$defs/decision"}, {"type": "null"}],
+          "description": "The decision recorded for the statement's queryid with `mirqab decide`, or null. Absent in documents of earlier engines."
+        },
+        "attempts": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/attempt"},
+          "description": "Automatic attempts recorded with `mirqab attempt` that opened no pull request, oldest first; one per service. Empty when none. Absent in documents of earlier engines."
         }
+      }
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "reason", "pr_url"],
+      "properties": {
+        "kind": {"enum": ["declined", "pr"]},
+        "reason": {"$ref": "#/$defs/nullableString", "description": "Why it was declined, with kind declined."},
+        "pr_url": {"$ref": "#/$defs/nullableString", "description": "The pull request, with kind pr."},
+        "decided_at": {"$ref": "#/$defs/nullableTimestamp", "description": "When it was recorded. Absent in documents of earlier engines."}
+      }
+    },
+    "attempt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["by", "reason", "attempted_at"],
+      "properties": {
+        "by": {"type": "string", "description": "The short name of the service that tried, such as index or rewrite."},
+        "reason": {"type": "string", "description": "Why it opened no pull request."},
+        "attempted_at": {"$ref": "#/$defs/nullableTimestamp", "description": "When it was recorded."}
       }
     },
     "measuredRun": {
@@ -557,21 +587,7 @@
           "description": "applied: an equivalent index exists now and did not at the previous review. declined / in_progress: from `mirqab decide`. stopped: the statement no longer runs. open: none of these."
         },
         "index": {"$ref": "#/$defs/nullableString", "description": "The equivalent index, with status applied."},
-        "decision": {
-          "oneOf": [
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["kind", "reason", "pr_url"],
-              "properties": {
-                "kind": {"enum": ["declined", "pr"]},
-                "reason": {"$ref": "#/$defs/nullableString"},
-                "pr_url": {"$ref": "#/$defs/nullableString"}
-              }
-            },
-            {"type": "null"}
-          ]
-        },
+        "decision": {"oneOf": [{"$ref": "#/$defs/decision"}, {"type": "null"}]},
         "result": {
           "enum": ["improved", "worse", "mixed", "too_early", "no_clear_change", null],
           "description": "Per-call numbers of the previous review against this period: mixed when one metric got worse while the other fell by at least 25%, too_early when the window since after_since has less than 3 days of data for the statement, no_clear_change when neither improved (a fall of at least 50%) nor any of the others; null when the statement no longer runs."

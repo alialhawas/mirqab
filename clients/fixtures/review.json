@@ -168,7 +168,14 @@
         "candidate_supported": null,
         "summary": "skipped (only a plain SELECT runs on production, and this is an UPDATE).",
         "caveat": null
-      }
+      },
+      "decision": {
+        "kind": "pr",
+        "reason": null,
+        "pr_url": "https://github.com/example/shop/pull/41",
+        "decided_at": "2026-11-09T06:00:00Z"
+      },
+      "attempts": []
     },
     {
       "rank": 2,
@@ -310,7 +317,14 @@
         "candidate_supported": true,
         "summary": "Seq Scan on orders removes 1,999,989 rows by its filter to return 12.",
         "caveat": "One run with one set of parameter values sampled from production's statistics, not the statement's average: this run read 60,000 blocks against an average of 25,000 per call. That is 2.4 times the average, so these values are not typical."
-      }
+      },
+      "decision": {
+        "kind": "pr",
+        "reason": null,
+        "pr_url": "https://github.com/example/shop/pull/42",
+        "decided_at": "2026-11-09T06:00:00Z"
+      },
+      "attempts": []
     },
     {
       "rank": 3,
@@ -381,7 +395,14 @@
         "candidate_supported": null,
         "summary": "skipped (no sample value for $1 (Users.Id) in production's statistics; Users has no statistics on production).",
         "caveat": null
-      }
+      },
+      "decision": {
+        "kind": "declined",
+        "reason": "cached in app instead",
+        "pr_url": null,
+        "decided_at": "2026-11-09T06:00:00Z"
+      },
+      "attempts": []
     },
     {
       "rank": 4,
@@ -499,7 +520,15 @@
         "candidate_supported": null,
         "summary": "One run read 484 blocks in 3.2 ms; no pattern stood out.",
         "caveat": "One run with one set of parameter values sampled from production's statistics, not the statement's average: this run read 484 blocks against an average of 400 per call."
-      }
+      },
+      "decision": null,
+      "attempts": [
+        {
+          "by": "index",
+          "reason": "needs an index with included columns",
+          "attempted_at": "2026-11-22T00:00:00Z"
+        }
+      ]
     },
     {
       "rank": 5,
@@ -551,7 +580,9 @@
         "candidate_supported": null,
         "summary": "skipped (no sample value for $1 (ledger_entries.created_at) in production's statistics; ledger_entries has no statistics on production).",
         "caveat": null
-      }
+      },
+      "decision": null,
+      "attempts": []
     },
     {
       "rank": 6,
@@ -603,7 +634,9 @@
         "candidate_supported": null,
         "summary": "skipped (only a plain SELECT runs on production, and this is an UPDATE).",
         "caveat": null
-      }
+      },
+      "decision": null,
+      "attempts": []
     }
   ],
   "inactive": [
@@ -627,7 +660,8 @@
       "decision": {
         "kind": "pr",
         "reason": null,
-        "pr_url": "https://github.com/example/shop/pull/41"
+        "pr_url": "https://github.com/example/shop/pull/41",
+        "decided_at": "2026-11-09T06:00:00Z"
       },
       "result": "worse",
       "before": {
@@ -681,7 +715,8 @@
       "decision": {
         "kind": "declined",
         "reason": "cached in app instead",
-        "pr_url": null
+        "pr_url": null,
+        "decided_at": "2026-11-09T06:00:00Z"
       },
       "result": "no_clear_change",
       "before": {
@@ -732,7 +767,8 @@
       "decision": {
         "kind": "pr",
         "reason": null,
-        "pr_url": "https://github.com/example/shop/pull/42"
+        "pr_url": "https://github.com/example/shop/pull/42",
+        "decided_at": "2026-11-09T06:00:00Z"
       },
       "result": "no_clear_change",
       "before": {

@@ -2,16 +2,20 @@ import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import jsonschema
 import pytest
 from fakes import (
     NOW,
     ORDERS_PR,
+    PRESENCE_PR,
     SOURCE_KEY,
+    demo_source,
     previous_review,
+    remember_previous,
 )
 from typer.testing import CliRunner
 
-from mirqab import cli
+from mirqab import cli, export, llm
 from mirqab.config import Config, save_config
 from mirqab.models import (
     DECISION_DECLINED,
@@ -19,6 +23,7 @@ from mirqab.models import (
     Attempt,
     Decision,
 )
+from mirqab.pipeline import build_review
 from mirqab.state import StateStore
 
 CFG = Config(source_type="postgres", postgres_dsn="x")
@@ -38,6 +43,15 @@ def recorded_store() -> StateStore:
     store.set_attempt(SOURCE_KEY, "105", Attempt("index", INCLUDE, TRIED_AT))
     store.set_attempt(SOURCE_KEY, "103", Attempt("index", "an attempt never replaces a decision", TRIED_AT))
     return store
+
+
+@pytest.fixture
+def recorded():
+    return build_review(demo_source(), CFG, recorded_store())
+
+
+def by_queryid(review):
+    return {f.statement.queryid: f for f in review.findings}
 
 
 # --- state store ------------------------------------------------------------------------------------------------
@@ -73,6 +87,72 @@ def test_attempts_leave_decisions_alone():
     assert decisions["103"].pr_url == ORDERS_PR and decisions["106"].reason == "cached in app instead"
     store.clear_attempts(SOURCE_KEY, "103")
     assert store.decisions(SOURCE_KEY) == decisions
+
+
+# --- pipeline ---------------------------------------------------------------------------------------------------
+
+
+def test_every_finding_carries_its_decision_and_attempts_without_a_previous_review(recorded):
+    assert recorded.previous_review is None and recorded.followups == []
+    found = by_queryid(recorded)
+    assert found["103"].decision.kind == DECISION_PR and found["103"].decision.pr_url == ORDERS_PR
+    assert found["106"].decision.reason == "cached in app instead"
+    assert [a.by for a in found["105"].attempts] == ["rewrite", "index"] and found["105"].decision is None
+    assert [a.by for a in found["103"].attempts] == ["index"]
+    assert found["101"].decision is None and found["101"].attempts == []
+
+
+def test_a_dry_run_shows_them_too_and_an_empty_store_has_none():
+    review = build_review(demo_source(), CFG, recorded_store(), remember=False)
+    assert review.stored_id is None and by_queryid(review)["103"].decision.pr_url == ORDERS_PR
+    fresh = build_review(demo_source(), CFG, StateStore(":memory:"))
+    assert all(f.decision is None and f.attempts == [] for f in fresh.findings)
+
+
+def test_followups_still_carry_their_decisions():
+    store = StateStore(":memory:")
+    remember_previous(store)
+    review = build_review(demo_source(), CFG, store)
+    assert by_queryid(review)["101"].decision.pr_url == PRESENCE_PR
+    assert {fu.queryid: fu.decision.pr_url for fu in review.followups if fu.decision and fu.decision.pr_url} == {
+        "101": PRESENCE_PR, "103": ORDERS_PR}
+
+
+# --- export and LLM input -------------------------------------------------------------------------------------
+
+
+def test_the_json_carries_decision_and_attempts_and_reads_them_back(recorded):
+    doc = json.loads(export.dumps(export.review_to_dict(recorded)))
+    jsonschema.Draft202012Validator(SCHEMA_DOC).validate(doc)
+    found = {f["queryid"]: f for f in doc["findings"]}
+    assert found["103"]["decision"] == {"kind": "pr", "reason": None, "pr_url": ORDERS_PR,
+                                        "decided_at": "2026-11-21T06:00:00Z"}
+    assert found["106"]["decision"]["kind"] == "declined"
+    assert found["105"]["decision"] is None and found["105"]["attempts"] == [
+        {"by": "rewrite", "reason": NOT_CONFIRMED, "attempted_at": "2026-11-20T09:30:00Z"},
+        {"by": "index", "reason": INCLUDE, "attempted_at": "2026-11-21T09:30:00Z"}]
+    assert found["101"]["attempts"] == []
+    loaded = export.review_from_dict(doc)
+    assert by_queryid(loaded)["103"].decision == by_queryid(recorded)["103"].decision
+    assert by_queryid(loaded)["105"].attempts == by_queryid(recorded)["105"].attempts
+    assert json.loads(export.dumps(export.review_to_dict(loaded))) == doc
+
+
+def test_a_document_of_an_earlier_engine_loads_without_them(recorded):
+    doc = json.loads(export.dumps(export.review_to_dict(recorded)))
+    for f in doc["findings"]:
+        del f["decision"], f["attempts"]
+    loaded = export.review_from_dict(doc)
+    assert all(f.decision is None and f.attempts == [] for f in loaded.findings)
+
+
+def test_the_llm_evidence_has_them(recorded):
+    items = {f["id"]: f for f in llm.evidence(recorded)["findings"]}
+    assert items[2]["decision"] == "pull request recorded" and ORDERS_PR not in json.dumps(items)
+    assert items[3]["decision"] == "declined: cached in app instead"
+    assert items[5]["automatic_attempts_without_pull_request"] == [
+        f"rewrite (2026-11-20): {NOT_CONFIRMED}", f"index (2026-11-21): {INCLUDE}"]
+    assert "decision" not in items[1] and "automatic_attempts_without_pull_request" not in items[1]
 
 
 # --- mirqab attempt ---------------------------------------------------------------------------------------------

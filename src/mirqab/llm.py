@@ -6,6 +6,7 @@ import httpx
 from mirqab import fmt
 from mirqab.config import Config
 from mirqab.models import (
+    DECISION_DECLINED,
     RUN_MEASURED,
     Explanation,
     Finding,
@@ -131,6 +132,11 @@ def finding_evidence(f: Finding) -> dict:
         item["staging_trial_of_statistics"] = statistics_evidence(f.statistics.trial)
     if f.measured is not None:
         item["measured_on_production"] = measured_evidence(f.measured)
+    if (d := f.decision) is not None:
+        item["decision"] = f"declined: {d.reason}" if d.kind == DECISION_DECLINED else "pull request recorded"
+    if f.attempts:
+        item["automatic_attempts_without_pull_request"] = [
+            f"{a.by} ({fmt.day(a.attempted_at)}): {a.reason}" for a in f.attempts]
     c = f.consequences
     if c is not None:
         item["candidate_consequences"] = {

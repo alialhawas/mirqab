@@ -172,7 +172,9 @@
         }
       },
       "rewrite": null,
-      "measured": null
+      "measured": null,
+      "decision": null,
+      "attempts": []
     },
     {
       "rank": 2,
@@ -330,7 +332,9 @@
       },
       "option": null,
       "rewrite": null,
-      "measured": null
+      "measured": null,
+      "decision": null,
+      "attempts": []
     }
   ],
   "inactive": [],

@@ -10,6 +10,7 @@ from mirqab import __version__
 from mirqab.config import redact
 from mirqab.models import (
     CONFIDENCE_NORMAL,
+    Attempt,
     Decision,
     Delivery,
     Dependency,
@@ -236,6 +237,16 @@ def _explained(llm: LlmExplanations | None, rank: int) -> dict | None:
             "watch_out": e.watch_out}
 
 
+def _decision(d: Decision | None) -> dict | None:
+    if d is None:
+        return None
+    return {"kind": d.kind, "reason": d.reason or None, "pr_url": d.pr_url or None, "decided_at": _iso(d.decided_at)}
+
+
+def _attempt(a: Attempt) -> dict:
+    return {"by": a.by, "reason": a.reason, "attempted_at": _iso(a.attempted_at)}
+
+
 def _finding(f: Finding, review: Review) -> dict:
     s = f.statement
     disk = s.disk_share
@@ -270,6 +281,8 @@ def _finding(f: Finding, review: Review) -> dict:
         "option": {"text": f.option, "projection": _projection(f.option_projection)} if f.option else None,
         "rewrite": {"reason": f.rewrite.reason, "detail": f.rewrite.detail} if f.rewrite else None,
         "measured": _measured(f.measured),
+        "decision": _decision(f.decision),
+        "attempts": [_attempt(a) for a in f.attempts],
     }
 
 
@@ -309,7 +322,6 @@ def _per_call(p: PerCall | None) -> dict | None:
 
 
 def _followup(fu: Followup) -> dict:
-    d = fu.decision
     return {
         "label": fu.label,
         "queryid": fu.queryid,
@@ -318,7 +330,7 @@ def _followup(fu: Followup) -> dict:
         "current_rank": fu.current_rank,
         "status": fu.status,
         "index": fu.index,
-        "decision": None if d is None else {"kind": d.kind, "reason": d.reason or None, "pr_url": d.pr_url or None},
+        "decision": _decision(fu.decision),
         "result": fu.result,
         "before": _per_call(fu.before),
         "after": _per_call(fu.after),
@@ -491,6 +503,13 @@ def _statement(rolname: str, queryid: str, query: str, calls: int, mean_ms: floa
                            read_time=(disk_share or 0.0) * total, query=query, days=days)
 
 
+def _decision_from(d: dict | None) -> Decision | None:
+    if d is None:
+        return None
+    return Decision(kind=d["kind"], reason=d.get("reason") or "", pr_url=d.get("pr_url") or "",
+                    decided_at=_time(d.get("decided_at")))
+
+
 def _finding_from(d: dict, days: float, trial_database: str) -> Finding:
     calls, per_day = d["calls"], d.get("calls_per_day") or 0
     statement = _statement(d["role"], d["queryid"], d["statement"], calls, d["mean_ms"], d["blocks_per_call"],
@@ -514,7 +533,8 @@ def _finding_from(d: dict, days: float, trial_database: str) -> Finding:
         option_projection=_projection_from(option.get("projection")) if option else None,
         index_projection=_projection_from(d.get("index_projection")), new=d.get("new"),
         rewrite=RewriteCandidate(rewrite["reason"], rewrite["detail"]) if rewrite else None,
-        measured=_measured_from(d.get("measured")))
+        measured=_measured_from(d.get("measured")), decision=_decision_from(d.get("decision")),
+        attempts=[Attempt(a["by"], a["reason"], _time(a.get("attempted_at"))) for a in d.get("attempts") or []])
 
 
 def _index(ids: dict[tuple[str, str], int], schema: str, table: str, name: str, nbytes: int = 0, scans: int = 0,
@@ -546,13 +566,11 @@ def _hygiene_from(d: dict) -> Hygiene:
 
 
 def _followup_from(d: dict) -> Followup:
-    decision = d.get("decision")
     before, after = d.get("before"), d.get("after")
     return Followup(
         label=d["label"], queryid=d["queryid"], rolname="", previous_rank=d["previous_rank"],
         previous_review_at=_time(d["previous_review_at"]), status=d["status"], index=d.get("index"),
-        decision=None if decision is None else Decision(kind=decision["kind"], reason=decision.get("reason") or "",
-                                                        pr_url=decision.get("pr_url") or ""),
+        decision=_decision_from(d.get("decision")),
         result=d.get("result"),
         before=None if before is None else PerCall(before["mean_ms"], before["blocks_per_call"]),
         after=None if after is None else PerCall(after["mean_ms"], after["blocks_per_call"]),

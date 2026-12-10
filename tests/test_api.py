@@ -32,7 +32,7 @@ def cfg(**kw) -> Config:
 
 
 def test_public_api_is_exported():
-    assert mirqab.__version__ == "0.8.0"
+    assert mirqab.__version__ == "0.8.1"
     for name in ("load_config", "run_review", "post_to_slack", "render_markdown", "render_slack", "review_to_dict",
                  "render_html", "write_html", "render_deck", "write_deck", "load_review", "ReadOnlyError",
                  "ReviewDocumentError", "Config", "Review", "SlackReport"):

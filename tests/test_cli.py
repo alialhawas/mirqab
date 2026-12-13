@@ -35,9 +35,9 @@ def test_run_dry_run_end_to_end(env):
     assert "Slack message 1 of" in result.output and "(summary, " in result.output
     assert "(thread reply 1, detail, " not in result.output and "*What is wrong*" not in result.output
     assert "*Mirqab review: shop* · 2026-11-08 to 2026-11-22 (14 days)\n" in result.output
-    assert "\n1. UserPresenceSessions · 46% · add a partial index on UserPresenceSessions (ConnectionId)\n" in \
-        result.output
-    assert "_Slides and full report in this thread. Reply here to ask about a finding._\n" in result.output
+    assert ("\n\n*1. UserPresenceSessions · 46%*\n• *Change:* add a partial index on UserPresenceSessions "
+            "(ConnectionId)\n\n") in result.output
+    assert "\n\n_Slides and full report in this thread. Reply here to ask about a finding._\n" in result.output
     assert ("----- Attached in its thread: the slides (mirqab-shop-2026-11-22-slides.html), then the full report "
             "(mirqab-shop-2026-11-22-details.html) -----") in result.output
     assert ("----- Without the files:write scope the report is not attached; the summary and one thread reply are "

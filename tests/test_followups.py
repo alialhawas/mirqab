@@ -884,8 +884,8 @@ def test_a_recorded_decision_shows_in_the_next_review(env, monkeypatch):
     assert result.exit_code == 0, result.output
     result = run(tmp, config, "--dry-run")
     assert result.exit_code == 0, result.output
-    assert f"\n1. UserPresenceSessions · 46% · add a partial index on UserPresenceSessions (ConnectionId) · " \
-           f"{pr_link(PRESENCE_PR)}\n" in result.output
+    assert ("\n*1. UserPresenceSessions · 46%*\n• *Change:* add a partial index on UserPresenceSessions "
+            f"(ConnectionId)\n• *Pull request:* {pr_link(PRESENCE_PR)}\n\n") in result.output
     assert f"- Decision: pull request {PRESENCE_PR}" in (tmp / "r.md").read_text()
 
 

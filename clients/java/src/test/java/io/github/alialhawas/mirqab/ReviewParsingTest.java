@@ -27,7 +27,7 @@ class ReviewParsingTest {
         Review review = review();
 
         assertEquals(1, review.schema());
-        assertEquals("0.8.1", review.mirqabVersion());
+        assertEquals("0.8.2", review.mirqabVersion());
         assertEquals("shop", review.database());
         assertEquals("fake://demo", review.source());
         assertEquals("17.2", review.serverVersion());

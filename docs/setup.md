@@ -252,34 +252,55 @@ style = "short"
 
 ### The short summary
 
-One message of about 12 lines and at most about 1,200 characters:
+One message, with a blank line between its parts:
 
 ```
-*Mirqab review: Shop* · 2026-10-09 to 2026-11-24 (46 days)
-12 findings · 41% of database time · expected saving ~7.9%
-1. ShipmentEvents +3 · 6.6% · no change proposed
-2. SaleItems, Sales · 4.4% · no change proposed
-3. TicketEvents, Tickets · 2.9% · no change proposed
-4. Buyers, BlockedBuyers · 2.5% · add a partial index on Buyers (StoreId) · PR #12
-5. CheckoutSessions · 2.5% · no change proposed
-+7 more in the full report
-Pull requests: PR #15 (ShipmentEvents)
-Indexes: 5 unused (1.3 GB) · 33 duplicates · 2 foreign keys without an index
+*Mirqab review: Shop* · 2026-01-01 to 2026-01-15 (14 days)
+12 findings · 23% of database time · expected saving ~7.5%
+
+*1. Buyers · 4.0%*
+• *Change:* add a partial index on Buyers (StoreId)
+• *Pull request:* PR #42
+
+*2. ShipmentEvents, TicketEvents · 2.4%*
+• *Change:* add a partial index on ShipmentEvents (StoreId, CreatedAt)
+• *Tried 2026-01-12 by index, no pull request:* staging trial: not used, and staging is too small to confirm
+
+*3. Stores +9 · 2.1%*
+• *Change:* none proposed
+
+*4. Signups, TicketEvents · 2.0%*
+• *Change:* none proposed
+
+*5. Sales, ShipmentEvents · 1.7%*
+• *Change:* none proposed
+
+_+7 more in the full report_
+
+*Other pull requests*
+• PR #41 · 7. ShipmentEvents +3
+
+*Indexes*
+• 3 unused (80 MB) · 2 duplicates · 1 invalid · 2 foreign keys without an index
+
 _Slides and full report in this thread. Reply here to ask about a finding._
 ```
 
 - The second line leaves out the parts that do not apply. On a first run it ends with "totals since the statistics
   reset".
-- One line for each of the top five findings: rank, the tables, the share of database time and the change in a few
-  words, cut to about 140 characters. The line ends with what was recorded for the finding's statement: the pull
-  request from `mirqab decide <finding> --pr <url>` as a link, "declined: <reason>", or the newest automatic attempt
-  from `mirqab attempt` ("tried 2026-12-09, no pull request: <reason>"). A decision is shown instead of the attempts.
-  A long reason is cut; a link never is.
-- "Pull requests:" lists up to three recorded pull requests for statements not on a finding line (findings below the
-  top five, and statements followed up from the previous review).
-- The indexes line has only the counts that are not zero.
+- A block for each of the top five findings: rank, the tables and the share of database time in bold, then the
+  change in a few words (cut to about 200 characters) and what was recorded for the finding's statement: the pull
+  request from `mirqab decide <finding> --pr <url>` as a link, "Declined" with its reason, or the newest automatic
+  attempt from `mirqab attempt` ("Tried 2026-12-09 by index, no pull request" with its reason). A decision is shown
+  instead of the attempts. A reason that starts with the name of the service that tried it ("index: …") loses that
+  prefix. A long reason is cut to about 220 characters; a link never is.
+- "Other pull requests" lists up to three recorded pull requests for statements without a block (findings below the
+  top five, and statements followed up from the previous review), with the finding's rank when it is one.
+- "Indexes" has only the counts that are not zero.
 - The last line points to the attached files. Without them it is left out (bot) or names the Markdown report
   (webhook).
+- When the message would not fit one Slack message, findings drop off from the fifth up and count in the "more"
+  line.
 
 A stopped review and a review without findings keep the messages of the full style.
 

@@ -420,7 +420,9 @@ def test_a_candidate_the_measured_plan_does_not_use_is_marked_next_to_it():
     assert f"```\n\nNot supported by the measured plan: {sentence}" in markdown
     assert "Not supported by the measured plan." in render_slack(r).summary_message()
     short = render_slack(r, "short").summary.splitlines()
-    assert "2. orders · 20% · add a partial index on orders (customer_id) (not supported by the measured plan)" in short
+    i = short.index("*2. orders · 20%*")
+    assert short[i + 1] == ("• *Change:* add a partial index on orders (customer_id) "
+                            "(not supported by the measured plan)")
     assert "Not supported by the measured plan: With sampled values" in render_html(r)
     doc = next(d for d in export.review_to_dict(r)["findings"] if d["rule"] == "seq_scan_big_table")
     assert doc["candidate_index"] == f.candidate_index and doc["measured"]["candidate_supported"] is False

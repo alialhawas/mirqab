@@ -737,16 +737,16 @@ def twelve_findings(**kw):
     return review
 
 
-def pr_followup(queryid: str, url: str, label: str = "SELECT on Contacts", tables=()):
+def pr_followup(queryid: str, url: str, label: str = "SELECT on Contacts", tables=(), rank=None):
     from datetime import UTC, datetime
 
     from mirqab.models import DECISION_PR, FOLLOWUP_IN_PROGRESS, Decision, Followup
 
     return Followup(label, queryid, "voxa", 2, datetime(2026, 11, 10, tzinfo=UTC), FOLLOWUP_IN_PROGRESS,
-                    tables=list(tables), decision=Decision(DECISION_PR, pr_url=url))
+                    tables=list(tables), current_rank=rank, decision=Decision(DECISION_PR, pr_url=url))
 
 
-def test_short_summary_is_one_line_per_top_finding_and_stays_short():
+def test_short_summary_spaces_each_top_finding_and_stays_short():
     from mirqab.report_slack import SHORT_ATTACHED_POINTER, STYLE_SHORT
 
     review = twelve_findings()
@@ -754,21 +754,35 @@ def test_short_summary_is_one_line_per_top_finding_and_stays_short():
                                          'WHERE "IsDeleted" = false'
     report = render_slack(review, STYLE_SHORT)
     text = report.summary_message(attached=True)
-    lines = text.splitlines()
-    assert len(lines) <= 12 and len(text) <= 1200
-    assert lines == [
+    assert len(text) <= 1200
+    assert text == "\n".join([
         "*Mirqab review: Voxa* · 2026-10-09 to 2026-11-24 (46 days)",
         "12 findings · 41% of database time · expected saving ~7.9% · totals since the statistics reset",
-        "1. WhatsAppMessages +3 · 6.6% · add a partial index on Contacts (WorkspaceId)",
-        "2. CallContactSuggestions, Calls · 4.4% · no change proposed",
-        "3. ConversationEvents, Conversations · 2.9% · no change proposed",
-        "4. Contacts, BlockedContacts · 2.5% · no change proposed",
-        "5. UserPresenceSessions · 2.5% · no change proposed",
-        "+7 more in the full report",
-        "Indexes: 5 unused (1.3 GB) · 33 duplicates · 2 foreign keys without an index",
-        SHORT_ATTACHED_POINTER]
+        "",
+        "*1. WhatsAppMessages +3 · 6.6%*",
+        "• *Change:* add a partial index on Contacts (WorkspaceId)",
+        "",
+        "*2. CallContactSuggestions, Calls · 4.4%*",
+        "• *Change:* none proposed",
+        "",
+        "*3. ConversationEvents, Conversations · 2.9%*",
+        "• *Change:* none proposed",
+        "",
+        "*4. Contacts, BlockedContacts · 2.5%*",
+        "• *Change:* none proposed",
+        "",
+        "*5. UserPresenceSessions · 2.5%*",
+        "• *Change:* none proposed",
+        "",
+        "_+7 more in the full report_",
+        "",
+        "*Indexes*",
+        "• 5 unused (1.3 GB) · 33 duplicates · 2 foreign keys without an index",
+        "",
+        SHORT_ATTACHED_POINTER])
     assert SHORT_ATTACHED_POINTER == "_Slides and full report in this thread. Reply here to ask about a finding._"
-    assert report.summary_message() == "\n".join(lines[:-1])
+    assert report.summary_message() == text.removesuffix(f"\n\n{SHORT_ATTACHED_POINTER}") == report.summary
+    assert not report.summary.endswith("\n") and "\n\n\n" not in text
     assert report.thread_messages() == [report.summary_message()]
     assert "*Problem:*" not in text and "in the thread" not in report.summary
 
@@ -782,8 +796,9 @@ def test_short_summary_drops_what_does_not_apply():
     review.period = Period([], review.period.start, review.period.end, first_run=False)
     text = render_slack(review, STYLE_SHORT).summary
     assert text.splitlines()[1] == "3 findings · 14% of database time"
-    assert "more in the full report" not in text and "Indexes" not in text
-    assert len(text.splitlines()) == 5
+    assert "more in the full report" not in text and "Indexes" not in text and "Other pull requests" not in text
+    assert text.split("\n\n")[-1] == "*3. ConversationEvents, Conversations · 2.9%*\n• *Change:* none proposed"
+    assert len(text.split("\n\n")) == 4
 
 
 def test_short_summary_keeps_the_stopped_and_the_empty_messages():
@@ -801,37 +816,97 @@ def test_short_summary_keeps_the_stopped_and_the_empty_messages():
         "*Indexes*\n• Nothing to report.")
 
 
-def test_a_long_change_is_cut_to_keep_the_line_short():
-    from mirqab.report_slack import SHORT_LINE, STYLE_SHORT
+def test_a_long_change_is_cut_on_its_own_bullet():
+    from mirqab.report_slack import SHORT_CHANGE, STYLE_SHORT
 
     review = voxa_review()
-    cols = ", ".join(f'"VeryLongColumnName{i}"' for i in range(12))
+    cols = ", ".join(f'"VeryLongColumnName{i}"' for i in range(20))
     review.findings[0].candidate_index = f'CREATE INDEX ix ON "WhatsAppMessages" ({cols})'
-    line = render_slack(review, STYLE_SHORT).summary.splitlines()[2]
-    assert len(line) == SHORT_LINE and line.endswith("…")
-    assert line.startswith("1. WhatsAppMessages +3 · 6.6% · add an index on WhatsAppMessages (VeryLongColumnName0")
+    lines = render_slack(review, STYLE_SHORT).summary.split("\n\n")[1].splitlines()
+    assert lines[0] == "*1. WhatsAppMessages +3 · 6.6%*"
+    change = lines[1].removeprefix("• *Change:* ")
+    assert len(change) == SHORT_CHANGE and change.endswith("…")
+    assert change.startswith("add an index on WhatsAppMessages (VeryLongColumnName0, VeryLongColumnName1")
 
 
-def test_a_recorded_pull_request_ends_its_finding_line_and_the_rest_get_one_line():
+def test_a_recorded_pull_request_is_a_bullet_of_its_finding_and_the_others_get_a_section():
     from mirqab.report_slack import STYLE_SHORT
 
     review = twelve_findings()
     review.followups = [
         pr_followup("4", "https://github.com/org/repo/pull/12", "SELECT on Contacts, BlockedContacts"),
-        pr_followup("9", "https://github.com/org/repo/pull/15", "SELECT on public.WhatsAppMessages"),
+        pr_followup("9", "https://github.com/org/repo/pull/15", "SELECT on public.WhatsAppMessages", rank=9),
         pr_followup("77", "https://git.example.com/org/repo/merge_requests/new?a=1&b=2", "GetCurrentUser"),
         pr_followup("78", "https://github.com/org/repo/pull/16/", "UPDATE on Stages", ["public.Stages"]),
         pr_followup("79", "https://github.com/org/repo/pull/17", "UPDATE on Stages"),
         pr_followup("79", "https://github.com/org/repo/pull/17", "UPDATE on Stages"),
     ]
-    lines = render_slack(review, STYLE_SHORT).summary.splitlines()
-    assert lines[5] == "4. Contacts, BlockedContacts · 2.5% · no change proposed · " \
-                       "<https://github.com/org/repo/pull/12|PR #12>"
-    assert lines[7] == "+7 more in the full report"
-    assert lines[8] == ("Pull requests: <https://github.com/org/repo/pull/15|PR #15> (WhatsAppMessages), "
-                        "<https://git.example.com/org/repo/merge_requests/new?a=1&amp;b=2|pull request> "
-                        "(GetCurrentUser), <https://github.com/org/repo/pull/16/|PR #16> (Stages) +1 more")
-    assert lines[9].startswith("Indexes: ")
+    blocks = render_slack(review, STYLE_SHORT).summary.split("\n\n")
+    assert blocks[4] == ("*4. Contacts, BlockedContacts · 2.5%*\n• *Change:* none proposed\n"
+                         "• *Pull request:* <https://github.com/org/repo/pull/12|PR #12>")
+    assert blocks[6] == "_+7 more in the full report_"
+    assert blocks[7] == "\n".join([
+        "*Other pull requests*",
+        "• <https://github.com/org/repo/pull/15|PR #15> · 9. WhatsAppMessages",
+        "• <https://git.example.com/org/repo/merge_requests/new?a=1&amp;b=2|pull request> · GetCurrentUser",
+        "• <https://github.com/org/repo/pull/16/|PR #16> · Stages",
+        "• +1 more"])
+    assert blocks[8].startswith("*Indexes*\n• ") and len(blocks) == 9
+
+
+WORST_TABLES = ["public.WhatsAppMessages", "public.ConversationEvents"]
+
+
+def worst_case_review(by: str = "index", url_length: int = 0):
+    from datetime import UTC, datetime
+
+    from mirqab.models import DECISION_PR, Attempt, Decision
+
+    review = twelve_findings()
+    cols = ", ".join(f'"VeryLongColumnName{i}"' for i in range(20))
+    for i, f in enumerate(review.findings[:5]):
+        f.candidate_index = f'CREATE INDEX ix ON "WhatsAppMessages" ({cols})'
+        f.tables = WORST_TABLES
+        f.attempts = [Attempt(by, "a <b> & c " + "y" * 290, datetime(2026, 12, 12, tzinfo=UTC))]
+        if url_length:
+            f.decision = Decision(DECISION_PR, pr_url=f"https://github.com/org/repo/pull/{i + 1}?" + "q" * url_length)
+    review.followups = [pr_followup(str(900 + i), f"https://github.com/org/a-long-repository-name/pull/{10000 + i}",
+                                    "SELECT on " + ", ".join(WORST_TABLES), rank=10 + i) for i in range(4)]
+    return review
+
+
+def test_the_worst_case_short_summary_fits_one_slack_message():
+    from mirqab.report_slack import SHORT_CHANGE, SHORT_REASON, STYLE_SHORT, SUMMARY_LIMIT
+
+    report = render_slack(worst_case_review(), STYLE_SHORT)
+    assert len(report.summary) <= SUMMARY_LIMIT
+    for text in (report.summary_message(), report.summary_message(attached=True),
+                 report.webhook_message("/reports/a-long-path/voxa.md")):
+        assert len(text) <= SLACK_LIMIT
+    assert report.thread_messages() == [report.summary]
+    blocks = report.summary.split("\n\n")
+    assert [b.split(".", 1)[0] for b in blocks[1:6]] == ["*1", "*2", "*3", "*4", "*5"]
+    for block in blocks[1:6]:
+        title, change, status = block.splitlines()
+        assert len(change.removeprefix("• *Change:* ")) == SHORT_CHANGE
+        label, reason = status.split(":* ", 1)
+        assert label == "• *Tried 2026-12-12 by index, no pull request"
+        assert reason.startswith("a &lt;b&gt; &amp; c y") and len(reason) == SHORT_REASON and reason.endswith("y…")
+    assert blocks[6] == "_+7 more in the full report_" and blocks[7].count("\n• ") == 4
+    assert blocks[7].endswith("\n• +1 more")
+
+
+def test_findings_drop_off_from_the_last_one_until_the_short_summary_fits():
+    from mirqab.report_slack import STYLE_SHORT, SUMMARY_LIMIT
+
+    report = render_slack(worst_case_review(by="x" * 32, url_length=500), STYLE_SHORT)
+    assert len(report.summary) <= SUMMARY_LIMIT and len(report.summary_message(attached=True)) <= SLACK_LIMIT
+    blocks = report.summary.split("\n\n")
+    shown = [b for b in blocks if re.match(r"\*\d+\. ", b)]
+    assert 1 <= len(shown) < 5
+    assert all(len(b.splitlines()) == 3 and b.splitlines()[2].startswith("• *Pull request:* <") for b in shown)
+    assert f"_+{12 - len(shown)} more in the full report_" in blocks
+    assert blocks[-1].startswith("*Indexes*\n• ")
 
 
 def test_the_short_style_without_files_write_posts_the_summary_and_one_note():
@@ -868,8 +943,8 @@ def test_the_short_webhook_message_names_the_report_file():
         lambda r: posted.append(json.loads(r.content)) or httpx.Response(200, text="ok")))
     report = render_slack(voxa_review(), STYLE_SHORT)
     assert hook.send_report(report, "/reports/voxa.md").messages == 1
-    assert posted[0]["text"] == report.summary + "\n_Detail in the full report: /reports/voxa.md_"
-    assert report.webhook_message(None).endswith("\n_Detail in the full report._")
+    assert posted[0]["text"] == report.summary + "\n\n_Detail in the full report: /reports/voxa.md_"
+    assert report.webhook_message(None).endswith("\n\n_Detail in the full report._")
 
 
 def test_a_rate_limited_call_carries_retry_after():

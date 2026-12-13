@@ -131,7 +131,7 @@ def post_to_slack(review: Review, config: Config, *, state_path: str | Path | No
     """Post the review to the configured Slack bot or webhook and return the number of messages sent.
 
     The bot posts the summary and uploads two files into its thread, the slides and then the full HTML report (this
-    needs the files:write scope). `[slack] style` "short" (the default) posts a line per finding; when an upload is
+    needs the files:write scope). `[slack] style` "short" (the default) posts a block per top finding; when an upload is
     refused one thread reply says why. "full" posts a block per finding and, when an upload is refused, the details as
     thread replies. A webhook posts one message, which names `review.delivery.report_path` when it is set.
     `review.delivery.attached` lists the attached file names, `review.delivery.not_attached` says why they were not

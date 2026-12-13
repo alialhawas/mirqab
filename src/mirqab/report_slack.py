@@ -42,7 +42,9 @@ from mirqab.report_markdown import (
     LLM_LABEL,
     MEASURED_TITLE,
     REVERT_TEXT,
+    STATUS_DECLINED,
     STATUS_PR,
+    attempt_label,
     candidate_note,
     compared_pair,
     evidence,
@@ -98,10 +100,11 @@ MORE_IN_THREAD = " more in the thread."
 DETAILS_BELOW = " Details below."
 STYLE_SHORT, STYLE_FULL = "short", "full"
 SHORT_FINDINGS = 5
-SHORT_LINE = 140
+SHORT_SUBJECT = 100
+SHORT_CHANGE = 200
 SHORT_PR_LIMIT = 3
-SHORT_REASON = 90
-NO_CHANGE_SHORT = "no change proposed"
+SHORT_REASON = 220
+NO_CHANGE_SHORT = "none proposed"
 
 
 def esc(text: str) -> str:
@@ -141,7 +144,7 @@ def _retarget(text: str, where: str, details: str) -> str:
 @dataclass
 class SlackReport:
     """`style` "full": the summary has a block per finding, and the details go into the thread when the files cannot
-    be attached. "short": a line per finding, and the details stay in the full report."""
+    be attached. "short": a few lines per top finding, and the details stay in the full report."""
     summary: str
     details: list[str] = field(default_factory=list)
     style: str = STYLE_FULL
@@ -153,7 +156,7 @@ class SlackReport:
     def summary_message(self, attached: bool = False) -> str:
         """The first message. `attached`: the slides and the full report go into the thread as files, not as replies."""
         if self.short:
-            return f"{self.summary}\n{SHORT_ATTACHED_POINTER}" if attached else self.summary
+            return f"{self.summary}\n\n{SHORT_ATTACHED_POINTER}" if attached else self.summary
         if attached:
             return _retarget(self.summary, "in the full report", DETAILS_IN_REPORT) + "\n" + ATTACHED_POINTER
         return f"{self.summary}\n{THREAD_POINTER}" if self.details else self.summary
@@ -171,7 +174,7 @@ class SlackReport:
         if self.short:
             pointer = f"_Detail in the full report: {esc(report_path)}_" if report_path else \
                 "_Detail in the full report._"
-            return truncate(self.summary, SLACK_LIMIT - len(pointer) - 1) + "\n" + pointer
+            return truncate(self.summary, SLACK_LIMIT - len(pointer) - 2) + "\n\n" + pointer
         footer = f"\n\n_Full report: {esc(report_path)}_" if report_path else ""
         summary = _retarget(self.summary, "below", DETAILS_BELOW)
         if not self.details:
@@ -777,25 +780,27 @@ def _cut(text: str, limit: int) -> str:
 
 
 def short_status(f: Finding, review: Review | None = None) -> str:
-    """What was recorded about the finding in a few words: its pull request link, why it was declined, or the newest
+    """What was recorded about the finding as one bullet: its pull request link, why it was declined, or the newest
     automatic attempt. Empty when nothing was recorded."""
     d = recorded_decision(f, review)
     if d is not None:
         if d.kind == DECISION_DECLINED:
-            return f"declined: {_cut(esc(d.reason), SHORT_REASON)}"
-        return pr_link(d.pr_url) if d.pr_url else ""
+            return f"• *{STATUS_DECLINED}:* {_cut(esc(d.reason), SHORT_REASON)}"
+        return f"• *{STATUS_PR}:* {pr_link(d.pr_url)}" if d.pr_url else ""
     if not f.attempts:
         return ""
     a = f.attempts[-1]
-    when = f" {fmt.day(a.attempted_at)}" if a.attempted_at else ""
-    return f"tried{when}, no pull request: {_cut(esc(a.reason), SHORT_REASON)}"
+    reason = a.reason.removeprefix(f"{a.by}: ")
+    return f"• *{esc(attempt_label(a))}:* {_cut(esc(reason), SHORT_REASON)}"
 
 
-def finding_line(f: Finding, review: Review | None = None) -> str:
-    line = _cut(f"{f.rank}. {esc(subject(f))} · {fmt.pct(f.share_pct)} · {short_change(f)}", SHORT_LINE)
+def finding_block(f: Finding, review: Review | None = None) -> str:
+    """The finding in the short summary: its rank, subject and share in bold, then its change and what was recorded."""
+    lines = [bold(f"{f.rank}. {_cut(esc(subject(f)), SHORT_SUBJECT)} · {fmt.pct(f.share_pct)}"),
+             f"• *Change:* {_cut(short_change(f), SHORT_CHANGE)}"]
     if status := short_status(f, review):
-        line += f" · {status}"
-    return line
+        lines.append(status)
+    return "\n".join(lines)
 
 
 def overview_line(review: Review) -> str:
@@ -811,7 +816,7 @@ def overview_line(review: Review) -> str:
     return " · ".join(parts)
 
 
-def index_line(review: Review) -> str:
+def index_section(review: Review) -> str:
     h = review.hygiene
     parts = []
     if h.unused:
@@ -822,29 +827,40 @@ def index_line(review: Review) -> str:
         parts.append(f"{len(h.invalid)} invalid")
     if h.fk_missing:
         parts.append(fmt.plural(len(h.fk_missing), "foreign key without an index", "foreign keys without an index"))
-    return "Indexes: " + " · ".join(parts) if parts else ""
+    return "*Indexes*\n• " + " · ".join(parts) if parts else ""
 
 
-def pull_request_line(prs: list[PullRequest]) -> str:
-    items = [f"{pr_link(p.url)} ({esc(p.subject)})" for p in prs[:SHORT_PR_LIMIT]]
-    more = f" +{len(prs) - SHORT_PR_LIMIT} more" if len(prs) > SHORT_PR_LIMIT else ""
-    return "Pull requests: " + ", ".join(items) + more
+def pull_request_section(prs: list[PullRequest]) -> str:
+    lines = ["*Other pull requests*"]
+    for p in prs[:SHORT_PR_LIMIT]:
+        name = f"{p.rank}. {esc(p.subject)}" if p.rank else esc(p.subject)
+        lines.append(f"• {pr_link(p.url)} · {name}")
+    if len(prs) > SHORT_PR_LIMIT:
+        lines.append(f"• +{len(prs) - SHORT_PR_LIMIT} more")
+    return "\n".join(lines)
+
+
+def _short_text(review: Review, shown: list[Finding]) -> str:
+    blocks = ["\n".join([header_line(review), overview_line(review)]), *(finding_block(f, review) for f in shown)]
+    if rest := len(review.findings) - len(shown):
+        blocks.append(f"_+{rest} more in the full report_")
+    on_blocks = {f.statement.queryid for f in shown}
+    if others := [p for p in pull_requests(review) if p.queryid not in on_blocks]:
+        blocks.append(pull_request_section(others))
+    if indexes := index_section(review):
+        blocks.append(indexes)
+    return "\n\n".join(blocks)
 
 
 def render_short_summary(review: Review) -> str:
-    """The short first Slack message: a line per top finding, recorded pull requests and the index counts."""
+    """The short first Slack message: a block per top finding, the other recorded pull requests and the index counts.
+    Findings drop off from the last one up until the message fits one Slack message."""
     if not review.findings:
         return _retarget(render_summary(review), "in the full report", DETAILS_IN_REPORT)
     shown = review.findings[:SHORT_FINDINGS]
-    lines = [header_line(review), overview_line(review), *(finding_line(f, review) for f in shown)]
-    if rest := len(review.findings) - len(shown):
-        lines.append(f"+{rest} more in the full report")
-    on_lines = {f.statement.queryid for f in shown}
-    if others := [p for p in pull_requests(review) if p.queryid not in on_lines]:
-        lines.append(pull_request_line(others))
-    if indexes := index_line(review):
-        lines.append(indexes)
-    return "\n".join(lines)
+    while len(shown) > 1 and len(_short_text(review, shown)) > SUMMARY_LIMIT:
+        shown = shown[:-1]
+    return _short_text(review, shown)
 
 
 def render_slack(review: Review, style: str = STYLE_FULL) -> SlackReport:

@@ -32,7 +32,7 @@ from mirqab.report_html import render_html
 from mirqab.report_markdown import render_markdown
 from mirqab.report_slack import (
     STYLE_SHORT,
-    finding_line,
+    finding_block,
     pull_requests,
     render_finding,
     render_slack,
@@ -171,39 +171,53 @@ def test_the_llm_evidence_has_them(recorded):
 # --- short Slack summary ----------------------------------------------------------------------------------------
 
 
-def test_each_short_line_ends_with_what_was_recorded(recorded):
+def test_each_short_block_ends_with_what_was_recorded(recorded):
     found = by_queryid(recorded)
-    assert finding_line(found["103"], recorded) == (
-        f"2. orders · 20% · add a partial index on orders (customer_id) · <{ORDERS_PR}|PR #42>")
-    assert finding_line(found["106"], recorded) == (
-        "3. GetCurrentUser · 8.4% · reduce the number of calls: cache the result, poll less often, or batch · "
-        "declined: cached in app instead")
-    assert finding_line(found["105"], recorded) == (
-        "5. events · 7.0% · an index that matches the WHERE columns followed by the ORDER BY columns lets it stop "
-        f"early · tried 2026-11-21, no pull request: {INCLUDE}")
-    assert finding_line(found["101"], recorded) == (
-        "1. CheckoutSessions · 46% · add a partial index on CheckoutSessions (ConnectionId)")
-    summary = render_slack(recorded, STYLE_SHORT).summary
+    assert finding_block(found["103"], recorded) == (
+        "*2. orders · 20%*\n• *Change:* add a partial index on orders (customer_id)\n"
+        f"• *Pull request:* <{ORDERS_PR}|PR #42>")
+    assert finding_block(found["106"], recorded) == (
+        "*3. GetCurrentUser · 8.4%*\n"
+        "• *Change:* reduce the number of calls: cache the result, poll less often, or batch\n"
+        "• *Declined:* cached in app instead")
+    assert finding_block(found["105"], recorded) == (
+        "*5. events · 7.0%*\n• *Change:* an index that matches the WHERE columns followed by the ORDER BY columns "
+        f"lets it stop early\n• *Tried 2026-11-21 by index, no pull request:* {INCLUDE}")
+    assert finding_block(found["101"], recorded) == (
+        "*1. CheckoutSessions · 46%*\n• *Change:* add a partial index on CheckoutSessions (ConnectionId)")
+    blocks = render_slack(recorded, STYLE_SHORT).summary.split("\n\n")
     for f in recorded.findings[:5]:
-        assert finding_line(f, recorded) in summary.splitlines()
+        assert finding_block(f, recorded) in blocks
 
 
 def test_a_long_reason_is_cut_and_escaped_and_a_link_never_is(recorded):
+    from mirqab.report_slack import SHORT_REASON
+
     f = by_queryid(recorded)["105"]
     f.attempts = [Attempt("index", "a <b> & c " + "x" * 300, TRIED_AT)]
-    line = finding_line(f, recorded)
-    status = line.split(" · tried 2026-11-21, no pull request: ", 1)[1]
-    assert status.startswith("a &lt;b&gt; &amp; c x") and status.endswith("…") and len(status) <= 90
+    status = finding_block(f, recorded).splitlines()[2]
+    reason = status.removeprefix("• *Tried 2026-11-21 by index, no pull request:* ")
+    assert reason.startswith("a &lt;b&gt; &amp; c x") and reason.endswith("…") and len(reason) <= SHORT_REASON
     url = "https://github.com/example/shop/pull/12345?" + "q" * 200
     f.decision = Decision(DECISION_PR, pr_url=url)
-    assert finding_line(f, recorded).endswith(f"early · <{url}|PR #12345>")
+    assert finding_block(f, recorded).endswith(f"early\n• *Pull request:* <{url}|PR #12345>")
 
 
-def test_the_short_line_falls_back_to_the_followups_decision():
+def test_an_attempt_reason_drops_the_name_of_the_service_that_tried_it(recorded):
+    f = by_queryid(recorded)["105"]
+    f.attempts = [Attempt("index", "index: staging trial: not used", TRIED_AT)]
+    assert finding_block(f, recorded).endswith(
+        "\n• *Tried 2026-11-21 by index, no pull request:* staging trial: not used")
+    f.attempts = [Attempt("rewrite", "index: staging trial: not used", None)]
+    assert finding_block(f, recorded).endswith(
+        "\n• *Tried by rewrite, no pull request:* index: staging trial: not used")
+
+
+def test_the_short_block_falls_back_to_the_followups_decision():
     review = build_review(demo_source(), CFG, StateStore(":memory:"))
     review.followups = [Followup("SELECT on orders", "103", "", 5, NOW - timedelta(days=15), FOLLOWUP_IN_PROGRESS,
                                  tables=["orders"], decision=Decision(DECISION_PR, pr_url=ORDERS_PR))]
-    assert finding_line(by_queryid(review)["103"], review).endswith(f" · <{ORDERS_PR}|PR #42>")
+    assert finding_block(by_queryid(review)["103"], review).endswith(f"\n• *Pull request:* <{ORDERS_PR}|PR #42>")
 
 
 def test_pull_requests_join_findings_and_followups_without_repeats(recorded):
@@ -218,8 +232,8 @@ def test_pull_requests_join_findings_and_followups_without_repeats(recorded):
         ("103", ORDERS_PR, "orders", 2), ("102", "https://github.com/example/shop/pull/9", "Stages", 7),
         ("900", "https://github.com/example/shop/pull/7", "invoices", None)]
     summary = render_slack(recorded, STYLE_SHORT).summary
-    assert ("Pull requests: <https://github.com/example/shop/pull/9|PR #9> (Stages), "
-            "<https://github.com/example/shop/pull/7|PR #7> (invoices)") in summary.splitlines()
+    assert ("*Other pull requests*\n• <https://github.com/example/shop/pull/9|PR #9> · 7. Stages\n"
+            "• <https://github.com/example/shop/pull/7|PR #7> · invoices") in summary.split("\n\n")
 
 
 # --- the other renderers ----------------------------------------------------------------------------------------
@@ -345,15 +359,15 @@ def test_attempt_at_is_stored_in_utc(state, value):
     assert StateStore(state).attempts(SOURCE_KEY)["104"][0].attempted_at == AT
 
 
-def test_attempt_at_shows_in_the_review_json_and_the_short_line(state):
+def test_attempt_at_shows_in_the_review_json_and_the_short_block(state):
     assert attempt(state, "104", "--by", "index", "--reason", INCLUDE, "--at", "2026-12-01T08:15:00Z").exit_code == 0
     review = build_review(demo_source(), CFG, StateStore(state))
     doc = export.review_to_dict(review)
     assert {f["queryid"]: f for f in doc["findings"]}["104"]["attempts"] == [
         {"by": "index", "reason": INCLUDE, "attempted_at": "2026-12-01T08:15:00Z"}]
-    line = finding_line(by_queryid(review)["104"], review)
-    assert line.endswith(f" · tried 2026-12-01, no pull request: {INCLUDE}")
-    assert line in render_slack(review, STYLE_SHORT).summary.splitlines()
+    block = finding_block(by_queryid(review)["104"], review)
+    assert block.endswith(f"\n• *Tried 2026-12-01 by index, no pull request:* {INCLUDE}")
+    assert block in render_slack(review, STYLE_SHORT).summary.split("\n\n")
 
 
 def test_attempt_at_a_few_minutes_ahead_is_accepted(state):

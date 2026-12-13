@@ -25,14 +25,29 @@ The Slack summary. With a bot token, two HTML files follow in the thread: the sl
 Set `[slack] style = "full"` for the longer summary with each finding's problem, change and tests.
 
 > **Mirqab review: shop** · 2026-11-08 to 2026-11-22 (14 days)\
-> 7 findings · 98% of database time · up to 23% from changes Mirqab cannot test · totals since the statistics reset\
-> 1\. CheckoutSessions · 46% · add a partial index on CheckoutSessions (ConnectionId)\
-> 2\. orders · 20% · add a partial index on orders (customer_id) · [PR #42](https://github.com/example/shop/pull/42)\
-> 3\. GetCurrentUser · 8.4% · reduce the number of calls: cache the result, poll less often, or batch\
-> 4\. route=/api/orders controller=orders action=index · 7.5% · rewrite the query (one join or one subquery); no index needed\
-> 5\. events · 7.0% · an index that matches the WHERE columns followed by the ORDER BY columns lets it stop early\
-> +2 more in the full report\
-> Indexes: 2 unused (350.0 MB) · 1 duplicate · 1 invalid · 1 foreign key without an index\
+> 7 findings · 98% of database time · up to 23% from changes Mirqab cannot test · totals since the statistics reset
+>
+> **1\. CheckoutSessions · 46%**\
+> • **Change:** add a partial index on CheckoutSessions (ConnectionId)
+>
+> **2\. orders · 20%**\
+> • **Change:** add a partial index on orders (customer_id)\
+> • **Pull request:** [PR #42](https://github.com/example/shop/pull/42)
+>
+> **3\. GetCurrentUser · 8.4%**\
+> • **Change:** reduce the number of calls: cache the result, poll less often, or batch
+>
+> **4\. route=/api/orders controller=orders action=index · 7.5%**\
+> • **Change:** rewrite the query (one join or one subquery); no index needed
+>
+> **5\. events · 7.0%**\
+> • **Change:** an index that matches the WHERE columns followed by the ORDER BY columns lets it stop early
+>
+> _+2 more in the full report_
+>
+> **Indexes**\
+> • 2 unused (350.0 MB) · 1 duplicate · 1 invalid · 1 foreign key without an index
+>
 > _Slides and full report in this thread. Reply here to ask about a finding._
 
 The slides are a [Slideify](https://github.com/alialhawas/mirqab/blob/dev/docs/setup.md#the-slides) deck: where the

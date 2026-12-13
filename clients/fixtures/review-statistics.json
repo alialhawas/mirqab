@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "mirqab_version": "0.8.1",
+  "mirqab_version": "0.8.2",
   "database": "shop",
   "source": "fake://demo",
   "server_version": "17.2",

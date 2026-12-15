@@ -252,7 +252,18 @@ style = "short"
 
 ### The short summary
 
-One message, with a blank line between its parts:
+The default short style sends a Block Kit message through the bot or webhook. Mirqab picks the layout
+each time it runs.
+
+- On days with findings, the headline highlights the top query. Up to three findings show a next step,
+  the share of database time and a link when a pull request is recorded. A recorded link alone only
+  means the change is being tracked. Estimated savings remain labelled as estimates.
+- Index warnings, flagged vacuum checks, open findings and regressions get attention even when no
+  new query meets the thresholds. Up to three follow-ups show results, with problems first.
+- A quiet day gets a short recap. Stopped reviews keep the error message.
+
+Slack notifications and text-only clients use the existing text summary below. If Slack rejects the
+bot's blocks with `invalid_blocks`, Mirqab retries the message once as text.
 
 ```
 *Mirqab review: Shop* · 2026-01-01 to 2026-01-15 (14 days)

@@ -462,6 +462,17 @@ def _emit(review: Review, cfg: Config) -> None:
 def _print_dry_run(review: Review, cfg: Config, path: Path, say) -> None:
     report = api.render_slack(review, cfg.slack_style)
     say(f"----- Slack style: {cfg.slack_style} ([slack] style is \"short\" or \"full\") -----")
+    if report.blocks:
+        preview = report.webhook_blocks(str(path)) if cfg.slack_method == "webhook" else report.attached_blocks()
+        say("----- Slack Block Kit preview -----")
+        for block in preview:
+            if block["type"] == "divider":
+                say("-----")
+            elif block["type"] == "context":
+                say(" ".join(item["text"] for item in block["elements"]))
+            else:
+                say(block["text"]["text"])
+        say("----- Notification text and delivery details -----")
     if cfg.slack_method == "webhook":
         text = report.webhook_message(str(path))
         what = "summary" if report.short else "summary, then detail"

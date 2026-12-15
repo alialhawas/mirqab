@@ -21,7 +21,9 @@ With `none`, nothing leaves your network except the Slack message and the two fi
 
 ## Example
 
-The Slack summary. With a bot token, two HTML files follow in the thread: the slides, then the full report.
+The default Slack digest highlights the busiest finding and gives a next step for each of the top three.
+Quiet days get a quick summary. With a bot token, the slides and full HTML report follow in the thread.
+The example below shows the text fallback used for notifications.
 Set `[slack] style = "full"` for the longer summary with each finding's problem, change and tests.
 
 > **Mirqab review: shop** · 2026-11-08 to 2026-11-22 (14 days)\

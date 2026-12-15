@@ -944,6 +944,8 @@ def test_the_short_webhook_message_names_the_report_file():
     report = render_slack(voxa_review(), STYLE_SHORT)
     assert hook.send_report(report, "/reports/voxa.md").messages == 1
     assert posted[0]["text"] == report.summary + "\n\n_Detail in the full report: /reports/voxa.md_"
+    assert posted[0]["blocks"] == report.webhook_blocks("/reports/voxa.md")
+    assert "/reports/voxa.md" in posted[0]["blocks"][-1]["elements"][0]["text"]
     assert report.webhook_message(None).endswith("\n\n_Detail in the full report._")
 
 
@@ -970,3 +972,133 @@ def test_slack_style_setting(tmp_path):
     cfg.slack_style = "full"
     save_config(cfg, path)
     assert 'style = "full"' in path.read_text() and load_config(path, env={}).slack_style == "full"
+
+
+def digest(review):
+    from mirqab.api import render_slack
+
+    blocks = render_slack(review).blocks
+    return "\n".join(b["elements"][0]["text"] if b["type"] == "context" else b["text"]["text"]
+                     for b in blocks if b["type"] != "divider")
+
+
+def test_digest_highlights_volume_then_actions_without_assuming_rollout():
+    from mirqab.models import DECISION_PR, TRIAL_NOT_USED, Decision, TrialResult
+
+    review = twelve_findings()
+    first, second, third = review.findings[:3]
+    first.caller = "Contacts"
+    first.statement.calls = 200_000
+    first.statement.days = 2
+    first.statement.total_exec_time = 2_400_000
+    first.decision = Decision(DECISION_PR, pr_url="https://github.com/demo/app/pull/23")
+    second.trial = TrialResult(TRIAL_NOT_USED)
+    third.candidate_index = "CREATE INDEX ix ON events (id)"
+    text = digest(review)
+    assert text.startswith("☕ Contacts called. Again.")
+    assert "100,000 calls/day" in text and "12.00 ms" in text and "20 min/day" in text
+    assert "expected saving ~7.9%" in text and "+9 more findings" in text
+    assert "Watch" in text and "<https://github.com/demo/app/pull/23|PR #23>" in text
+    assert "Hold" in text and "staging test" in text and "Test" in text
+    assert "merged" not in text and "Improved" not in text
+    first.statement.days = 0.5
+    text = digest(review)
+    assert "200,000 calls in 12 hours" in text and "40 min*" in text and "min/day" not in text
+
+
+def test_digest_quiet_only_without_findings_or_maintenance_flags():
+    from fakes import table_row
+
+    from mirqab.models import Hygiene, TableInfo, VacuumStatus
+    from mirqab.report_slack import STYLE_SHORT
+
+    review = voxa_review(findings=[], hygiene=Hygiene(), notes=[], inactive=[])
+    vacuum = VacuumStatus(TableInfo(**table_row(1, "orders", 1000)), False, "")
+    review.hygiene.vacuum.append(vacuum)
+    assert "Mirqab in 10 seconds" in digest(review) and "Quiet day" in digest(review)
+    vacuum.flagged = True
+    assert "1 table flagged" in digest(review) and "Quiet day" not in digest(review)
+    vacuum.flagged = False
+    review.hygiene.invalid.append(_index(1, "ix"))
+    assert "1 invalid" in digest(review) and "Quiet day" not in digest(review)
+    assert not render_slack(review).blocks
+    review.stopped = "Missing data"
+    report = render_slack(review, STYLE_SHORT)
+    assert not report.blocks and "Missing data" in report.summary
+
+
+def test_digest_ranks_regressions_above_improvements_even_without_new_queries():
+    from dataclasses import replace
+
+    from mirqab.models import FOLLOWUP_APPLIED, RESULT_IMPROVED, RESULT_WORSE, Hygiene, PerCall
+
+    review = voxa_review(findings=[], hygiene=Hygiene(), notes=[], inactive=[])
+    fu = pr_followup("1", "https://example.org/pull/42")
+    improved = replace(fu, status=FOLLOWUP_APPLIED, result=RESULT_IMPROVED,
+                       before=PerCall(80, 3200), after=PerCall(20, 1100))
+    review.followups = [improved]
+    text = digest(review)
+    assert "Quiet day" in text and "Improved" in text and "80 ms → 20 ms" in text and "PR #42" in text
+    review.followups = [improved] * 3 + [replace(improved, result=RESULT_WORSE, label="Search",
+                                                before=improved.after, after=improved.before)]
+    text = digest(review)
+    assert "Quiet day" not in text and text.index("Search") < text.index("Improved")
+    assert "1,100 → 3,200 blocks" in text and "+1 more follow-up " in text
+    review.followups = [replace(improved, writes_slower=True)]
+    assert "Quiet day" not in digest(review) and "Writes slowed down" in digest(review)
+
+
+def test_digest_blocks_are_bounded_and_escape_slack_mentions():
+    from mirqab.api import render_slack
+
+    review = worst_case_review(url_length=3200)
+    review.database = "<!channel> & " * 300
+    review.findings[0].caller = "X" * 1000
+    blocks = render_slack(review).attached_blocks()
+    assert len(blocks) <= 50 and len(blocks[0]["text"]["text"]) <= 150
+    assert "&lt;!channel&gt; &amp;" in blocks[1]["elements"][0]["text"]
+    for b in blocks[1:]:
+        if b["type"] != "divider":
+            content = b["elements"][0] if b["type"] == "context" else b["text"]
+            assert content["verbatim"] and 0 < len(content["text"]) <= 3000
+
+
+def test_bot_sends_blocks_with_the_right_attachment_pointer():
+    from fakes import FakeSlack
+
+    from mirqab.api import render_slack
+
+    report = render_slack(voxa_review())
+    slack = FakeSlack()
+    bot = BotTransport(TOKEN, "C0123ABCD", transport=slack.transport)
+    bot.send_report(report, attachments())
+    bot.send_report(report)
+    attached, plain = slack.messages
+    assert attached["blocks"] == report.attached_blocks()
+    assert "in the thread" in attached["blocks"][-1]["elements"][0]["text"]
+    assert plain["blocks"] == report.blocks and "in the thread" not in json.dumps(plain["blocks"])
+    assert attached["text"] == report.summary_message(attached=True)
+
+
+@pytest.mark.parametrize("error", ["invalid_blocks", "ratelimited"])
+def test_only_rejected_blocks_get_one_text_retry(error):
+    from mirqab.api import render_slack
+
+    posted = []
+
+    def handler(request):
+        posted.append(json.loads(request.content))
+        if len(posted) == 1:
+            return httpx.Response(200, json={"ok": False, "error": error})
+        return httpx.Response(200, json={"ok": True, "ts": "1.2"})
+
+    bot = BotTransport(TOKEN, "C123", transport=httpx.MockTransport(handler))
+    report = render_slack(voxa_review())
+    if error == "ratelimited":
+        with pytest.raises(SlackError):
+            bot.send_report(report)
+        assert len(posted) == 1
+    else:
+        assert bot.send_report(report).ts == "1.2"
+        assert len(posted) == 2 and posted[0].pop("blocks") == report.blocks
+        assert posted[0] == posted[1]

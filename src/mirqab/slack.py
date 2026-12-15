@@ -140,12 +140,20 @@ class BotTransport:
             raise SlackError(f"the report download returned HTTP {response.status_code}")
         return response.content
 
-    def _post(self, text: str, thread_ts: str | None = None) -> dict:
+    def _post(self, text: str, thread_ts: str | None = None, *, blocks: list[dict] | None = None) -> dict:
         payload = {"channel": self.channel, "text": text, "mrkdwn": True, "unfurl_links": False,
                    "unfurl_media": False}
         if thread_ts:
             payload["thread_ts"] = thread_ts
-        return self._call("chat.postMessage", "message", json=payload)
+        if blocks:
+            payload["blocks"] = blocks
+        try:
+            return self._call("chat.postMessage", "message", json=payload)
+        except SlackError as exc:
+            if not blocks or exc.code != "invalid_blocks":
+                raise
+            del payload["blocks"]
+            return self._call("chat.postMessage", "message", json=payload)
 
     def post(self, text: str, thread_ts: str | None = None) -> str:
         return self._post(text, thread_ts).get("ts", "")
@@ -187,13 +195,13 @@ class BotTransport:
             messages = report.thread_messages()
             if report.short and note:
                 messages.append(f"_{note}_")
-            first = self._post(messages[0])
+            first = self._post(messages[0], blocks=report.blocks)
             ts, channel_id = first.get("ts", ""), first.get("channel") or self.channel
             for text in messages[1:]:
                 self.post(text, thread_ts=ts)
             return SendResult(len(messages), note=note, channel_id=channel_id, ts=ts)
         parts = split_message(report.summary_message(attached=True))
-        first = self._post(parts[0])
+        first = self._post(parts[0], blocks=report.attached_blocks())
         ts, channel_id = first.get("ts", ""), first.get("channel") or self.channel
         for text in parts[1:]:
             self.post(text, thread_ts=ts)
@@ -225,18 +233,21 @@ class WebhookTransport:
         self.url = url
         self._client = httpx.Client(timeout=30, transport=transport)
 
-    def post(self, text: str) -> None:
+    def post(self, text: str, *, blocks: list[dict] | None = None) -> None:
         if len(text) > SLACK_LIMIT:
             raise SlackError("message longer than the Slack limit")
+        payload = {"text": text, "mrkdwn": True}
+        if blocks:
+            payload["blocks"] = blocks
         try:
-            response = self._client.post(self.url, json={"text": text, "mrkdwn": True})
+            response = self._client.post(self.url, json=payload)
         except httpx.HTTPError as exc:
             raise SlackError(f"could not reach the Slack webhook: {type(exc).__name__}") from None
         if response.status_code != 200:
             raise SlackError(f"Slack webhook returned HTTP {response.status_code}: {response.text[:100]}")
 
     def send_report(self, report: SlackReport, report_path: str | None = None) -> SendResult:
-        self.post(report.webhook_message(report_path))
+        self.post(report.webhook_message(report_path), blocks=report.webhook_blocks(report_path))
         return SendResult(1, note=WEBHOOK_NOT_ATTACHED)
 
     def close(self) -> None:

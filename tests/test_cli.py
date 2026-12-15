@@ -32,6 +32,9 @@ def test_run_dry_run_end_to_end(env):
                                           str(tmp / "state.db"), "--output", str(out)])
     assert result.exit_code == 0, result.output
     assert '----- Slack style: short ([slack] style is "short" or "full") -----' in result.output
+    preview, fallback = result.output.split("----- Notification text and delivery details -----")
+    assert "Slack Block Kit preview" in preview and "CheckoutSessions" in preview
+    assert "Slides and full report in the thread." in preview and "*Mirqab review: shop*" in fallback
     assert "Slack message 1 of" in result.output and "(summary, " in result.output
     assert "(thread reply 1, detail, " not in result.output and "*What is wrong*" not in result.output
     assert "*Mirqab review: shop* · 2026-11-08 to 2026-11-22 (14 days)\n" in result.output
@@ -75,6 +78,7 @@ def test_short_webhook_dry_run_is_the_summary_and_the_report_path(env):
     result = CliRunner().invoke(cli.app, ["run", "--dry-run", "--config", str(config), "--state",
                                           str(tmp / "state.db"), "--output", str(out)])
     assert result.exit_code == 0, result.output
+    assert "Slack Block Kit preview" in result.output and f"Full report · {out}" in result.output
     assert "Slack message 1 of 1 (webhook: summary, " in result.output
     assert f"\n_Detail in the full report: {out}_\n" in result.output
     assert "*Report details*" not in result.output and "in the thread" not in result.output

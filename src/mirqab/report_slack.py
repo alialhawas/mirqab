@@ -17,6 +17,8 @@ from mirqab.models import (
     HYPO_NOT_RUN,
     HYPO_WOULD_NOT_USE,
     HYPO_WOULD_USE,
+    RESULT_IMPROVED,
+    RESULT_MIXED,
     RESULT_WORSE,
     RUN_MEASURED,
     STATS_CONFIRMED,
@@ -100,6 +102,7 @@ MORE_IN_THREAD = " more in the thread."
 DETAILS_BELOW = " Details below."
 STYLE_SHORT, STYLE_FULL = "short", "full"
 SHORT_FINDINGS = 5
+DIGEST_FINDINGS = 3
 SHORT_SUBJECT = 100
 SHORT_CHANGE = 200
 SHORT_PR_LIMIT = 3
@@ -148,6 +151,7 @@ class SlackReport:
     summary: str
     details: list[str] = field(default_factory=list)
     style: str = STYLE_FULL
+    blocks: list[dict] = field(default_factory=list)
 
     @property
     def short(self) -> bool:
@@ -160,6 +164,17 @@ class SlackReport:
         if attached:
             return _retarget(self.summary, "in the full report", DETAILS_IN_REPORT) + "\n" + ATTACHED_POINTER
         return f"{self.summary}\n{THREAD_POINTER}" if self.details else self.summary
+
+    def attached_blocks(self) -> list[dict]:
+        if not self.blocks:
+            return []
+        footer = "Slides and full report in the thread."
+        return [*self.blocks, _section(footer, context=True)]
+
+    def webhook_blocks(self, report_path: str | None) -> list[dict]:
+        if not self.blocks or not report_path:
+            return self.blocks
+        return [*self.blocks, _section(f"Full report · {_cut(esc(report_path), 500)}", context=True)]
 
     def detail_messages(self) -> list[str]:
         return [part for detail in self.details for part in split_message(detail)]
@@ -863,12 +878,146 @@ def render_short_summary(review: Review) -> str:
     return _short_text(review, shown)
 
 
+def _section(text: str, *, context: bool = False) -> dict:
+    content = {"type": "mrkdwn", "text": text, "verbatim": True}
+    if context:
+        return {"type": "context", "elements": [content]}
+    return {"type": "section", "text": content}
+
+
+def _digest_link(url: str) -> str:
+    link = pr_link(url)
+    return link if len(link) <= 500 else "PR in the full report"
+
+
+def _action(f: Finding, review: Review) -> tuple[str, str]:
+    decision = recorded_decision(f, review)
+    if _is_pr(decision):
+        return "👀 Watch", f"{_digest_link(decision.pr_url)} · Compare calls and latency after rollout."
+    if decision and decision.kind == DECISION_DECLINED:
+        return "⏸️ Declined", _cut(esc(decision.reason), SHORT_REASON)
+    if f.measured and f.measured.candidate_supported is False:
+        return "⏸️ Hold", "The measured plan doesn’t support this index."
+    if f.hypothetical and f.hypothetical.status == HYPO_WOULD_NOT_USE:
+        return "⏸️ Hold", "The planner would skip this index."
+    if f.trial and f.trial.status in (TRIAL_NOT_USED, TRIAL_SMALL_GAIN):
+        return "⏸️ Hold", "The staging test didn’t show a clear benefit. Check the plan on representative data."
+    if f.trial and f.trial.status == TRIAL_ALREADY_PRESENT:
+        return "🔎 Verify", "Staging already has this index. Check coverage before adding another."
+    if f.attempts:
+        attempt = f.attempts[-1]
+        reason = attempt.reason.removeprefix(f"{attempt.by}: ")
+        return "⏸️ Hold", _cut(esc(reason), SHORT_REASON) or "Check the previous attempt in the report."
+    change = short_change(f)
+    if change == NO_CHANGE_SHORT:
+        return "🔎 Investigate", "Check lock waits." if f.diagnosis == "lock_wait" else "Review the query plan."
+    return "🧪 Test", _cut(capital(change), SHORT_CHANGE)
+
+
+def _needs_attention(fu: Followup) -> bool:
+    return (fu.revert_suggested or fu.writes_slower or fu.result in (RESULT_WORSE, RESULT_MIXED)
+            or fu.status == FOLLOWUP_OPEN)
+
+
+def _followup_line(fu: Followup) -> str:
+    name = _cut(esc(label_subject(fu.label, fu.tables)), SHORT_SUBJECT)
+    label = "📉 Improved" if fu.result == RESULT_IMPROVED else "👀 Watch"
+    if _needs_attention(fu):
+        label = "🚨 Review"
+    if fu.before and fu.after and fu.result in (RESULT_IMPROVED, RESULT_WORSE, RESULT_MIXED):
+        a, b = fu.before, fu.after
+        detail = (f"{fmt.ms(a.mean_ms)} → {fmt.ms(b.mean_ms)} per call · "
+                  f"{fmt.num(a.blocks_per_call)} → {fmt.num(b.blocks_per_call)} blocks per call")
+        if fu.writes_slower:
+            detail += " · Writes slowed down."
+        if fu.revert_suggested:
+            detail += " · Review the rollback recommendation."
+    else:
+        detail = _cut(esc(followup_sentence(fu, short=True)), SHORT_REASON)
+    return f"*{label}* · {name}\n{detail}"
+
+
+def _headline(top: list[Finding], attention: bool, maintenance: bool) -> str:
+    if top:
+        name = " ".join(subject(top[0]).split())[:SHORT_SUBJECT]
+        if top[0].statement.mean_ms >= 1000:
+            return f"🐢 {name} took the scenic route."
+        return f"☕ {name} called. Again."
+    if attention:
+        return "🔎 A follow-up needs another look"
+    if maintenance:
+        return "🧹 The queries are quiet. Housekeeping isn’t."
+    return "⚡ Mirqab in 10 seconds"
+
+
+def _lead(finding: Finding) -> str:
+    stmt = finding.statement
+    minutes = stmt.total_exec_time / 60_000
+    spent = f"{fmt.num(minutes / stmt.days)} min/day" if stmt.days >= 1 else f"{fmt.num(minutes)} min"
+    mean = f"{stmt.mean_ms:.2f} ms" if 0.01 <= stmt.mean_ms < 1000 else fmt.ms(stmt.mean_ms)
+    return (f"*{fmt.calls_rate(stmt.calls, stmt.days)}* at {mean} each on average. "
+            f"That adds up to *{spent}* of database time.")
+
+
+def _daily_blocks(review: Review) -> list[dict]:
+    indexes = index_section(review)
+    vacuum = sum(v.flagged for v in review.hygiene.vacuum)
+    followups = sorted(review.followups, key=lambda fu: (not _needs_attention(fu), _priority(fu)))
+    top = review.findings[:DIGEST_FINDINGS]
+    attention = any(map(_needs_attention, followups))
+    headline = _headline(top, attention, bool(indexes or vacuum))
+    meta = _cut(esc(review.database), SHORT_SUBJECT) or "Mirqab"
+    if p := review.period:
+        meta += f" · {fmt.day(p.start)} to {fmt.day(p.end)}"
+    if top or (review.period and review.period.first_run):
+        meta += f"\n{overview_line(review)}"
+    blocks = [{"type": "header", "text": {"type": "plain_text", "text": headline}},
+              _section(meta, context=True)]
+    if top:
+        blocks.append(_section(_lead(top[0])))
+    elif not (indexes or vacuum or attention):
+        blocks.append(_section("☕ *Quiet day.* No queries crossed the review thresholds. No index or vacuum flags."))
+    if review.reset_since_previous:
+        blocks.append(_section("⚠️ Statistics reset since the last review. Check the comparison window."))
+    if followups:
+        blocks.append({"type": "divider"})
+        for fu in followups[:FOLLOWUP_SUMMARY_LIMIT]:
+            blocks.append(_section(_followup_line(fu)))
+        if (extra := len(followups) - FOLLOWUP_SUMMARY_LIMIT) > 0:
+            blocks.append(_section(f"+{fmt.plural(extra, 'more follow-up')} in the full report", context=True))
+    if top:
+        blocks.append({"type": "divider"})
+    for f in top:
+        action, detail = _action(f, review)
+        name = _cut(esc(subject(f)), SHORT_SUBJECT)
+        blocks.append(_section(f"*{action}* · {f.rank}. *{name}* · {fmt.pct(f.share_pct)}\n{detail}"))
+    if remaining := len(review.findings) - len(top):
+        blocks.append(_section(f"+{fmt.plural(remaining, 'more finding')} in the full report", context=True))
+    shown = {f.statement.queryid for f in top}
+    links = list(dict.fromkeys(_digest_link(p.url) for p in pull_requests(review) if p.queryid not in shown))
+    if links:
+        extra = max(0, len(links) - SHORT_PR_LIMIT)
+        tail = f" · +{extra} more" if extra else ""
+        blocks.append(_section("Also tracking · " + " · ".join(links[:SHORT_PR_LIMIT]) + tail, context=True))
+    if indexes or vacuum:
+        checks = [indexes] if indexes else []
+        if vacuum:
+            checks.append(f"*Vacuum* · {fmt.plural(vacuum, 'table')} flagged")
+        if review.hygiene.invalid:
+            invalid = fmt.plural(len(review.hygiene.invalid), "invalid index", "invalid indexes")
+            checks.append(f"Check the {invalid} for interrupted builds.")
+        blocks.append(_section("🧹 " + "\n".join(checks)))
+    if review.notes and review.notes[0]:
+        blocks.append(_section(_cut(esc(review.notes[0]), SHORT_REASON), context=True))
+    return blocks
+
+
 def render_slack(review: Review, style: str = STYLE_FULL) -> SlackReport:
     """The Slack messages. A stopped review is one message in either style."""
     if review.stopped:
         return SlackReport(render_summary(review))
     if style == STYLE_SHORT:
-        report = SlackReport(render_short_summary(review), style=STYLE_SHORT)
+        report = SlackReport(render_short_summary(review), style=STYLE_SHORT, blocks=_daily_blocks(review))
     else:
         report = SlackReport(render_summary(review))
     report.details = [render_report_details(review), *(render_finding(f, review) for f in review.findings)]

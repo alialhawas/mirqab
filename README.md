@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/mirqab.png" alt="Mirqab (مرقاب) — a round mudbrick watchtower shining a light over the desert" width="760">
+  <img src="docs/images/mirqab.png" alt="Mirqab (مرقاب) — a round mudbrick watchtower shining a light over the desert" width="900">
 </p>
 
 # Mirqab
@@ -7,6 +7,15 @@
 **Which PostgreSQL queries cost the most time, and did the last change help?**
 Mirqab (مرقاب, Arabic for *lookout post*) answers both in a local HTML report, slides or Slack.
 It works without an LLM.
+
+[**Watch the walkthrough (1m 43s)**](media/walkthrough.mp4) ·
+[Terminal setup recording](media/setup.mp4) ·
+[Sample slides](#did-the-change-help)
+
+[![Walkthrough preview of installation, an open orders query and a Slack thread](media/walkthrough.gif)](media/walkthrough.mp4)
+
+The narrated demo uses fictional shop data and a mock Slack workspace. It shows the Slack layout on
+`dev`. The published 0.8.2 package uses a text summary.
 
 ## Try it on your database
 
@@ -25,10 +34,24 @@ Open `review-slides.html` or `review-details.html`. **Dry runs still query the d
 Keep `measure_findings = "off"` under `[review]` for a first look (the default).
 To save a baseline for later comparison, run `mirqab run --no-slack --no-llm`.
 
-[![Setup recording showing installation, the database connection check and a local report](media/setup.gif)](https://github.com/alialhawas/mirqab/blob/dev/media/setup.mp4)
+<details>
+<summary>Watch the terminal setup with a local demo database</summary>
 
-[Watch the setup video (MP4)](https://github.com/alialhawas/mirqab/blob/dev/media/setup.mp4) ·
-[Connect Slack or schedule reviews](https://github.com/alialhawas/mirqab/blob/dev/docs/setup.md)
+[![Setup recording showing installation, the connection check and a local report](media/setup.gif)](media/setup.mp4)
+
+[Open the setup recording (MP4)](media/setup.mp4)
+
+</details>
+
+### Share a review in Slack
+
+Run `mirqab init --slack-method bot` and install the app. Invite it with `/invite @Mirqab`,
+then give the wizard the channel ID. Run `mirqab run --no-llm` to post the summary and attach
+the slides and full report in the thread.
+
+Start [`mirqab listen`](https://github.com/alialhawas/mirqab/blob/dev/docs/setup.md#answering-in-slack-mirqab-listen)
+in another terminal. Reply `sql 2` in the thread to see the second query. The bot reads the attached
+report, so this command needs neither a database connection nor an LLM.
 
 ## How Mirqab finds slow queries
 

@@ -1,4 +1,15 @@
-# Set-up recording
+# Mirqab videos
+
+[From a slow query to a Slack thread](walkthrough.mp4) is a narrated walkthrough with captions.
+[The preview](walkthrough.gif) links to it in the main README.
+
+The terminal and Slack screens are simulations. The workload, plan measurements, index trials and
+follow-ups come from the [shop fixture](../clients/fixtures/review.json). The Slack mockup uses
+the short summary from `render_slack` and the listener’s response to `sql 2` with the LLM off.
+The example uses a separate measured run and staging trial to illustrate optional checks.
+A fresh install with the README’s preview settings skips those checks.
+
+## Terminal setup
 
 `setup.gif` and `setup.mp4` show a real run of the set-up in the main README against a throwaway database. This
 directory is not part of the PyPI package.
@@ -11,7 +22,7 @@ directory is not part of the PyPI package.
 | `workload/*.sql` | the pgbench scripts `demo-db.sh` runs as `shop_app`, so there is something to find |
 | `record.sh` | records `setup.mp4` with vhs in a throwaway home directory, then makes `setup.gif` from it |
 
-## Re-record
+### Re-record
 
 Needs Docker, uv, vhs (`brew install vhs`) and ffmpeg.
 

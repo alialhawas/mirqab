@@ -1102,3 +1102,44 @@ def test_only_rejected_blocks_get_one_text_retry(error):
         assert bot.send_report(report).ts == "1.2"
         assert len(posted) == 2 and posted[0].pop("blocks") == report.blocks
         assert posted[0] == posted[1]
+
+
+@pytest.mark.parametrize("position", [0, 6])
+def test_index_comparisons_follow_the_pr_inside_and_outside_top_findings(position):
+    from mirqab.models import DECISION_PR, Decision, HypotheticalResult, Measurement, TrialResult
+    from mirqab.report_slack import render_finding, render_short_summary
+
+    review = twelve_findings()
+    f = review.findings[position]
+    f.candidate_index = "CREATE INDEX ix ON events (id)"
+    f.decision = Decision(DECISION_PR, pr_url="https://github.com/demo/app/pull/23")
+    f.hypothetical = HypotheticalResult("would_use", cost_before=2.66, cost_after=2.28, index_bytes=2048)
+    f.trial = TrialResult("confirmed", trial_rows=167, production_rows=957130,
+                          measured_before=Measurement(35, .037), measured_after=Measurement(2, .019))
+    for text in (digest(review), render_short_summary(review), render_finding(f, review)):
+        assert "PR #23" in text
+        assert text.count("2.66 → 2.28 (14.3% lower)") == 1
+        assert text.count("35 → 2 (94.3% lower)") == 1
+        assert "167 staging rows vs ~957,130 in production · too small to project savings" in text
+        assert "94.3% faster" not in text
+
+
+def test_missing_or_unusable_index_measurements_do_not_imply_savings():
+    from mirqab.index_summary import finding_summary
+    from mirqab.models import HypotheticalResult, Measurement, TrialResult
+
+    f = twelve_findings().findings[0]
+    f.candidate_index = "CREATE INDEX ix ON events (id)"
+    f.hypothetical = HypotheticalResult("would_not_use", cost_before=25, cost_after=10)
+    f.trial = TrialResult("confirmed", measured_before=Measurement(35), measured_after=Measurement(2, timed_out=True))
+    assert not finding_summary(f)
+    f.hypothetical = HypotheticalResult("would_use", cost_before=0, cost_after=10)
+    f.trial.measured_after = Measurement(None)
+    assert not finding_summary(f)
+    f.trial.measured_after = Measurement(35)
+    assert "35 → 35 (unchanged)" in finding_summary(f)
+    assert "coverage unknown" in finding_summary(f)
+    f.trial.measured_before = Measurement(0)
+    assert "0 → 35" in finding_summary(f) and "%" not in finding_summary(f)
+    f.trial.status = "not_used"
+    assert not finding_summary(f)

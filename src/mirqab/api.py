@@ -98,6 +98,8 @@ def run_review(config: Config, *, state_path: str | Path | None = None, period_d
         review = build_review(source, config, store, period_days=period_days, remember=remember,
                               hypothetical=hypothetical)
         _run_trials(review, config, source, trial, say)
+        if review.stored_id is not None:
+            store.save_index_summaries(review)
     finally:
         store.close()
     if llm and config.llm_enabled() and review.findings and not review.stopped:

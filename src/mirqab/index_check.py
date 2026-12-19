@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from mirqab import trial, write_probe
 from mirqab.index_evidence import BUCKETS, RUNS, representative
+from mirqab.index_summary import comparison, summary
 from mirqab.sources.base import UnsafeQueryError
 
 
@@ -110,10 +111,17 @@ def _reason(finding, table):
 
 def _markdown(f, w):
     e = f.get("index_evidence") or {}
+    h, t = f["hypothetical"], f["trial"]
+    changes = summary(h["cost_before"], h["cost_after"], t["blocks_before"], t["blocks_after"],
+                      t["trial_rows"], t["production_rows"])
     m = f["measured"]
     scan = next(n for n in m["nodes"] if n["relation"] == e["table"] and n["loops"])
     access = scan["node"] + (f" via `{scan['index']}`" if scan.get("index") else "")
     lines = [
+        "### Index comparison", "",
+        *(f"- {line}" for line in changes.splitlines()), "",
+        "Planner cost is an estimate. Block counts include cache hits and reads. "
+        "Production runtime savings remain unverified.", "",
         "### Production sample and staging comparisons", "",
         f"{f['calls']:,} production calls. The measured production {access} on `{e['table']}` "
         f"matched {scan['rows']:,} rows in {m['ms']:.3f} ms and touched {m['blocks']:,} shared blocks "
@@ -128,7 +136,8 @@ def _markdown(f, w):
     ]
     for pair in e["pairs"]:
         a, b = pair["before"], pair["after"]
-        cells = [f"{a[k]:g} → {b[k]:g}" for k in ("ms", "max_ms", "blocks", "reads", "removed", "heap")]
+        cells = [comparison(a[k], b[k]) if k == "blocks" else f"{a[k]:g} → {b[k]:g}"
+                 for k in ("ms", "max_ms", "blocks", "reads", "removed", "heap")]
         lines.append(f"| {pair['group']} | {a['rows']:,} | " + " | ".join(cells) + " |")
     lines += ["", "¹ PostgreSQL reports heap fetches for index-only scans. Absent counters display as zero.",
               "Group frequencies do not establish the production request mix. Validate savings after deployment.", "",

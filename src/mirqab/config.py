@@ -67,6 +67,7 @@ class TrialSettings:
     runs: int = 3
     statement_timeout_ms: int = 30_000
     build_timeout_s: int = 600
+    index_evidence: bool = False
 
 
 @dataclass
@@ -153,6 +154,8 @@ def load_config(path: Path | None = None, *, env: dict[str, str] | None = None) 
     unknown = sorted(set(trial_raw) - set(TrialSettings.__dataclass_fields__))
     if unknown:
         raise ConfigError(f"unknown [trial] settings in {path}: {', '.join(unknown)}")
+    if not isinstance(trial_raw.get("index_evidence", False), bool):
+        raise ConfigError(f"[trial] index_evidence in {path} must be true or false")
     compare_raw = raw.get("compare", {})
     unknown = sorted(set(compare_raw) - set(CompareSettings.__dataclass_fields__))
     if unknown:

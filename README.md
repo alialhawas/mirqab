@@ -14,8 +14,7 @@ It works without an LLM.
 
 [![Walkthrough preview of installation, an open orders query and a Slack thread](media/walkthrough.gif)](media/walkthrough.mp4)
 
-The narrated demo uses fictional shop data and a mock Slack workspace. It shows the Slack layout on
-`dev`. The published 0.8.2 package uses a text summary.
+The narrated demo uses fictional shop data and a mock Slack workspace. It shows the Slack layout in Mirqab 0.9.0.
 
 ## Try it on your database
 
@@ -105,6 +104,7 @@ flowchart TD
 | [Measured scan](https://github.com/alialhawas/mirqab/blob/dev/docs/read-only.md#measured-runs-in-a-review) | `EXPLAIN (ANALYZE, BUFFERS)` **executes** an eligible read-only `SELECT` once with sample parameters. Check time, rows returned and filtered, loops and buffer activity. |
 | [HypoPG](https://github.com/alialhawas/mirqab/blob/dev/docs/how-it-works.md#hypothetical-indexes) | When installed, HypoPG lets the planner consider a session-only index without building it. The planner estimates cost in its own units. Measure runtime separately. |
 | [Staging trial](https://github.com/alialhawas/mirqab/blob/dev/docs/staging-trial.md) | Mirqab can create and drop a test index on a separate database. Fewer blocks mean fewer pages touched per call. Production savings still need verification. |
+| [Before an index PR](docs/staging-trial.md#evidence-before-an-index-pull-request) | Compare four staging groups, verify the production scan, and measure synthetic write overhead with `mirqab.check_index`. |
 
 ## Did the change help?
 

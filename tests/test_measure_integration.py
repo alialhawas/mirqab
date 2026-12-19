@@ -99,7 +99,9 @@ def server():
                 app.execute(PROBE, (k % 5, "active"))
                 app.execute(REPORT, (f"2026-01-{1 + k % 28:02d}",))
                 with app.transaction(force_rollback=True):
-                    app.execute(WRITE, ("disabled", k))
+                    # Keep the point updates above the time-share cutoff alongside two expensive scans.
+                    for offset in range(32):
+                        app.execute(WRITE, ("disabled", k * 32 + offset))
         yield Server(port)
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True, timeout=60)

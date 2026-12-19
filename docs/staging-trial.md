@@ -10,6 +10,12 @@ Enable `index_evidence = true` under `[trial]` for a configured staging database
 The publication check also needs HypoPG and a successful [measured run](how-it-works.md) on the reviewed
 database. Enabling evidence alone never turns on production measurements.
 
+Index PRs and Slack show the same before-and-after comparisons. For example, a HypoPG planner cost
+of 2.66 → 2.28 is 14.3% lower. A measured staging result of 35 → 2 shared blocks per call is 94.3%
+lower. Neither percentage measures production runtime. Slack flags undersized staging tables.
+The PR also shows the change in blocks for each key group. The Slack announcement uses the summary
+saved after the trial, so posting a PR link requires no new database measurements.
+
 Mirqab samples joint equality keys from up to 50,000 qualifying staging rows. It tests the smallest,
 median, p95 and largest groups using one warm-up and five executions per side of the same trial index
 build. Only measurements and catalog metadata enter the review document. The probe stops starting

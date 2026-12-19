@@ -338,7 +338,7 @@ class Listener:
         recorded = pull_requests(review)
         urls = {p.url for p in recorded}
         lines = [f"• {pr_link(p.url)}: {esc(p.subject)}" + (f" (finding {p.rank})" if p.rank else "")
-                 for p in recorded]
+                 + ("\n" + esc(p.evidence) if p.evidence else "") for p in recorded]
         for m in messages:
             text = m.get("text") or ""
             if self.is_self(m) and text.startswith(ANNOUNCEMENT):

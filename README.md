@@ -14,8 +14,7 @@ It works without an LLM.
 
 [![Walkthrough preview of installation, an open orders query and a Slack thread](media/walkthrough.gif)](media/walkthrough.mp4)
 
-The narrated demo uses fictional shop data and a mock Slack workspace. It shows the Slack layout on
-`dev`. The published 0.8.2 package uses a text summary.
+The narrated demo uses fictional shop data and a mock Slack workspace. It shows the Slack layout in Mirqab 0.9.0.
 
 ## Try it on your database
 

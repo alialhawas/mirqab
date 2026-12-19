@@ -21,7 +21,7 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 from sqlglot import exp
 
-from mirqab import collect, fmt, projection
+from mirqab import collect, fmt, index_evidence, projection
 from mirqab.analyze.indexmatch import normalize_predicate, same_shape, split_candidate, split_statistics
 from mirqab.analyze.indexmatch import unwrap as _unwrap
 from mirqab.analyze.params import ParamUse, apply_values, equality_uses, param_uses, substitute_params
@@ -1155,7 +1155,9 @@ def production_rows(f: Finding, table: str) -> float | None:
     return None
 
 
-def trial_finding(db: TrialDatabase, f: Finding, check: TrialCheck) -> TrialResult:
+def trial_finding(db: TrialDatabase, f: Finding, check: TrialCheck,
+                  budget: index_evidence.Budget | None = None) -> TrialResult:
+    f.index_evidence = None
     result = TrialResult(TRIAL_UNTESTED, database=check.database)
     try:
         candidate = parse_candidate(f.candidate_index or "")
@@ -1215,6 +1217,10 @@ def trial_finding(db: TrialDatabase, f: Finding, check: TrialCheck) -> TrialResu
     result.plan_before = summarize_plan(db.explain(plan_sql, generic=generic), candidate.table, None)
     if measured_sql is not None:
         result.measured_before, _ = measure(db, measured_sql, db.settings.runs)
+    probe = None
+    if budget is not None and not samples.missing and not samples.unanalyzed and not f.decision:
+        probe = index_evidence.Probe(db, candidate, budget)
+        f.index_evidence = probe.start(f, result, table["schema"], select, types, samples.values)
     name = None
     try:
         start = time.monotonic()
@@ -1229,6 +1235,8 @@ def trial_finding(db: TrialDatabase, f: Finding, check: TrialCheck) -> TrialResu
                 db, measured_sql, db.settings.runs, name)
             if result.measured_after.timed_out:
                 used = result.plan_after.uses_trial_index
+        if probe is not None and used:
+            probe.finish(name)
     finally:
         if name is not None:
             db.drop_trial_index(name)
@@ -1469,11 +1477,12 @@ def _run_trials(review: Review, cfg: Config, source: Source) -> TrialSummary:
             if stale:
                 summary.warnings.append(f"Dropped {fmt.plural(len(stale), 'trial statistics object')} left by an "
                                         "earlier run.")
+            budget = index_evidence.Budget() if cfg.trial.index_evidence else None
             for f in candidates:
                 if f.candidate_index:
                     db.plan_indexes = set()
                     try:
-                        f.trial = trial_finding(db, f, check)
+                        f.trial = trial_finding(db, f, check, budget)
                     except Exception as exc:
                         f.trial = TrialResult(TRIAL_UNTESTED, reason=redact(str(exc) or type(exc).__name__, hidden),
                                               database=check.database)

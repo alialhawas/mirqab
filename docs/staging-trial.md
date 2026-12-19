@@ -4,6 +4,46 @@ When Mirqab suggests a candidate index or a statistics candidate, it can test it
 during set-up, and report whether it works there and how much it changes the statement. This is the one place Mirqab writes; the
 limits on what it writes are in [The one place Mirqab writes](read-only.md#the-one-place-mirqab-writes-the-optional-trial-database).
 
+## Evidence before an index pull request
+
+Enable `index_evidence = true` under `[trial]` for a configured staging database. The default is off.
+The publication check also needs HypoPG and a successful [measured run](how-it-works.md) on the reviewed
+database. Enabling evidence alone never turns on production measurements.
+
+Mirqab samples joint equality keys from up to 50,000 qualifying staging rows. It tests the smallest,
+median, p95 and largest groups using one warm-up and five executions per side of the same trial index
+build. Only measurements and catalog metadata enter the review document. The probe stops starting
+measurements after 45 seconds per side or 180 seconds across the review. Each statement retains the
+configured timeout. A failed probe cannot bypass cleanup.
+
+| Check | Required evidence |
+|---|---|
+| Workload | The measured plan supports the candidate. One executed target scan matches rows and total shared blocks fall within 0.5–2× the workload average. A count over zero matches fails. |
+| Planner | HypoPG chooses the index at lower cost and provides a size estimate. A counted index projection has normal confidence. |
+| Staging | A confirmed trial on at least 10,000 rows and at least 10% of production reduces both time and blocks. Missing samples, timeouts and relevant schema differences block publication. |
+| Key groups | The candidate is used after creation. Positive scan counts agree before and after across at least two sizes. Median time and blocks fall in the median and larger groups. The smallest group may regress by at most 5% on either metric. |
+| Trade-offs | The report lists first-key overlap, page visibility, write counters and a synthetic write comparison. Review the overhead before merging. |
+
+Call the Python API on a finding from `mirqab run --json` before creating or recovering a PR.
+Keep application permissions, EF mapping and GitHub changes in the caller.
+
+```python
+import mirqab
+
+check = mirqab.check_index(finding, benchmark=True)
+if check.ready:
+    print(check.markdown)
+else:
+    print(check.reason)
+```
+
+The default preview never launches Docker and cannot authorize publication. With `benchmark=True`,
+a qualifying finding starts a disposable PostgreSQL 17 container on the runner with networking disabled.
+Six alternating pairs compare 1,000 inserts and indexed-key updates with and without an additional
+index. The test uses synthetic UUIDs and reproduces key and INCLUDE counts. All rows qualify.
+It uses no database credentials or SQL from the review. Saved timings cannot bypass this step.
+Neither the synthetic write timings nor the unweighted read groups establish net production savings.
+
 ## What it shows
 
 Whether the planner on that database chooses the candidate index for the statement, the plan

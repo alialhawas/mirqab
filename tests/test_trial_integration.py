@@ -498,3 +498,58 @@ def test_the_measured_entry_point_runs_in_a_read_only_transaction(server):
             source._execute_measured("SELECT pg_sleep(1)", 50)
         rows = source.query_measured(MEASURED_PREFIX + "SELECT count(*) FROM orders WHERE id = 5")
         assert rows and source.query("SHOW transaction_read_only") == [{"transaction_read_only": "on"}]
+
+
+def test_native_index_evidence_uses_one_trial_build_and_exports_only_aggregates(server, monkeypatch):
+    from mirqab import check_index, review_to_dict
+    from mirqab.models import (
+        HypotheticalResult,
+        MeasuredNode,
+        MeasuredRun,
+        ProductionFacts,
+        Projection,
+        TableFact,
+        TableInfo,
+    )
+
+    with server.admin("staging") as conn:
+        conn.execute("SET ROLE staging_owner")
+        conn.execute("""CREATE TABLE cases AS
+            SELECT g%7 AS tenant, g AS agent, false AS deleted, repeat('a',100) AS note
+            FROM generate_series(1,200) g CROSS JOIN LATERAL generate_series(1,g) z
+            ORDER BY hashint4(z+g)""")
+        conn.execute("VACUUM ANALYZE cases")
+    cfg = Config(source_type="postgres", postgres_dsn=server.reader, trial_dsn=server.staging,
+                 trial=TrialSettings(confirmed_not_production=True, index_evidence=True))
+    f = finding(1, "SELECT count(*) FROM cases c WHERE NOT c.deleted AND c.tenant = $1 AND c.agent = $2",
+                "cases", ["tenant", "agent"], "NOT deleted")
+    f.hypothetical = HypotheticalResult("would_use", cost_before=150, cost_after=10, index_bytes=16384)
+    f.table_facts = [TableFact("cases", 20100, 4096000)]
+    table = TableInfo(1, "public", "cases", 20100, 300, 300, 4096000, 4096000, 0, 20100, 0, 100, 0, 0, 0, 1, 100, 0)
+    f.facts = ProductionFacts(tables={"cases": table}, indexes={"cases": []})
+    f.measured = MeasuredRun("measured", candidate_supported=True, blocks=300, ms=3.1,
+                             nodes=[MeasuredNode("Seq Scan", relation="cases", rows=100)])
+    review = demo_review()
+    review.findings = [f]
+    builds = []
+    original = TrialDatabase.create_trial_index
+
+    def build(db, sql):
+        builds.append(sql)
+        return original(db, sql)
+
+    monkeypatch.setattr(TrialDatabase, "create_trial_index", build)
+    with PostgresSource(server.reader) as source:
+        summary = run_trials(review, cfg, source)
+    assert summary.tested == 1, f.trial
+    assert builds == [f.candidate_index]
+    assert not trial_indexes(server, "staging")
+    f.index_projection = Projection("index", 1, 1, "fixture")
+    item = review_to_dict(review)["findings"][0]
+    evidence = item["index_evidence"]
+    assert "CAST(" not in str(evidence)
+    for side in ("before", "after"):
+        assert [p[side]["rows"] for p in evidence["pairs"]] == [1, 100, 190, 200]
+    result = check_index(item, benchmark=True)
+    assert result.ready, result.reason
+    assert "Indexed-key update" in result.markdown

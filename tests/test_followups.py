@@ -1029,3 +1029,27 @@ def test_a_posted_review_keeps_its_thread(tmp_path, monkeypatch):
     cfg = Config(slack_method="bot", slack_token="xoxb-1", slack_channel="C1")
     mirqab.post_to_slack(review, cfg, state_path=tmp_path / "s.db")
     assert StateStore(tmp_path / "s.db").thread(review.stored_id) == ("C0123ABCD", "1700000000.000001")
+
+
+def test_decide_announce_includes_stored_index_comparisons_once(bot_state):
+    from contextlib import closing
+
+    from mirqab.models import HypotheticalResult, Measurement, TrialResult
+
+    path, review_id, slack = bot_state
+    with closing(StateStore(path)) as store:
+        review = build_review(demo_source(), CFG, StateStore(":memory:"))
+        review.stored_id = review_id
+        f = next(f for f in review.findings if f.statement.queryid == "103")
+        f.hypothetical = HypotheticalResult("would_use", cost_before=3.75, cost_after=3.25)
+        f.trial = TrialResult("confirmed", trial_rows=250, production_rows=800000,
+                              measured_before=Measurement(40), measured_after=Measurement(5))
+        store.save_index_summaries(review)
+        store.save_thread(review_id, "C0999THREAD", "1699999999.000100")
+    for _ in range(2):
+        assert decide(path, "5", "--pr", ORDERS_PR, "--announce").exit_code == 0
+    assert len(slack.messages) == 1
+    text = slack.messages[0]["text"]
+    assert text.startswith(f"Pull request for finding 5 (orders): {ORDERS_PR}")
+    assert "3.75 → 3.25 (13.3% lower)" in text and "40 → 5 (87.5% lower)" in text
+    assert "too small to project savings" in text

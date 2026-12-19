@@ -152,3 +152,21 @@ def test_html_report_and_a_saved_review(source, tmp_path):
     saved.write_text('{"schema": 1, "error": "could not connect"}')
     with pytest.raises(mirqab.ReviewDocumentError):
         mirqab.load_review(saved)
+
+
+def test_saved_index_summary_includes_finished_trial_and_is_scoped_to_the_review(source, tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from mirqab.state import StateStore
+
+    monkeypatch.setattr(T, "open_trial", lambda dsn, settings: FakeTrialDatabase(settings=settings))
+    config = cfg(trial_dsn=TRIAL_DSN, trial=TrialSettings(confirmed_not_production=True))
+    path = tmp_path / "s.db"
+    tested = mirqab.run_review(config, state_path=path)
+    skipped = mirqab.run_review(config, state_path=path, trial=False)
+    with closing(StateStore(path)) as store:
+        f = store.load_review(tested.stored_id).findings[0]
+        assert "Measured staging blocks/call" in store.index_summary(tested.stored_id, f)
+        assert "Measured staging blocks/call" not in store.index_summary(skipped.stored_id, f)
+        f.rolname = "other"
+        assert not store.index_summary(tested.stored_id, f)

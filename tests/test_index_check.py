@@ -110,3 +110,16 @@ def test_evidence_setting_is_explicit(tmp_path):
     cfg.write_text('[trial]\nindex_evidence = "false"')
     with pytest.raises(ConfigError, match="index_evidence"):
         load_config(cfg)
+
+
+def test_index_markdown_distinguishes_cost_blocks_and_small_group_regression():
+    f = eligible()
+    f["index_evidence"]["pairs"][0]["after"]["blocks"] = 624
+    with patch.object(write_probe, "measure", return_value=WRITE):
+        check = check_index(f, benchmark=True)
+    assert check.ready
+    assert "HypoPG estimated planner cost · 50 → 25 (50.0% lower)" in check.markdown
+    assert "Measured staging blocks/call · 600 → 30 (95.0% lower)" in check.markdown
+    assert "90,000 staging rows vs ~900,000 in production" in check.markdown
+    assert "600 → 624 (4.0% higher)" in check.markdown
+    assert "Production runtime savings remain unverified" in check.markdown

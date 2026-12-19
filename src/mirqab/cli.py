@@ -753,6 +753,8 @@ def _announce(cfg: Config, store: StateStore, stored, f, url: str) -> None:
         return note("not announced again: this pull request was already posted in the review's thread.")
     channel_id, thread_ts = thread
     text = f"Pull request for finding {f.rank} ({esc(label_subject(f.label, f.tables))}): {esc(url)}"
+    if evidence := store.index_summary(stored.id, f):
+        text += "\n" + esc(evidence)
     bot = BotTransport(cfg.slack_token, channel_id)
     try:
         bot.post(text, thread_ts=thread_ts)

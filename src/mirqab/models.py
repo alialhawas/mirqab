@@ -689,6 +689,7 @@ class Finding:
     generic_plan: dict | None = None
     decision: Decision | None = None
     attempts: list[Attempt] = field(default_factory=list)
+    index_evidence: dict | None = None
 
     @property
     def label(self) -> str:

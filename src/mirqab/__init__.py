@@ -21,6 +21,7 @@ from mirqab.api import (  # noqa: E402
 from mirqab.compare import CompareError  # noqa: E402
 from mirqab.config import Config, ConfigError  # noqa: E402
 from mirqab.export import ReviewDocumentError  # noqa: E402
+from mirqab.index_check import IndexCheck, check_index  # noqa: E402
 from mirqab.models import Comparison, Review  # noqa: E402
 from mirqab.report_slack import SlackReport  # noqa: E402
 from mirqab.slack import SlackError  # noqa: E402
@@ -31,6 +32,7 @@ __all__ = [
     "Comparison",
     "Config",
     "ConfigError",
+    "IndexCheck",
     "ReadOnlyError",
     "Review",
     "ReviewDocumentError",
@@ -38,6 +40,7 @@ __all__ = [
     "SlackReport",
     "SourceError",
     "__version__",
+    "check_index",
     "comparison_to_dict",
     "load_config",
     "load_review",

@@ -147,7 +147,7 @@ The Maven Wrapper is included; no Maven installation is needed (it downloads Mav
 ```bash
 cd clients/java
 ./mvnw -q test          # unit tests; the process tests use a fake engine script and are skipped on Windows
-./mvnw -q package       # target/mirqab-client-0.9.0.jar
+./mvnw -q package       # target/mirqab-client-0.9.1.jar
 ./mvnw -q install       # into ~/.m2, to use it from another local project
 ```
 
@@ -160,7 +160,7 @@ test suite keeps in sync with the schema.
 <dependency>
     <groupId>io.github.alialhawas</groupId>
     <artifactId>mirqab-client</artifactId>
-    <version>0.9.0</version>
+    <version>0.9.1</version>
 </dependency>
 ```
 

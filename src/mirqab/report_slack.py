@@ -6,6 +6,7 @@ from mirqab import hypothetical as H
 from mirqab import projection as P
 from mirqab.analyze.indexes import UNUSED_CAUTION
 from mirqab.analyze.statements import FIRST_RUN_NOTE
+from mirqab.index_summary import finding_summary
 from mirqab.models import (
     DECISION_DECLINED,
     DECISION_PR,
@@ -386,6 +387,8 @@ def finding_bullets(f: Finding, level: int = FULL, review: Review | None = None)
         lines.append(f"• *Measured:* {esc(f.measured.summary)}")
     if saving := saving_text(f):
         lines.append(f"• *Expected saving:* {saving}")
+    if level < NO_TESTS and (comparison := finding_summary(f)):
+        lines.append(esc(comparison))
     return lines + status_bullets(f, review)
 
 
@@ -567,6 +570,8 @@ def render_finding(f: Finding, review: Review | None = None) -> str:
     lines = [bold(f"{title} · {esc(f.label)}"), f"> {bold(esc(capital(f.headline)))}", ""]
     if status := status_bullets(f, review):
         lines += [*status, ""]
+    if comparison := finding_summary(f):
+        lines += [esc(comparison), ""]
     if review is not None and (plain := llm_lines(review, f)):
         lines += [f"*{LLM_LABEL}*", *(f"• *{label}:* {esc(text)}" for label, text in plain), ""]
     numbers = number_lines(f)
@@ -766,6 +771,7 @@ class PullRequest:
     queryid: str
     subject: str
     rank: int | None = None
+    evidence: str = ""
 
 
 def _is_pr(d: Decision | None) -> bool:
@@ -774,7 +780,7 @@ def _is_pr(d: Decision | None) -> bool:
 
 def pull_requests(review: Review) -> list[PullRequest]:
     """The pull requests recorded for the review's findings, then those of its follow-ups that are not among them."""
-    out = [PullRequest(f.decision.pr_url, f.statement.queryid, subject(f), f.rank)
+    out = [PullRequest(f.decision.pr_url, f.statement.queryid, subject(f), f.rank, finding_summary(f))
            for f in review.findings if _is_pr(f.decision)]
     seen = {(p.queryid, p.url) for p in out}
     for fu in review.followups:
@@ -813,6 +819,8 @@ def finding_block(f: Finding, review: Review | None = None) -> str:
     """The finding in the short summary: its rank, subject and share in bold, then its change and what was recorded."""
     lines = [bold(f"{f.rank}. {_cut(esc(subject(f)), SHORT_SUBJECT)} · {fmt.pct(f.share_pct)}"),
              f"• *Change:* {_cut(short_change(f), SHORT_CHANGE)}"]
+    if evidence := finding_summary(f):
+        lines.append(esc(evidence))
     if status := short_status(f, review):
         lines.append(status)
     return "\n".join(lines)
@@ -850,6 +858,8 @@ def pull_request_section(prs: list[PullRequest]) -> str:
     for p in prs[:SHORT_PR_LIMIT]:
         name = f"{p.rank}. {esc(p.subject)}" if p.rank else esc(p.subject)
         lines.append(f"• {pr_link(p.url)} · {name}")
+        if p.evidence:
+            lines.append(esc(p.evidence))
     if len(prs) > SHORT_PR_LIMIT:
         lines.append(f"• +{len(prs) - SHORT_PR_LIMIT} more")
     return "\n".join(lines)
@@ -989,16 +999,22 @@ def _daily_blocks(review: Review) -> list[dict]:
         blocks.append({"type": "divider"})
     for f in top:
         action, detail = _action(f, review)
+        if evidence := finding_summary(f):
+            detail += "\n" + esc(evidence)
         name = _cut(esc(subject(f)), SHORT_SUBJECT)
         blocks.append(_section(f"*{action}* · {f.rank}. *{name}* · {fmt.pct(f.share_pct)}\n{detail}"))
     if remaining := len(review.findings) - len(top):
         blocks.append(_section(f"+{fmt.plural(remaining, 'more finding')} in the full report", context=True))
     shown = {f.statement.queryid for f in top}
-    links = list(dict.fromkeys(_digest_link(p.url) for p in pull_requests(review) if p.queryid not in shown))
+    links = {}
+    for p in pull_requests(review):
+        if p.queryid not in shown:
+            links.setdefault(_digest_link(p.url), p.evidence)
     if links:
         extra = max(0, len(links) - SHORT_PR_LIMIT)
         tail = f" · +{extra} more" if extra else ""
-        blocks.append(_section("Also tracking · " + " · ".join(links[:SHORT_PR_LIMIT]) + tail, context=True))
+        tracked = [link + ("\n" + esc(links[link]) if links[link] else "") for link in list(links)[:SHORT_PR_LIMIT]]
+        blocks.append(_section("Also tracking · " + "\n".join(tracked) + tail, context=True))
     if indexes or vacuum:
         checks = [indexes] if indexes else []
         if vacuum:

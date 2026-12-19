@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from mirqab.index_summary import finding_summary
 from mirqab.models import (
     Attempt,
     Decision,
@@ -102,6 +103,13 @@ CREATE TABLE IF NOT EXISTS review_threads (
     review_id INTEGER PRIMARY KEY REFERENCES reviews (id) ON DELETE CASCADE,
     channel_id TEXT NOT NULL,
     thread_ts TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS review_index_summaries (
+    review_id INTEGER NOT NULL REFERENCES reviews (id) ON DELETE CASCADE,
+    rolname TEXT NOT NULL,
+    queryid TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    PRIMARY KEY (review_id, rolname, queryid)
 );
 CREATE TABLE IF NOT EXISTS announcements (
     review_id INTEGER NOT NULL REFERENCES reviews (id) ON DELETE CASCADE,
@@ -310,6 +318,21 @@ class StateStore:
         with self.conn:
             cur = self.conn.execute(sql, args)
         return cur.rowcount
+
+    def save_index_summaries(self, review: Review) -> None:
+        with self.conn:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO review_index_summaries VALUES (?, ?, ?, ?)",
+                [(review.stored_id, f.statement.rolname, f.statement.queryid, text)
+                 for f in review.findings if (text := finding_summary(f))],
+            )
+
+    def index_summary(self, review_id: int, finding: StoredFinding) -> str:
+        row = self.conn.execute(
+            "SELECT summary FROM review_index_summaries WHERE review_id = ? AND rolname = ? AND queryid = ?",
+            (review_id, finding.rolname, finding.queryid),
+        ).fetchone()
+        return row[0] if row else ""
 
     def save_thread(self, review_id: int, channel_id: str, thread_ts: str) -> None:
         """Where the review's Slack summary was posted, so later replies can go into its thread."""

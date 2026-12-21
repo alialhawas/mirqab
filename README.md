@@ -13,7 +13,7 @@ It works without an LLM.
 [Sample slides](#did-the-change-help) ·
 [Setup guide](docs/setup.md)
 
-[![Watch Mirqab trace a scan of two million rows to twelve orders, test an index on staging and share the result in Slack](media/walkthrough.gif)](media/walkthrough.mp4)
+[![Watch the walkthrough. A scan of 2,000,001 rows returns just 12 open orders.](media/walkthrough.gif)](media/walkthrough.mp4)
 
 Follow one query from a slow scan to a staging test and a production follow-up.
 The narrated demo uses fictional shop data and a simulated Slack thread. [Chapters and captions](media/README.md#walkthrough)

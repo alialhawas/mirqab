@@ -10,11 +10,24 @@ It works without an LLM.
 
 [**Watch the walkthrough (1m 43s)**](media/walkthrough.mp4) ·
 [Terminal setup recording](media/setup.mp4) ·
-[Sample slides](#did-the-change-help)
+[Sample slides](#did-the-change-help) ·
+[Setup guide](docs/setup.md)
 
 [![Walkthrough preview of installation, an open orders query and a Slack thread](media/walkthrough.gif)](media/walkthrough.mp4)
 
 The narrated demo uses fictional shop data and a mock Slack workspace. It shows the Slack layout in Mirqab 0.9.0.
+
+## Try the sample without a database
+
+From the repository root, use [uv](https://docs.astral.sh/uv/) to turn the bundled shop review into two HTML files.
+You can skip configuration, database access and Slack.
+
+```bash
+uv run mirqab report clients/fixtures/review.json --output shop
+```
+
+Open `shop-slides.html` for the overview or `shop-details.html` for the SQL and measurements.
+Start with finding 2 to see the [open orders example](#would-an-index-help).
 
 ## Try it on your database
 
@@ -29,9 +42,9 @@ mirqab check
 mirqab run --dry-run --no-llm --output review.md
 ```
 
-Open `review-slides.html` or `review-details.html`. **Dry runs still query the database.**
-Keep `measure_findings = "off"` under `[review]` for a first look (the default).
-To save a baseline for later comparison, run `mirqab run --no-slack --no-llm`.
+Open `review-slides.html` or `review-details.html`. **Dry runs still query the database**
+and save a local snapshot of counters and SQL text. Keep `measure_findings = "off"` under `[review]`
+for a first look (the default). To save the findings for follow-up, run `mirqab run --no-slack --no-llm`.
 
 <details>
 <summary>Watch the terminal setup with a local demo database</summary>
@@ -104,7 +117,12 @@ flowchart TD
 | [Measured scan](https://github.com/alialhawas/mirqab/blob/dev/docs/read-only.md#measured-runs-in-a-review) | `EXPLAIN (ANALYZE, BUFFERS)` **executes** an eligible read-only `SELECT` once with sample parameters. Check time, rows returned and filtered, loops and buffer activity. |
 | [HypoPG](https://github.com/alialhawas/mirqab/blob/dev/docs/how-it-works.md#hypothetical-indexes) | When installed, HypoPG lets the planner consider a session-only index without building it. The planner estimates cost in its own units. Measure runtime separately. |
 | [Staging trial](https://github.com/alialhawas/mirqab/blob/dev/docs/staging-trial.md) | Mirqab can create and drop a test index on a separate database. Fewer blocks mean fewer pages touched per call. Production savings still need verification. |
-| [Before an index PR](docs/staging-trial.md#evidence-before-an-index-pull-request) | Compare four staging groups, verify the production scan, and measure synthetic write overhead with `mirqab.check_index`. |
+| [Before an index PR](docs/staging-trial.md#evidence-before-an-index-pull-request) | Enable `[trial] index_evidence` to compare four groups of staging keys. Use [`mirqab.check_index`](docs/json-and-library.md#check-an-index-candidate) to check the evidence and benchmark writes in a disposable Docker container. |
+
+**Reading the Slack comparison.** The shop query touched 5,200 shared blocks per call before the
+staging index and 24 after it, a 99.5% reduction. These counts include cache hits and reads.
+The [Slack summary](docs/setup.md#index-comparisons-in-slack) shows the available planner and staging
+results even with `index_evidence` off. Check the next production review to see how much time the change saved.
 
 ## Did the change help?
 
@@ -181,6 +199,7 @@ These screenshots come from the bundled shop example. Select a slide to see it a
 </details>
 
 [How it works](https://github.com/alialhawas/mirqab/blob/dev/docs/how-it-works.md) ·
+[Check a query rewrite](docs/compare.md) ·
 [Read-only safeguards](https://github.com/alialhawas/mirqab/blob/dev/docs/read-only.md) ·
 [Python and JSON](https://github.com/alialhawas/mirqab/blob/dev/docs/json-and-library.md) ·
 [MIT license](https://github.com/alialhawas/mirqab/blob/dev/LICENSE)

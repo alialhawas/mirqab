@@ -8,14 +8,15 @@
 Mirqab (مرقاب, Arabic for *lookout post*) answers both in a local HTML report, slides or Slack.
 It works without an LLM.
 
-[**Watch the walkthrough (1m 43s)**](media/walkthrough.mp4) ·
+[**Watch the walkthrough (1m 21s)**](media/walkthrough.mp4) ·
 [Terminal setup recording](media/setup.mp4) ·
 [Sample slides](#did-the-change-help) ·
 [Setup guide](docs/setup.md)
 
-[![Walkthrough preview of installation, an open orders query and a Slack thread](media/walkthrough.gif)](media/walkthrough.mp4)
+[![Watch Mirqab trace a scan of two million rows to twelve orders, test an index on staging and share the result in Slack](media/walkthrough.gif)](media/walkthrough.mp4)
 
-The narrated demo uses fictional shop data and a mock Slack workspace. It shows the Slack layout in Mirqab 0.9.0.
+Follow one query from a slow scan to a staging test and a production follow-up.
+The narrated demo uses fictional shop data and a simulated Slack thread. [Chapters and captions](media/README.md#walkthrough)
 
 ## Try the sample without a database
 

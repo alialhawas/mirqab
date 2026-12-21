@@ -1,0 +1,64 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:03.567
+Two million rows scanned. Twelve orders returned.
+
+00:00:03.567 --> 00:00:06.000
+Why did this query do so much work?
+
+00:00:06.000 --> 00:00:09.633
+Let’s use Mirqab to find out. Install it with uv.
+
+00:00:09.633 --> 00:00:14.100
+Connect a read-only Postgres role, then preview the report locally.
+
+00:00:14.100 --> 00:00:17.400
+Mirqab ranks queries by total database time.
+
+00:00:17.400 --> 00:00:21.867
+In this shop, one query for open orders takes a fifth of that time.
+
+00:00:21.867 --> 00:00:25.133
+An optional measured run shows where the work went.
+
+00:00:25.133 --> 00:00:31.000
+Postgres filtered out nearly two million
+rows looking for one customer’s open orders.
+
+00:00:31.000 --> 00:00:34.533
+Mirqab suggests a partial index for open orders.
+
+00:00:34.533 --> 00:00:38.967
+HypoPG lets the planner try that index without building it.
+
+00:00:38.967 --> 00:00:42.433
+Now build a test index on a separate staging database.
+
+00:00:42.433 --> 00:00:47.633
+The query touched just 24 blocks per call, down from 5,200.
+
+00:00:47.633 --> 00:00:51.167
+With the Slack bot connected, share the review with your team.
+
+00:00:51.167 --> 00:00:55.367
+The summary puts the staging results right below the pull request.
+
+00:00:55.367 --> 00:00:58.467
+Start the listener, then ask for SQL two.
+
+00:00:58.467 --> 00:01:03.500
+Mirqab replies from the attached report,
+without querying the database again.
+
+00:01:03.500 --> 00:01:06.833
+What about production? The pull request is still open.
+
+00:01:06.833 --> 00:01:12.967
+Open orders still average 140 milliseconds.
+Check again after the change ships.
+
+00:01:12.967 --> 00:01:15.833
+Start with the shop example in the repository.
+
+00:01:15.833 --> 00:01:20.500
+You can explore the whole report without connecting a database.

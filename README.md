@@ -1,22 +1,21 @@
-<p align="center">
-  <img src="docs/images/mirqab.png" alt="Mirqab (مرقاب) — a round mudbrick watchtower shining a light over the desert" width="900">
-</p>
-
-# Mirqab
+# <img src="assets/mirqab-database.svg" alt="" width="34" height="35" align="absmiddle"> Mirqab · مرقاب
 
 **Which PostgreSQL queries cost the most time, and did the last change help?**
-Mirqab (مرقاب, Arabic for *lookout post*) answers both in a local HTML report, slides or Slack.
+Mirqab reviews your database in read-only mode and shows the results in a local HTML report, slides or Slack.
 It works without an LLM.
 
-[**Watch the walkthrough (1m 21s)**](media/walkthrough.mp4) ·
-[Terminal setup recording](media/setup.mp4) ·
+In Arabic, **مرقاب** means *lookout post*. Watch Mirqab spot a query that scans 2,000,001 rows
+to return just 12 open orders.
+
+[![Watch the 20-second Mirqab trailer. A watchtower overlooks a PostgreSQL database with the orders table highlighted.](media/mirqab.webp)](media/mirqab.mp4?raw=true)
+
+[**Watch the trailer (20s)**](media/mirqab.mp4?raw=true) ·
+[Narrated walkthrough (1m 21s)](media/walkthrough.mp4) ·
+[Terminal setup](media/setup.mp4) ·
 [Sample slides](#did-the-change-help) ·
 [Setup guide](docs/setup.md)
 
-[![Watch the walkthrough. A scan of 2,000,001 rows returns just 12 open orders.](media/walkthrough.gif)](media/walkthrough.mp4)
-
-Follow one query from a slow scan to a staging test and a production follow-up.
-The narrated demo uses fictional shop data and a simulated Slack thread. [Chapters and captions](media/README.md#walkthrough)
+The videos use fictional shop data. [Trailer summary, walkthrough chapters and captions](media/README.md)
 
 ## Try the sample without a database
 

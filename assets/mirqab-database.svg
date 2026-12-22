@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Mirqab database" viewBox="0 0 96 100">
+  <style>
+    .base {fill: #101721} .orders {fill: #e92e0a}
+    @media (prefers-color-scheme:dark){.base {fill: #f4f7fb} .orders {fill: #ff4f2b}}
+  </style>
+  <ellipse class="base" cx="48" cy="18" rx="43" ry="16"/>
+  <path class="orders" d="M5 30C18 46 78 46 91 30V51C81 71 15 71 5 51Z"/>
+  <path class="base" d="M5 59C18 75 78 75 91 59V80C81 100 15 100 5 80Z"/>
+</svg>

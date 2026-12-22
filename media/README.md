@@ -1,8 +1,21 @@
 # Mirqab videos
 
+## Trailer
+
+[Watch Mirqab · مرقاب (20 seconds)](mirqab.mp4?raw=true) · [Animated preview](mirqab.webp)
+
+The watchtower represents **مرقاب**, a lookout post. The trailer uses music and on-screen text.
+The table rows and index diagram illustrate [finding 2 in the sample shop review](../clients/fixtures/review.json).
+
+- **0:02** A query for one customer's open orders scans 2,000,001 rows and returns 12.
+- **0:07** Mirqab suggests testing a partial index on `orders (customer_id)` for rows where `status = 'open'`.
+- **0:11** In the sample staging test, the query touches 24 shared blocks per call, down from 5,200.
+  The 99.5% reduction measures block activity on staging. Production latency still needs a separate check.
+- **0:17** Install Mirqab with `uv tool install mirqab` or [try the sample without a database](../README.md#try-the-sample-without-a-database).
+
 ## Walkthrough
 
-[Watch the narrated demo](walkthrough.mp4) · [English captions (WebVTT)](walkthrough.vtt) · [README preview](walkthrough.gif)
+[Watch the narrated demo](walkthrough.mp4) · [English captions (WebVTT)](walkthrough.vtt) · [Walkthrough preview](walkthrough.gif)
 
 Why did a query scan 2,000,001 rows to return 12 orders? Follow finding 2 in the
 [sample shop review](../clients/fixtures/review.json). The video includes on-screen captions.

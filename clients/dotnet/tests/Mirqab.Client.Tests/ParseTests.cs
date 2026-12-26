@@ -11,7 +11,7 @@ public class ParseTests
         var review = MirqabClient.Parse(Fixtures.Read(Fixtures.Review));
 
         Assert.Equal(1, review.Schema);
-        Assert.Equal("0.9.1", review.MirqabVersion);
+        Assert.Equal("0.9.2", review.MirqabVersion);
         Assert.Equal("shop", review.Database);
         Assert.Equal("fake://demo", review.Source);
         Assert.Equal("17.2", review.ServerVersion);

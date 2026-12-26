@@ -670,3 +670,57 @@ def test_cli_reads_stdin_and_reports_errors_as_json(cli_env):
 
 def test_schema_is_valid_draft_2020_12():
     jsonschema.Draft202012Validator.check_schema(SCHEMA)
+
+
+def test_staging_recovers_missing_equality_from_real_rows_without_exporting_them(staging):
+    made, options = staging
+    options["responses"].update(trial_stats=[], trial_joint_sample=[{"v0": "7284516"}])
+    source = prod_source()
+    c = C.compare(cfg(), source, QUERYID, AFTER)
+    assert c.verdict == COMPARE_IMPROVED, c.sentence
+    assert all("7284516" in text for text in made[0].answers + made[0].analyzed)
+    assert c.equivalence.sets[0].kind == "observed"
+    assert "7284516" not in json.dumps(comparison_to_dict(c)) + render_comparison(c)
+    assert all("trial_joint_sample" not in q and "7284516" not in q for q in source.queries)
+    assert all("4711" in q for q in measured_queries(source))
+
+
+def test_missing_staging_statistics_and_no_rows_cannot_authorize_a_rewrite(staging):
+    _, options = staging
+    options["responses"].update(trial_stats=[])
+    source = prod_source()
+    c = C.compare(cfg(), source, QUERYID, AFTER)
+    assert c.verdict == COMPARE_UNTESTED and "no sample value" in c.equivalence.reason
+    assert not measured_queries(source)
+
+
+def test_only_a_nonempty_equivalent_input_can_supply_the_timings(staging):
+    made, options = staging
+    options["responses"]["compare_answer"] = lambda q: answers(rows=(0, 0) if "4711" in q else (3, 3))(q)
+    c = C.compare(cfg(), prod_source(), QUERYID, AFTER)
+    assert c.verdict == COMPARE_IMPROVED
+    assert [a.rows_before for a in c.equivalence.sets] == [0, 3]
+    assert made[0].analyzed and all("2000" in q for q in made[0].analyzed)
+    assert "histogram" in c.staging.sample_values
+
+
+@pytest.mark.parametrize("mismatch", [True, False])
+def test_empty_statistics_samples_get_observed_alternatives_without_hiding_a_mismatch(staging, mismatch):
+    made, options = staging
+
+    def compare_rows(q):
+        if "812346" in q:
+            return answers(same=not mismatch)(q)
+        return answers(rows=(3, 3) if "812345" in q else (0, 0))(q)
+
+    options["responses"].update(compare_answer=compare_rows,
+                                trial_joint_sample=[{"v0": "812345"}, {"v0": "812346"}])
+    source = prod_source()
+    c = C.compare(cfg(), source, QUERYID, AFTER)
+    assert [a.rows_before for a in c.equivalence.sets] == [0, 0, 3, 3]
+    if mismatch:
+        assert c.verdict == COMPARE_NOT_EQUIVALENT
+        assert not measured_queries(source)
+    else:
+        assert c.verdict == COMPARE_IMPROVED
+        assert all("812345" in q for q in made[0].analyzed)

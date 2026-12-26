@@ -24,7 +24,7 @@ from mirqab.sources.metabase import MetabaseSource
 from mirqab.sources.postgres import PostgresSource
 from mirqab.state import StateStore
 
-PRESENCE = 'CREATE INDEX CONCURRENTLY "UserPresenceSessions_ConnectionId_partial" ON "UserPresenceSessions" ' \
+PRESENCE = 'CREATE INDEX CONCURRENTLY "CheckoutSessions_ConnectionId_partial" ON "CheckoutSessions" ' \
            '("ConnectionId") WHERE "DisconnectedAt" IS NULL;'
 ORDERS = "CREATE INDEX CONCURRENTLY orders_customer_id_partial ON orders (customer_id) WHERE status = 'open';"
 SIZE = 120 * 2**20
@@ -125,7 +125,7 @@ def test_config_accepts_only_auto_or_off(tmp_path):
 
 def test_would_use_and_would_not_use_with_costs_and_size():
     review, source = review_with(FakeHypopg(uses=("orders",)))
-    orders, presence = by_table(review)["orders"], by_table(review)["UserPresenceSessions"]
+    orders, presence = by_table(review)["orders"], by_table(review)["CheckoutSessions"]
     assert orders.hypothetical == HypotheticalResult("would_use", cost_before=orders.plan_cost, cost_after=8.4,
                                                      index_bytes=SIZE, plan_node="Bitmap Index Scan", plan_rows=40.0)
     assert orders.plan_cost == 61230.77
@@ -216,7 +216,7 @@ def test_a_plan_with_another_sessions_hypothetical_index_is_untested():
 def test_metabase_pid_mismatch_is_untested_and_cleanup_retries_in_the_right_session():
     hypopg = FakeHypopg(uses=(), pids=[1, 2, 2, 1])
     review, source = review_with(hypopg)
-    presence, orders = by_table(review)["UserPresenceSessions"], by_table(review)["orders"]
+    presence, orders = by_table(review)["CheckoutSessions"], by_table(review)["orders"]
     assert presence.hypothetical == HypotheticalResult("untested", reason="Metabase used different database sessions")
     assert orders.hypothetical.status == "would_not_use"
     assert hypopg.dropped == [13630, 13631] and hypopg.live == {}
@@ -226,7 +226,7 @@ def test_metabase_pid_mismatch_is_untested_and_cleanup_retries_in_the_right_sess
 
 def test_through_metabase_would_not_use_says_the_plans_session_is_unproven():
     review, _ = review_with(FakeHypopg(uses=("orders",)), one_session=False)
-    presence, orders = by_table(review)["UserPresenceSessions"], by_table(review)["orders"]
+    presence, orders = by_table(review)["CheckoutSessions"], by_table(review)["orders"]
     assert presence.hypothetical.status == "would_not_use"
     assert presence.hypothetical.reason == "through Metabase the session of the plan cannot be proven"
     assert orders.hypothetical.status == "would_use" and orders.hypothetical.reason == ""
@@ -241,7 +241,7 @@ def test_through_metabase_would_not_use_says_the_plans_session_is_unproven():
     review, _ = review_with(FakeHypopg(uses=()), one_session=False)
     assert by_table(review)["orders"].hypothetical.reason == "through Metabase the session of the plan cannot be proven"
     review, _ = review_with(FakeHypopg(uses=(), pids=[1, 2, 2, 1]), one_session=False)
-    assert by_table(review)["UserPresenceSessions"].hypothetical.reason == H.OTHER_SESSION
+    assert by_table(review)["CheckoutSessions"].hypothetical.reason == H.OTHER_SESSION
 
 
 def test_only_metabase_shares_sessions():
@@ -249,15 +249,15 @@ def test_only_metabase_shares_sessions():
 
 
 def test_a_plan_that_uses_the_index_proves_the_session_even_when_the_pids_differ():
-    review, _ = review_with(FakeHypopg(uses=("orders", "UserPresenceSessions"), pids=[1, 2, 2, 1]))
-    presence = by_table(review)["UserPresenceSessions"]
+    review, _ = review_with(FakeHypopg(uses=("orders", "CheckoutSessions"), pids=[1, 2, 2, 1]))
+    presence = by_table(review)["CheckoutSessions"]
     assert presence.hypothetical.status == "would_use" and presence.hypothetical.index_bytes is None
 
 
 def test_an_index_that_cannot_be_dropped_stops_the_remaining_findings():
     hypopg = FakeHypopg(uses=(), pids=[1, 2])
     review, source = review_with(hypopg)
-    presence, orders = by_table(review)["UserPresenceSessions"], by_table(review)["orders"]
+    presence, orders = by_table(review)["CheckoutSessions"], by_table(review)["orders"]
     assert presence.hypothetical.reason == H.OTHER_SESSION
     assert orders.hypothetical == HypotheticalResult("untested", reason=H.LINGERING)
     assert sum("hypopg_create_index" in q for q in source.queries) == 1
@@ -265,12 +265,12 @@ def test_an_index_that_cannot_be_dropped_stops_the_remaining_findings():
 
 
 def test_a_drop_error_keeps_would_use_but_stops_the_rest():
-    review, _ = review_with(FakeHypopg(uses=("UserPresenceSessions",), fail={"drop": SourceError("HTTP 502")}))
-    presence, orders = by_table(review)["UserPresenceSessions"], by_table(review)["orders"]
+    review, _ = review_with(FakeHypopg(uses=("CheckoutSessions",), fail={"drop": SourceError("HTTP 502")}))
+    presence, orders = by_table(review)["CheckoutSessions"], by_table(review)["orders"]
     assert presence.hypothetical.status == "would_use"
     assert orders.hypothetical.reason == H.LINGERING
     review, _ = review_with(FakeHypopg(uses=(), fail={"drop": SourceError("HTTP 502")}))
-    assert by_table(review)["UserPresenceSessions"].hypothetical.reason == ("could not drop the hypothetical index "
+    assert by_table(review)["CheckoutSessions"].hypothetical.reason == ("could not drop the hypothetical index "
                                                                            "(HTTP 502)")
 
 
@@ -381,10 +381,10 @@ def test_slack_summary_clause_and_thread_line():
     review, _ = review_with(FakeHypopg(uses=("orders",), pids=[1, 2, 2, 1]))
     report = render_slack(review)
     summary = report.summary_message()
-    orders, presence = by_table(review)["orders"], by_table(review)["UserPresenceSessions"]
+    orders, presence = by_table(review)["orders"], by_table(review)["CheckoutSessions"]
     assert (f"• *Problem:* {orders.reason}\n• *Change:* add a partial index on orders (customer_id).\n"
             "• *Tests:* Production planner: would use it.\n• *Expected saving:* ~20% of database time.\n") in summary
-    assert (f"• *Problem:* {presence.reason}\n• *Change:* add a partial index on UserPresenceSessions (ConnectionId).\n"
+    assert (f"• *Problem:* {presence.reason}\n• *Change:* add a partial index on CheckoutSessions (ConnectionId).\n"
             "• *Tests:* Production planner: could not ask.\n• *Expected saving:* not counted: neither the production "
             "planner nor staging tested the index.\n") in summary
     assert len(summary) <= SLACK_LIMIT

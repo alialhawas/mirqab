@@ -40,7 +40,7 @@ BEFORE = ("SELECT o.id, (SELECT max(i.price) FROM order_items i WHERE i.order_id
           "FROM orders o WHERE o.customer_id = $1 ORDER BY o.id LIMIT $2")
 AFTER = ("SELECT o.id, max(i.price) AS top, min(i.price) AS low FROM orders o "
          "LEFT JOIN order_items i ON i.order_id = o.id WHERE o.customer_id = $1 GROUP BY o.id ORDER BY o.id LIMIT $2")
-PRESENCE = ('UPDATE "UserPresenceSessions" AS u SET "EndReason" = $1, "DisconnectedAt" = $2 '
+PRESENCE = ('UPDATE "CheckoutSessions" AS u SET "EndReason" = $1, "DisconnectedAt" = $2 '
             'WHERE u."ConnectionId" = $3 AND u."DisconnectedAt" IS NULL')
 TRIAL_DSN = "postgresql://mirqab_trial:stagingSECRET99@staging.internal:5432/staging"
 DSN = "postgresql://reader:hunter2hunter2@db.internal:5432/shop"
@@ -90,7 +90,7 @@ def prod_source(*, mean_ms: float = 40.0, before_cost: float = 7629.0, after_cos
         (P.MEASURED_PREFIX + "SELECT o.id, max(", [joined(30, 0.4)]),
         ("i WHERE i.order_id = o.id) AS top", [before_plan]),
         ("LEFT JOIN order_items", [after_plan]),
-        ('UPDATE "UserPresenceSessions"', [plan("Update", 50.0, relation="UserPresenceSessions")]),
+        ('UPDATE "CheckoutSessions"', [plan("Update", 50.0, relation="CheckoutSessions")]),
     ]
     return FakeSource(rows, explains, supports_generic_plan=generic)
 
@@ -105,7 +105,7 @@ def answers(*, same: bool = True, rows: tuple[int, int] = (3, 3), ordered_same: 
 def staging_plans() -> dict:
     return {"(SELECT max": (subplans(5_200, 210.0), subplans(5_200, 210.0)),
             "max(i.price) AS top": (joined(24, 0.3), joined(24, 0.3)),
-            "UserPresenceSessions": (plan("Seq Scan", 900.0, relation="UserPresenceSessions", blocks=900,
+            "CheckoutSessions": (plan("Seq Scan", 900.0, relation="CheckoutSessions", blocks=900,
                                           ms=20.0),) * 2}
 
 
@@ -309,9 +309,9 @@ def test_kinds_must_match_and_be_comparable():
 
 def test_an_update_compares_the_rows_it_changes():
     assert C.answer_form(PRESENCE, "UPDATE") == (
-        'SELECT DISTINCT u.tableoid, u.ctid FROM "UserPresenceSessions" AS u '
+        'SELECT DISTINCT u.tableoid, u.ctid FROM "CheckoutSessions" AS u '
         'WHERE u."ConnectionId" = $3 AND u."DisconnectedAt" IS NULL')
-    assert C.measured_form(PRESENCE, "UPDATE") == ('SELECT 1 FROM "UserPresenceSessions" AS u WHERE '
+    assert C.measured_form(PRESENCE, "UPDATE") == ('SELECT 1 FROM "CheckoutSessions" AS u WHERE '
                                                    'u."ConnectionId" = $3 AND u."DisconnectedAt" IS NULL')
     assert C.answer_form("DELETE FROM orders WHERE id = $1", "DELETE") == \
         "SELECT DISTINCT orders.tableoid, orders.ctid FROM orders WHERE id = $1"

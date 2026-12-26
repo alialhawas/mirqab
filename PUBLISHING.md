@@ -35,8 +35,14 @@ git tag v<version>
 git push origin v<version>
 ```
 
-The workflow stops if the tag does not match the version in `pyproject.toml`, then runs the tests, builds,
-checks and uploads.
+The release tag must match the version in `pyproject.toml` and point to a commit on `dev`.
+The verification job scans for secrets, checks the lockfile, runs lint and tests, then builds and scans
+the distributions. Only the separate publishing job can request the PyPI identity token.
+It downloads the verified distributions without checking out or running the project.
+
+Review `PYPI.md` as the public package description. The repository README and trailer are separate.
+Inspect both archives before tagging. With GitHub branch protection available, require the
+`verify` check on `dev`, disallow force pushes and deletions, and enable secret scanning and push protection.
 
 ### Uploading from a terminal instead
 
@@ -132,6 +138,6 @@ press Publish (or Drop to cancel). It appears on Maven Central some minutes late
 ## Before the first public release
 
 - The package pages link to https://github.com/alialhawas/mirqab. While the repository is private those
-  links do not open, and the README logo does not show on PyPI.
+  links do not open, and PyPI shows the standalone package description.
 - The source archive on PyPI contains the source code, so publishing the Python package makes the code
   public whatever the repository's visibility is.

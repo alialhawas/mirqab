@@ -53,9 +53,9 @@ def test_summary_is_short_and_numbered(review):
         assert re.fullmatch(r"\*\d+\. .+ · \d[\d.]*%\*", lines[i])
         assert lines[i + 1] == f"• *Problem:* {esc(f.reason)}"
         assert lines[i - 1] == ""
-    assert ("*1. UPDATE on UserPresenceSessions · 46%*\n"
+    assert ("*1. UPDATE on CheckoutSessions · 46%*\n"
             "• *Problem:* Index scan reads 507 blocks per call to return 1 row.\n"
-            "• *Change:* add a partial index on UserPresenceSessions (ConnectionId).\n"
+            "• *Change:* add a partial index on CheckoutSessions (ConnectionId).\n"
             "• *Expected saving:* not counted: neither the production planner nor staging tested the index.\n\n"
             ) in summary
     assert ("*3. GetCurrentUser · 8.4%*\n• *Problem:* Called 900,000 times a day at 0.6 ms each.\n"
@@ -301,8 +301,8 @@ def test_join_then_filter_renders_without_a_suggested_index():
     from mirqab.models import PeriodStatement, Review
 
     stmt = PeriodStatement("app", "9", 70_000, 2_100_000.0, 1_260_000, 822_990_000, 0, 0.0, EVENTS_JOIN, 14.0)
-    diag = Diagnosis("join_then_filter", "The plan walks ConversationEvents and, for each row, looks up its "
-                                         "Conversations row by PK_Conversations.",
+    diag = Diagnosis("join_then_filter", "The plan walks TicketEvents and, for each row, looks up its "
+                                         "Tickets row by PK_Tickets.",
                      reason="Filters after a row-by-row join: 11,757 blocks per call for 18 rows.")
     finding = make_finding(1, stmt, diag, 40.0, [], "placeholder plan")
     review = Review(database="db", source_name="s", server_version="17",
@@ -310,16 +310,16 @@ def test_join_then_filter_renders_without_a_suggested_index():
     markdown = render_markdown(review)
     assert "- Diagnosis: `join_then_filter` — joins row by row, filters after the join" in markdown
     assert "Suggested index" not in markdown and "Consequences:" not in markdown
-    assert ("1. **SELECT on ConversationEvents, Conversations** — 40% of database time — Filters after a "
+    assert ("1. **SELECT on TicketEvents, Tickets** — 40% of database time — Filters after a "
             "row-by-row join: 11,757 blocks per call for 18 rows.") in markdown
     report = render_slack(review)
-    assert ("*1. SELECT on ConversationEvents, Conversations · 40%*\n"
+    assert ("*1. SELECT on TicketEvents, Tickets · 40%*\n"
             "• *Problem:* Filters after a row-by-row join: 11,757 blocks per call for 18 rows.\n"
             "• *Change:* none proposed; needs a manual EXPLAIN (ANALYZE, BUFFERS).") in report.summary
     detail = report.details[1]
-    assert detail.startswith("*Finding 1 of 1 · SELECT on ConversationEvents, Conversations*\n"
+    assert detail.startswith("*Finding 1 of 1 · SELECT on TicketEvents, Tickets*\n"
                              "> *Joins row by row, filters after the join*\n")
-    assert "*What is wrong*\nThe plan walks ConversationEvents" in detail
+    assert "*What is wrong*\nThe plan walks TicketEvents" in detail
     assert "What to try" not in detail and "CREATE INDEX" not in detail
     assert "What the change touches" not in detail
     assert detail.endswith("```\n_Plan: placeholder plan_")
@@ -437,14 +437,14 @@ def test_summary_shortens_labels_with_more_than_two_tables():
 
 def test_finding_with_a_candidate_index_shows_what_to_try_and_its_reach(review):
     detail = render_slack(review).details[1]
-    assert detail.startswith("*Finding 1 of 7 · UPDATE on UserPresenceSessions*\n"
+    assert detail.startswith("*Finding 1 of 7 · UPDATE on CheckoutSessions*\n"
                              "> *Reads many rows through an index to return few*\n\n")
     assert "*46%* of database time (11.6 h) · *83,000* calls/day (1,162,000 in the period) · *36 ms* per call\n" \
            "507 blocks per call · 1 row per call · disk time 5.0%\n" in detail
     assert "\n*What to try* · candidate, test on a copy of the database before applying\n```CREATE INDEX " in detail
-    assert ("*What the change touches*\n• Table UserPresenceSessions: ~3.1M rows, 1.2 GB, 4 existing indexes\n"
+    assert ("*What the change touches*\n• Table CheckoutSessions: ~3.1M rows, 1.2 GB, 4 existing indexes\n"
             "• Writes that maintain one more index entry: INSERT 83,000 calls/day\n"
-            "• Reads whose plan may change: SELECT on UserPresenceSessions 20,000 calls/day (0.6%)\n"
+            "• Reads whose plan may change: SELECT on CheckoutSessions 20,000 calls/day (0.6%)\n"
             "• Benefit is at most 46% of database time (this statement's share; an upper bound)") in detail
     for old in ("Why it is slow", "Evidence:", "Consequences", "◦", " — "):
         assert old not in detail
@@ -531,28 +531,28 @@ def test_split_messages_stay_valid_under_the_limit(review):
     assert any(p.startswith("*What to try*") for p in parts)
 
 
-VOXA_FINDINGS = [
-    ('SELECT count(*) FROM "WhatsAppMessages" w JOIN "WhatsAppSourceAttributions" a ON a."Id" = w."Id" '
-     'JOIN "WhatsAppSessions" s ON s."Id" = w."Id" JOIN "WhatsAppBusinessAccounts" b ON b."Id" = w."Id"', 6.6,
+SHOP_FINDINGS = [
+    ('SELECT count(*) FROM "ShipmentEvents" w JOIN "ShipmentLabels" a ON a."Id" = w."Id" '
+     'JOIN "ShippingZones" s ON s."Id" = w."Id" JOIN "ShippingPartners" b ON b."Id" = w."Id"', 6.6,
      "Index scan reads 17,883 blocks per call to return 0.77 rows."),
-    ('SELECT count(*) FROM "CallContactSuggestions" c JOIN "Calls" c0 ON c."CallId" = c0."Id"', 4.4,
+    ('SELECT count(*) FROM "SaleItems" c JOIN "Sales" c0 ON c."SaleId" = c0."Id"', 4.4,
      "Filters after a row-by-row join: 11,916 blocks per call for 1 row."),
-    ('SELECT count(*) FROM "ConversationEvents" c JOIN "Conversations" c0 ON c."ConversationId" = c0."Id"', 2.9,
+    ('SELECT count(*) FROM "TicketEvents" c JOIN "Tickets" c0 ON c."TicketId" = c0."Id"', 2.9,
      "Filters after a row-by-row join: 4,732 blocks per call for 1 row."),
-    ('SELECT count(*) FROM "Contacts" c WHERE NOT EXISTS (SELECT 1 FROM "BlockedContacts" b '
-     'WHERE b."ContactId" = c."Id")', 2.5, "Called 84,010 times a day at 44 ms each."),
-    ('UPDATE "UserPresenceSessions" SET "EndReason" = $1 WHERE "ConnectionId" = $2', 2.5,
+    ('SELECT count(*) FROM "Buyers" c WHERE NOT EXISTS (SELECT 1 FROM "BlockedBuyers" b '
+     'WHERE b."BuyerId" = c."Id")', 2.5, "Called 84,010 times a day at 44 ms each."),
+    ('UPDATE "CheckoutSessions" SET "EndReason" = $1 WHERE "ConnectionId" = $2', 2.5,
      "Index scan reads 527 blocks per call to return 1 row."),
-    ('SELECT c."Id" FROM "ConversationEvents" c JOIN "Conversations" c0 ON c."ConversationId" = c0."Id"', 2.2,
+    ('SELECT c."Id" FROM "TicketEvents" c JOIN "Tickets" c0 ON c."TicketId" = c0."Id"', 2.2,
      "Filters after a row-by-row join: 2,689 blocks per call for 21 rows."),
-    ('SELECT count(*) FROM "WhatsAppMessages" w WHERE w."WorkspaceId" = $1', 2.0,
+    ('SELECT count(*) FROM "ShipmentEvents" w WHERE w."StoreId" = $1', 2.0,
      "Reads 1,590 blocks per call; no known pattern matched."),
-    ('SELECT c."Id" FROM "Contacts" AS c WHERE c."WorkspaceId" = $1', 1.5,
+    ('SELECT c."Id" FROM "Buyers" AS c WHERE c."StoreId" = $1', 1.5,
      "Called 213,683 times a day at 11 ms each."),
 ]
 
 
-def voxa_review(**kw):
+def shop_review(**kw):
     from datetime import UTC, datetime
 
     from mirqab.analyze.statements import FIRST_RUN_NOTE, Diagnosis, make_finding
@@ -569,8 +569,8 @@ def voxa_review(**kw):
     )
 
     findings = []
-    for rank, (query, share, reason) in enumerate(VOXA_FINDINGS, start=1):
-        stmt = PeriodStatement("voxa", str(rank), 3_838_838, 168_000_000.0, 3_838_838, 24_000_000_000, 0, 0.0,
+    for rank, (query, share, reason) in enumerate(SHOP_FINDINGS, start=1):
+        stmt = PeriodStatement("shop", str(rank), 3_838_838, 168_000_000.0, 3_838_838, 24_000_000_000, 0, 0.0,
                                query, 46.0)
         findings.append(make_finding(rank, stmt, Diagnosis("review_manually", "x", reason=reason), share, [], ""))
     hygiene = Hygiene(
@@ -578,15 +578,15 @@ def voxa_review(**kw):
         duplicates=[DuplicateIndex(_index(100 + i, f"dup_{i}"), _index(200 + i, f"wide_{i}")) for i in range(33)],
         fk_missing=[MissingFkIndex(ForeignKeyInfo(400 + i, f"fk_{i}", 1, "public", "t", "u", ["u_id"]), 10.0)
                     for i in range(2)])
-    inactive = [InactiveStatement("SELECT on ConversationEvents, Conversations, Calls", 4.3, 699_016, 46.0, 78_000)
+    inactive = [InactiveStatement("SELECT on TicketEvents, Tickets, Sales", 4.3, 699_016, 46.0, 78_000)
                 for _ in range(6)]
     reason = "first run: figures cover 46 days since the statistics were last reset"
     period = Period([], datetime(2026, 10, 9, 21, 13, tzinfo=UTC), datetime(2026, 11, 24, 13, 56, tzinfo=UTC),
                     first_run=True, reason=reason)
     defaults = dict(
-        database="Voxa", source_name="s", server_version="17", generated_at=datetime(2026, 11, 24, tzinfo=UTC),
+        database="Shop", source_name="s", server_version="17", generated_at=datetime(2026, 11, 24, tzinfo=UTC),
         period=period, findings=findings, hygiene=hygiene, inactive=inactive,
-        previous_reading=datetime(2026, 11, 24, 0, 15, tzinfo=UTC), app_roles=["voxa"],
+        previous_reading=datetime(2026, 11, 24, 0, 15, tzinfo=UTC), app_roles=["shop"],
         ignored_roles={"metabase_user": "this tool's reader role", "postgres": "not listed in app_roles"},
         notes=[f"{reason} (2026-10-10, from pg_stat_statements_info.stats_reset)", FIRST_RUN_NOTE,
                "Plans use placeholder values."])
@@ -595,20 +595,20 @@ def voxa_review(**kw):
 
 
 def test_summary_of_eight_real_shaped_findings_is_short():
-    report = render_slack(voxa_review())
+    report = render_slack(shop_review())
     summary = report.summary_message()
     assert len(summary) < 2000
     assert summary.splitlines()[:8] == [
-        "*Mirqab review: Voxa* · 2026-10-09 to 2026-11-24 (46 days)",
+        "*Mirqab review: Shop* · 2026-10-09 to 2026-11-24 (46 days)",
         "• 8 findings cover 25% of database time.",
         "• First run: totals since the pg_stat_statements reset.",
         "• Not ranked: 6 statements that stopped running since the last reading.",
         "",
-        "*1. SELECT on WhatsAppMessages +3 · 6.6%*",
+        "*1. SELECT on ShipmentEvents +3 · 6.6%*",
         "• *Problem:* Index scan reads 17,883 blocks per call to return 0.77 rows.",
         "• *Change:* none proposed; needs a manual EXPLAIN (ANALYZE, BUFFERS).",
     ]
-    assert summary.endswith("\n*8. SELECT on Contacts · 1.5%*\n• *Problem:* Called 213,683 times a day at 11 ms "
+    assert summary.endswith("\n*8. SELECT on Buyers · 1.5%*\n• *Problem:* Called 213,683 times a day at 11 ms "
                             "each.\n• *Change:* none proposed; needs a manual EXPLAIN (ANALYZE, BUFFERS).\n\n"
                             "*Indexes*\n• Unused: 5 (1.3 GB)\n• Duplicates: 33\n• Foreign keys without an index: 2\n"
                             "_Full detail in the thread._")
@@ -618,7 +618,7 @@ def test_roles_thresholds_and_first_run_text_move_to_report_details():
     from mirqab.analyze.statements import FIRST_RUN_NOTE
     from mirqab.models import LlmExplanations
 
-    review = voxa_review(llm=LlmExplanations(model="m-1", overview="Two joins take most of the time."),
+    review = shop_review(llm=LlmExplanations(model="m-1", overview="Two joins take most of the time."),
                          roles_auto_selected=True)
     report = render_slack(review)
     summary, details = report.summary, report.details[0]
@@ -639,7 +639,7 @@ def test_roles_thresholds_and_first_run_text_move_to_report_details():
         "• Plans use placeholder values.\n\n"
         "*Overview*\nTwo joins take most of the time.\n\n"
         "*Roles*\n"
-        "• Reviewed: voxa (picked automatically)\n"
+        "• Reviewed: shop (picked automatically)\n"
         "• Ignored: metabase_user (this tool's reader role) · postgres (not listed in app_roles)\n\n"
         "*Thresholds*\n"
         "• Minimum 1,000 calls and 1.0% of the reviewed roles' time in the period. Percentages are of the "
@@ -647,9 +647,9 @@ def test_roles_thresholds_and_first_run_text_move_to_report_details():
         "*No longer running*\n"
         "6 statements had no calls since the previous reading (2026-11-24 00:15 UTC), where about 468,000 were "
         "expected. They are not ranked: their code was probably changed or removed.\n"
-        + "• SELECT on ConversationEvents, Conversations, Calls · 4.3% of database time in the period · "
+        + "• SELECT on TicketEvents, Tickets, Sales · 4.3% of database time in the period · "
           "15,196 calls/day in the period\n" * 5
-        + "• SELECT on ConversationEvents, Conversations, Calls · 4.3% of database time in the period · "
+        + "• SELECT on TicketEvents, Tickets, Sales · 4.3% of database time in the period · "
           "15,196 calls/day in the period\n\n"
         "_Explanations written by m-1 from the measurements shown. Verify before acting._")
     assert report.details[1].startswith("*Finding 1 of 8 · ")
@@ -658,7 +658,7 @@ def test_roles_thresholds_and_first_run_text_move_to_report_details():
 def test_report_details_states_the_first_run_even_without_notes():
     from mirqab.analyze.statements import FIRST_RUN_NOTE
 
-    details = render_slack(voxa_review(notes=[], inactive_unchecked=True)).details[0]
+    details = render_slack(shop_review(notes=[], inactive_unchecked=True)).details[0]
     assert ("*Period*\n• 2026-10-09 21:13 UTC to 2026-11-24 13:56 UTC · 46 days\n"
             "• First run: figures cover 46 days since the statistics were last reset\n"
             f"• {FIRST_RUN_NOTE}\n\n*Roles*") in details
@@ -667,12 +667,12 @@ def test_report_details_states_the_first_run_even_without_notes():
 def test_tail_lines_appear_only_when_they_have_something_to_say():
     from mirqab.models import Hygiene, InactiveStatement, IndexInfo
 
-    quiet = render_slack(voxa_review(inactive=[], hygiene=Hygiene())).summary
+    quiet = render_slack(shop_review(inactive=[], hygiene=Hygiene())).summary
     assert "Not ranked" not in quiet
     assert quiet.endswith("\n\n*Indexes*\n• Nothing to report.")
     invalid = IndexInfo(1, 1, "public", "t", "bad", "CREATE INDEX bad", 2**20, 0, None, False, False, False, False,
                         "btree", None, ["c"], ["int4_ops"], False)
-    one = render_slack(voxa_review(hygiene=Hygiene(invalid=[invalid]),
+    one = render_slack(shop_review(hygiene=Hygiene(invalid=[invalid]),
                                    inactive=[InactiveStatement("UPDATE on Stages", 4.6, 1, 46.0, 60)])).summary
     assert "\n• Not ranked: 1 statement that stopped running since the last reading.\n" in one
     assert one.endswith("\n\n*Indexes*\n• Invalid: 1")
@@ -682,9 +682,9 @@ def test_tail_lines_appear_only_when_they_have_something_to_say():
 def test_review_without_findings_still_reports():
     from mirqab.models import Hygiene
 
-    report = render_slack(voxa_review(findings=[], inactive=[], hygiene=Hygiene()))
+    report = render_slack(shop_review(findings=[], inactive=[], hygiene=Hygiene()))
     assert report.summary_message() == (
-        "*Mirqab review: Voxa* · 2026-10-09 to 2026-11-24 (46 days)\n"
+        "*Mirqab review: Shop* · 2026-10-09 to 2026-11-24 (46 days)\n"
         "• No statement passed the thresholds this period.\n"
         "• First run: totals since the pg_stat_statements reset.\n\n"
         "*Indexes*\n• Nothing to report.\n_Full detail in the thread._")
@@ -694,8 +694,8 @@ def test_review_without_findings_still_reports():
 def test_stopped_review_is_the_title_and_the_stop_message():
     from mirqab.pipeline import PSS_HELP
 
-    report = render_slack(voxa_review(period=None, findings=[], stopped=PSS_HELP))
-    assert report.summary == f"*Mirqab review: Voxa*\n\n{esc(PSS_HELP)}"
+    report = render_slack(shop_review(period=None, findings=[], stopped=PSS_HELP))
+    assert report.summary == f"*Mirqab review: Shop*\n\n{esc(PSS_HELP)}"
     assert report.details == []
     assert report.thread_messages() == [report.summary]
     assert report.webhook_message("r.md") == report.summary + "\n\n_Full report: r.md_"
@@ -705,8 +705,8 @@ def test_a_long_review_compacts_from_the_last_finding_and_stays_under_the_limit(
     from mirqab.report_slack import ATTACHED_POINTER
 
     long_reason = "Reads a great many blocks per call for very few rows, " * 6 + "and so on."
-    monkeypatch.setitem(globals(), "VOXA_FINDINGS", [(q, share, long_reason) for q, share, _ in VOXA_FINDINGS * 3])
-    review = voxa_review()
+    monkeypatch.setitem(globals(), "SHOP_FINDINGS", [(q, share, long_reason) for q, share, _ in SHOP_FINDINGS * 3])
+    review = shop_review()
     report = render_slack(review)
     for text in (report.summary_message(), report.summary_message(attached=True)):
         assert len(text) <= SLACK_LIMIT
@@ -724,9 +724,9 @@ def test_a_long_review_compacts_from_the_last_finding_and_stays_under_the_limit(
 def twelve_findings(**kw):
     from mirqab.models import ProjectionTotal
 
-    findings = VOXA_FINDINGS + VOXA_FINDINGS[:4]
-    review = voxa_review(**kw)
-    extra = voxa_review().findings[:4]
+    findings = SHOP_FINDINGS + SHOP_FINDINGS[:4]
+    review = shop_review(**kw)
+    extra = shop_review().findings[:4]
     for rank, f in enumerate(extra, start=9):
         f.rank = rank
         f.statement.queryid = str(rank)
@@ -737,12 +737,12 @@ def twelve_findings(**kw):
     return review
 
 
-def pr_followup(queryid: str, url: str, label: str = "SELECT on Contacts", tables=(), rank=None):
+def pr_followup(queryid: str, url: str, label: str = "SELECT on Buyers", tables=(), rank=None):
     from datetime import UTC, datetime
 
     from mirqab.models import DECISION_PR, FOLLOWUP_IN_PROGRESS, Decision, Followup
 
-    return Followup(label, queryid, "voxa", 2, datetime(2026, 11, 10, tzinfo=UTC), FOLLOWUP_IN_PROGRESS,
+    return Followup(label, queryid, "shop", 2, datetime(2026, 11, 10, tzinfo=UTC), FOLLOWUP_IN_PROGRESS,
                     tables=list(tables), current_rank=rank, decision=Decision(DECISION_PR, pr_url=url))
 
 
@@ -750,28 +750,28 @@ def test_short_summary_spaces_each_top_finding_and_stays_short():
     from mirqab.report_slack import SHORT_ATTACHED_POINTER, STYLE_SHORT
 
     review = twelve_findings()
-    review.findings[0].candidate_index = 'CREATE INDEX "IX_Contacts_WorkspaceId" ON "Contacts" ("WorkspaceId") ' \
+    review.findings[0].candidate_index = 'CREATE INDEX "IX_Buyers_StoreId" ON "Buyers" ("StoreId") ' \
                                          'WHERE "IsDeleted" = false'
     report = render_slack(review, STYLE_SHORT)
     text = report.summary_message(attached=True)
     assert len(text) <= 1200
     assert text == "\n".join([
-        "*Mirqab review: Voxa* · 2026-10-09 to 2026-11-24 (46 days)",
+        "*Mirqab review: Shop* · 2026-10-09 to 2026-11-24 (46 days)",
         "12 findings · 41% of database time · expected saving ~7.9% · totals since the statistics reset",
         "",
-        "*1. WhatsAppMessages +3 · 6.6%*",
-        "• *Change:* add a partial index on Contacts (WorkspaceId)",
+        "*1. ShipmentEvents +3 · 6.6%*",
+        "• *Change:* add a partial index on Buyers (StoreId)",
         "",
-        "*2. CallContactSuggestions, Calls · 4.4%*",
+        "*2. SaleItems, Sales · 4.4%*",
         "• *Change:* none proposed",
         "",
-        "*3. ConversationEvents, Conversations · 2.9%*",
+        "*3. TicketEvents, Tickets · 2.9%*",
         "• *Change:* none proposed",
         "",
-        "*4. Contacts, BlockedContacts · 2.5%*",
+        "*4. Buyers, BlockedBuyers · 2.5%*",
         "• *Change:* none proposed",
         "",
-        "*5. UserPresenceSessions · 2.5%*",
+        "*5. CheckoutSessions · 2.5%*",
         "• *Change:* none proposed",
         "",
         "_+7 more in the full report_",
@@ -791,13 +791,13 @@ def test_short_summary_drops_what_does_not_apply():
     from mirqab.models import Hygiene, Period
     from mirqab.report_slack import STYLE_SHORT
 
-    review = voxa_review(hygiene=Hygiene())
+    review = shop_review(hygiene=Hygiene())
     review.findings = review.findings[:3]
     review.period = Period([], review.period.start, review.period.end, first_run=False)
     text = render_slack(review, STYLE_SHORT).summary
     assert text.splitlines()[1] == "3 findings · 14% of database time"
     assert "more in the full report" not in text and "Indexes" not in text and "Other pull requests" not in text
-    assert text.split("\n\n")[-1] == "*3. ConversationEvents, Conversations · 2.9%*\n• *Change:* none proposed"
+    assert text.split("\n\n")[-1] == "*3. TicketEvents, Tickets · 2.9%*\n• *Change:* none proposed"
     assert len(text.split("\n\n")) == 4
 
 
@@ -806,11 +806,11 @@ def test_short_summary_keeps_the_stopped_and_the_empty_messages():
     from mirqab.pipeline import PSS_HELP
     from mirqab.report_slack import STYLE_SHORT
 
-    stopped = voxa_review(period=None, findings=[], stopped=PSS_HELP)
+    stopped = shop_review(period=None, findings=[], stopped=PSS_HELP)
     assert render_slack(stopped, STYLE_SHORT) == render_slack(stopped)
-    empty = render_slack(voxa_review(findings=[], inactive=[], hygiene=Hygiene()), STYLE_SHORT)
+    empty = render_slack(shop_review(findings=[], inactive=[], hygiene=Hygiene()), STYLE_SHORT)
     assert empty.summary_message() == (
-        "*Mirqab review: Voxa* · 2026-10-09 to 2026-11-24 (46 days)\n"
+        "*Mirqab review: Shop* · 2026-10-09 to 2026-11-24 (46 days)\n"
         "• No statement passed the thresholds this period.\n"
         "• First run: totals since the pg_stat_statements reset.\n\n"
         "*Indexes*\n• Nothing to report.")
@@ -819,14 +819,14 @@ def test_short_summary_keeps_the_stopped_and_the_empty_messages():
 def test_a_long_change_is_cut_on_its_own_bullet():
     from mirqab.report_slack import SHORT_CHANGE, STYLE_SHORT
 
-    review = voxa_review()
+    review = shop_review()
     cols = ", ".join(f'"VeryLongColumnName{i}"' for i in range(20))
-    review.findings[0].candidate_index = f'CREATE INDEX ix ON "WhatsAppMessages" ({cols})'
+    review.findings[0].candidate_index = f'CREATE INDEX ix ON "ShipmentEvents" ({cols})'
     lines = render_slack(review, STYLE_SHORT).summary.split("\n\n")[1].splitlines()
-    assert lines[0] == "*1. WhatsAppMessages +3 · 6.6%*"
+    assert lines[0] == "*1. ShipmentEvents +3 · 6.6%*"
     change = lines[1].removeprefix("• *Change:* ")
     assert len(change) == SHORT_CHANGE and change.endswith("…")
-    assert change.startswith("add an index on WhatsAppMessages (VeryLongColumnName0, VeryLongColumnName1")
+    assert change.startswith("add an index on ShipmentEvents (VeryLongColumnName0, VeryLongColumnName1")
 
 
 def test_a_recorded_pull_request_is_a_bullet_of_its_finding_and_the_others_get_a_section():
@@ -834,27 +834,27 @@ def test_a_recorded_pull_request_is_a_bullet_of_its_finding_and_the_others_get_a
 
     review = twelve_findings()
     review.followups = [
-        pr_followup("4", "https://github.com/org/repo/pull/12", "SELECT on Contacts, BlockedContacts"),
-        pr_followup("9", "https://github.com/org/repo/pull/15", "SELECT on public.WhatsAppMessages", rank=9),
+        pr_followup("4", "https://github.com/org/repo/pull/12", "SELECT on Buyers, BlockedBuyers"),
+        pr_followup("9", "https://github.com/org/repo/pull/15", "SELECT on public.ShipmentEvents", rank=9),
         pr_followup("77", "https://git.example.com/org/repo/merge_requests/new?a=1&b=2", "GetCurrentUser"),
         pr_followup("78", "https://github.com/org/repo/pull/16/", "UPDATE on Stages", ["public.Stages"]),
         pr_followup("79", "https://github.com/org/repo/pull/17", "UPDATE on Stages"),
         pr_followup("79", "https://github.com/org/repo/pull/17", "UPDATE on Stages"),
     ]
     blocks = render_slack(review, STYLE_SHORT).summary.split("\n\n")
-    assert blocks[4] == ("*4. Contacts, BlockedContacts · 2.5%*\n• *Change:* none proposed\n"
+    assert blocks[4] == ("*4. Buyers, BlockedBuyers · 2.5%*\n• *Change:* none proposed\n"
                          "• *Pull request:* <https://github.com/org/repo/pull/12|PR #12>")
     assert blocks[6] == "_+7 more in the full report_"
     assert blocks[7] == "\n".join([
         "*Other pull requests*",
-        "• <https://github.com/org/repo/pull/15|PR #15> · 9. WhatsAppMessages",
+        "• <https://github.com/org/repo/pull/15|PR #15> · 9. ShipmentEvents",
         "• <https://git.example.com/org/repo/merge_requests/new?a=1&amp;b=2|pull request> · GetCurrentUser",
         "• <https://github.com/org/repo/pull/16/|PR #16> · Stages",
         "• +1 more"])
     assert blocks[8].startswith("*Indexes*\n• ") and len(blocks) == 9
 
 
-WORST_TABLES = ["public.WhatsAppMessages", "public.ConversationEvents"]
+WORST_TABLES = ["public.ShipmentEvents", "public.TicketEvents"]
 
 
 def worst_case_review(by: str = "index", url_length: int = 0):
@@ -865,7 +865,7 @@ def worst_case_review(by: str = "index", url_length: int = 0):
     review = twelve_findings()
     cols = ", ".join(f'"VeryLongColumnName{i}"' for i in range(20))
     for i, f in enumerate(review.findings[:5]):
-        f.candidate_index = f'CREATE INDEX ix ON "WhatsAppMessages" ({cols})'
+        f.candidate_index = f'CREATE INDEX ix ON "ShipmentEvents" ({cols})'
         f.tables = WORST_TABLES
         f.attempts = [Attempt(by, "a <b> & c " + "y" * 290, datetime(2026, 12, 12, tzinfo=UTC))]
         if url_length:
@@ -881,7 +881,7 @@ def test_the_worst_case_short_summary_fits_one_slack_message():
     report = render_slack(worst_case_review(), STYLE_SHORT)
     assert len(report.summary) <= SUMMARY_LIMIT
     for text in (report.summary_message(), report.summary_message(attached=True),
-                 report.webhook_message("/reports/a-long-path/voxa.md")):
+                 report.webhook_message("/reports/a-long-path/shop.md")):
         assert len(text) <= SLACK_LIMIT
     assert report.thread_messages() == [report.summary]
     blocks = report.summary.split("\n\n")
@@ -914,7 +914,7 @@ def test_the_short_style_without_files_write_posts_the_summary_and_one_note():
 
     from mirqab.report_slack import STYLE_SHORT
 
-    report = render_slack(voxa_review(), STYLE_SHORT)
+    report = render_slack(shop_review(), STYLE_SHORT)
     slack = FakeSlack(scopes=("chat:write",))
     result = BotTransport(TOKEN, "C0123ABCD", transport=slack.transport).send_report(report, attachments())
     note = ("The slides and the HTML report were not attached: the bot token lacks the files:write scope. To attach "
@@ -941,11 +941,11 @@ def test_the_short_webhook_message_names_the_report_file():
     posted = []
     hook = WebhookTransport(WEBHOOK, transport=httpx.MockTransport(
         lambda r: posted.append(json.loads(r.content)) or httpx.Response(200, text="ok")))
-    report = render_slack(voxa_review(), STYLE_SHORT)
-    assert hook.send_report(report, "/reports/voxa.md").messages == 1
-    assert posted[0]["text"] == report.summary + "\n\n_Detail in the full report: /reports/voxa.md_"
-    assert posted[0]["blocks"] == report.webhook_blocks("/reports/voxa.md")
-    assert "/reports/voxa.md" in posted[0]["blocks"][-1]["elements"][0]["text"]
+    report = render_slack(shop_review(), STYLE_SHORT)
+    assert hook.send_report(report, "/reports/shop.md").messages == 1
+    assert posted[0]["text"] == report.summary + "\n\n_Detail in the full report: /reports/shop.md_"
+    assert posted[0]["blocks"] == report.webhook_blocks("/reports/shop.md")
+    assert "/reports/shop.md" in posted[0]["blocks"][-1]["elements"][0]["text"]
     assert report.webhook_message(None).endswith("\n\n_Detail in the full report._")
 
 
@@ -987,7 +987,7 @@ def test_digest_highlights_volume_then_actions_without_assuming_rollout():
 
     review = twelve_findings()
     first, second, third = review.findings[:3]
-    first.caller = "Contacts"
+    first.caller = "Buyers"
     first.statement.calls = 200_000
     first.statement.days = 2
     first.statement.total_exec_time = 2_400_000
@@ -995,7 +995,7 @@ def test_digest_highlights_volume_then_actions_without_assuming_rollout():
     second.trial = TrialResult(TRIAL_NOT_USED)
     third.candidate_index = "CREATE INDEX ix ON events (id)"
     text = digest(review)
-    assert text.startswith("☕ Contacts called. Again.")
+    assert text.startswith("☕ Buyers called. Again.")
     assert "100,000 calls/day" in text and "12.00 ms" in text and "20 min/day" in text
     assert "expected saving ~7.9%" in text and "+9 more findings" in text
     assert "Watch" in text and "<https://github.com/demo/app/pull/23|PR #23>" in text
@@ -1012,7 +1012,7 @@ def test_digest_quiet_only_without_findings_or_maintenance_flags():
     from mirqab.models import Hygiene, TableInfo, VacuumStatus
     from mirqab.report_slack import STYLE_SHORT
 
-    review = voxa_review(findings=[], hygiene=Hygiene(), notes=[], inactive=[])
+    review = shop_review(findings=[], hygiene=Hygiene(), notes=[], inactive=[])
     vacuum = VacuumStatus(TableInfo(**table_row(1, "orders", 1000)), False, "")
     review.hygiene.vacuum.append(vacuum)
     assert "Mirqab in 10 seconds" in digest(review) and "Quiet day" in digest(review)
@@ -1032,7 +1032,7 @@ def test_digest_ranks_regressions_above_improvements_even_without_new_queries():
 
     from mirqab.models import FOLLOWUP_APPLIED, RESULT_IMPROVED, RESULT_WORSE, Hygiene, PerCall
 
-    review = voxa_review(findings=[], hygiene=Hygiene(), notes=[], inactive=[])
+    review = shop_review(findings=[], hygiene=Hygiene(), notes=[], inactive=[])
     fu = pr_followup("1", "https://example.org/pull/42")
     improved = replace(fu, status=FOLLOWUP_APPLIED, result=RESULT_IMPROVED,
                        before=PerCall(80, 3200), after=PerCall(20, 1100))
@@ -1068,7 +1068,7 @@ def test_bot_sends_blocks_with_the_right_attachment_pointer():
 
     from mirqab.api import render_slack
 
-    report = render_slack(voxa_review())
+    report = render_slack(shop_review())
     slack = FakeSlack()
     bot = BotTransport(TOKEN, "C0123ABCD", transport=slack.transport)
     bot.send_report(report, attachments())
@@ -1093,7 +1093,7 @@ def test_only_rejected_blocks_get_one_text_retry(error):
         return httpx.Response(200, json={"ok": True, "ts": "1.2"})
 
     bot = BotTransport(TOKEN, "C123", transport=httpx.MockTransport(handler))
-    report = render_slack(voxa_review())
+    report = render_slack(shop_review())
     if error == "ratelimited":
         with pytest.raises(SlackError):
             bot.send_report(report)
@@ -1113,15 +1113,15 @@ def test_index_comparisons_follow_the_pr_inside_and_outside_top_findings(positio
     f = review.findings[position]
     f.candidate_index = "CREATE INDEX ix ON events (id)"
     f.decision = Decision(DECISION_PR, pr_url="https://github.com/demo/app/pull/23")
-    f.hypothetical = HypotheticalResult("would_use", cost_before=2.66, cost_after=2.28, index_bytes=2048)
-    f.trial = TrialResult("confirmed", trial_rows=167, production_rows=957130,
-                          measured_before=Measurement(35, .037), measured_after=Measurement(2, .019))
+    f.hypothetical = HypotheticalResult("would_use", cost_before=3.75, cost_after=3.25, index_bytes=2048)
+    f.trial = TrialResult("confirmed", trial_rows=250, production_rows=800000,
+                          measured_before=Measurement(40, .060), measured_after=Measurement(5, .025))
     for text in (digest(review), render_short_summary(review), render_finding(f, review)):
         assert "PR #23" in text
-        assert text.count("2.66 → 2.28 (14.3% lower)") == 1
-        assert text.count("35 → 2 (94.3% lower)") == 1
-        assert "167 staging rows vs ~957,130 in production · too small to project savings" in text
-        assert "94.3% faster" not in text
+        assert text.count("3.75 → 3.25 (13.3% lower)") == 1
+        assert text.count("40 → 5 (87.5% lower)") == 1
+        assert "250 staging rows vs ~800,000 in production · too small to project savings" in text
+        assert "87.5% faster" not in text
 
 
 def test_missing_or_unusable_index_measurements_do_not_imply_savings():

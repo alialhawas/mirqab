@@ -71,14 +71,14 @@
               "Parallel Aware": false,
               "Async Capable": false,
               "Scan Direction": "Backward",
-              "Index Name": "IX_ConversationEvents_Channel_SourceType_Timeline",
-              "Relation Name": "ConversationEvents",
+              "Index Name": "IX_TicketEvents_Channel_SourceType_Timeline",
+              "Relation Name": "TicketEvents",
               "Alias": "c",
               "Startup Cost": 0.55,
               "Total Cost": 48.74,
               "Plan Rows": 11,
               "Plan Width": 56,
-              "Index Cond": "((\"WorkspaceId\" = (InitPlan 1).col1) AND (\"ChannelId\" = (InitPlan 3).col1) AND (\"SourceType\" = (InitPlan 2).col1))"
+              "Index Cond": "((\"StoreId\" = (InitPlan 1).col1) AND (\"RegionId\" = (InitPlan 3).col1) AND (\"SourceType\" = (InitPlan 2).col1))"
             },
             {
               "Node Type": "Index Scan",
@@ -86,15 +86,15 @@
               "Parallel Aware": false,
               "Async Capable": false,
               "Scan Direction": "Forward",
-              "Index Name": "PK_Conversations",
-              "Relation Name": "Conversations",
+              "Index Name": "PK_Tickets",
+              "Relation Name": "Tickets",
               "Alias": "c0",
               "Startup Cost": 0.42,
               "Total Cost": 8.45,
               "Plan Rows": 1,
               "Plan Width": 32,
-              "Index Cond": "(\"Id\" = c.\"ConversationId\")",
-              "Filter": "((\"WorkspaceId\" = (InitPlan 1).col1) AND (\"Status\" = (InitPlan 4).col1))"
+              "Index Cond": "(\"Id\" = c.\"TicketId\")",
+              "Filter": "((\"StoreId\" = (InitPlan 1).col1) AND (\"Status\" = (InitPlan 4).col1))"
             }
           ]
         }

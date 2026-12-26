@@ -33,12 +33,12 @@ def test_run_dry_run_end_to_end(env):
     assert result.exit_code == 0, result.output
     assert '----- Slack style: short ([slack] style is "short" or "full") -----' in result.output
     preview, fallback = result.output.split("----- Notification text and delivery details -----")
-    assert "Slack Block Kit preview" in preview and "UserPresenceSessions" in preview
+    assert "Slack Block Kit preview" in preview and "CheckoutSessions" in preview
     assert "Slides and full report in the thread." in preview and "*Mirqab review: shop*" in fallback
     assert "Slack message 1 of" in result.output and "(summary, " in result.output
     assert "(thread reply 1, detail, " not in result.output and "*What is wrong*" not in result.output
     assert "*Mirqab review: shop* · 2026-11-08 to 2026-11-22 (14 days)\n" in result.output
-    assert ("\n\n*1. UserPresenceSessions · 46%*\n• *Change:* add a partial index on UserPresenceSessions "
+    assert ("\n\n*1. CheckoutSessions · 46%*\n• *Change:* add a partial index on CheckoutSessions "
             "(ConnectionId)\n\n") in result.output
     assert "\n\n_Slides and full report in this thread. Reply here to ask about a finding._\n" in result.output
     assert ("----- Attached in its thread: the slides (mirqab-shop-2026-11-22-slides.html), then the full report "
@@ -53,7 +53,7 @@ def test_run_dry_run_end_to_end(env):
     assert "hunter2" not in result.output and TOKEN not in result.output
     markdown = out.read_text()
     assert "`index_then_filter`" in markdown
-    assert 'ON "UserPresenceSessions" ("ConnectionId") WHERE "DisconnectedAt" IS NULL' in markdown
+    assert 'ON "CheckoutSessions" ("ConnectionId") WHERE "DisconnectedAt" IS NULL' in markdown
     assert "orders_legacy_ref_idx" in markdown
     assert "hunter2" not in markdown
 

@@ -21,7 +21,7 @@ from mirqab.state import StateStore
 pytestmark = pytest.mark.integration
 
 IMAGE = "postgres:17-alpine"
-UPDATE = ('UPDATE "UserPresenceSessions" AS u SET "EndReason" = %s, "DisconnectedAt" = %s '
+UPDATE = ('UPDATE "CheckoutSessions" AS u SET "EndReason" = %s, "DisconnectedAt" = %s '
           'WHERE u."ConnectionId" = %s AND u."DisconnectedAt" IS NULL')
 
 SETUP = [
@@ -31,7 +31,7 @@ SETUP = [
     "GRANT pg_read_all_stats TO it_reader",
     "GRANT pg_read_all_data TO it_reader",
     "GRANT CONNECT ON DATABASE postgres TO it_reader",
-    """CREATE TABLE "UserPresenceSessions" (
+    """CREATE TABLE "CheckoutSessions" (
            "Id" bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
            "UserId" uuid NOT NULL,
            "ConnectionId" text NOT NULL,
@@ -39,21 +39,21 @@ SETUP = [
            "ConnectedAt" timestamptz NOT NULL,
            "DisconnectedAt" timestamptz,
            "EndReason" text)""",
-    """INSERT INTO "UserPresenceSessions"
+    """INSERT INTO "CheckoutSessions"
            ("UserId", "ConnectionId", "DeviceInfo", "ConnectedAt", "DisconnectedAt", "EndReason")
        SELECT gen_random_uuid(), 'conn-' || (i % 1000), md5(i::text) || md5((i * 7)::text),
               now() - make_interval(secs => i),
               CASE WHEN i >= 299000 THEN NULL ELSE now() END,
               CASE WHEN i >= 299000 THEN NULL ELSE 'closed' END
          FROM generate_series(0, 299999) AS i""",
-    'CREATE INDEX "IX_UserPresenceSessions_ConnectionId" ON "UserPresenceSessions" ("ConnectionId")',
-    'CREATE INDEX "IX_UserPresenceSessions_DeviceInfo" ON "UserPresenceSessions" ("DeviceInfo")',
-    'GRANT SELECT, UPDATE ON "UserPresenceSessions" TO app',
+    'CREATE INDEX "IX_CheckoutSessions_ConnectionId" ON "CheckoutSessions" ("ConnectionId")',
+    'CREATE INDEX "IX_CheckoutSessions_DeviceInfo" ON "CheckoutSessions" ("DeviceInfo")',
+    'GRANT SELECT, UPDATE ON "CheckoutSessions" TO app',
     'CREATE TABLE "Orders" (id bigint PRIMARY KEY, note text)',
     "CREATE ROLE one_writer LOGIN PASSWORD 'writer'",
     'GRANT SELECT ON ALL TABLES IN SCHEMA public TO one_writer',
     'GRANT INSERT ON "Orders" TO one_writer',
-    'VACUUM ANALYZE "UserPresenceSessions"',
+    'VACUUM ANALYZE "CheckoutSessions"',
     "SELECT pg_stat_statements_reset()",
 ]
 
@@ -135,12 +135,12 @@ def test_pipeline_against_real_postgres(postgres, tmp_path):
     print("\n" + "\n\n".join(slack.thread_messages()))
 
     assert review.period.first_run
-    finding = next(f for f in review.findings if "UserPresenceSessions" in f.tables)
+    finding = next(f for f in review.findings if "CheckoutSessions" in f.tables)
     assert finding.statement.calls == 1200
     assert finding.diagnosis == "index_then_filter", finding.explanation
-    assert 'ON "UserPresenceSessions" ("ConnectionId") WHERE "DisconnectedAt" IS NULL' in finding.candidate_index
+    assert 'ON "CheckoutSessions" ("ConnectionId") WHERE "DisconnectedAt" IS NULL' in finding.candidate_index
     assert finding.consequences is not None
-    disconnected = finding.facts.column("UserPresenceSessions", "DisconnectedAt")
+    disconnected = finding.facts.column("CheckoutSessions", "DisconnectedAt")
     assert disconnected is not None and 0 < disconnected.null_frac < 0.05 and disconnected.avg_width == 8
     p = finding.index_projection
     assert p is not None and p.basis == "production statistics only; rows: production statistics"
@@ -149,11 +149,11 @@ def test_pipeline_against_real_postgres(postgres, tmp_path):
     assert not p.counted and p.not_counted_reason == "untested"
     assert "Expected on production: not counted. If production used it: ~" in markdown
     unused = [u.index.name for u in review.hygiene.unused]
-    assert "IX_UserPresenceSessions_DeviceInfo" in unused
-    assert "IX_UserPresenceSessions_ConnectionId" not in unused
-    assert "UserPresenceSessions_pkey" not in unused
+    assert "IX_CheckoutSessions_DeviceInfo" in unused
+    assert "IX_CheckoutSessions_ConnectionId" not in unused
+    assert "CheckoutSessions_pkey" not in unused
     assert "index_then_filter" in markdown
-    assert "IX_UserPresenceSessions_DeviceInfo" in slack.summary + "\n".join(slack.details)
+    assert "IX_CheckoutSessions_DeviceInfo" in slack.summary + "\n".join(slack.details)
 
 
 class PlaceholderOnlySource(PostgresSource):
@@ -168,7 +168,7 @@ def test_placeholder_plans_give_the_same_finding(postgres, tmp_path):
         substituted = build_review(source, cfg, StateStore(tmp_path / "substituted.db"))
 
     def presence(review):
-        return next(f for f in review.findings if "UserPresenceSessions" in f.tables)
+        return next(f for f in review.findings if "CheckoutSessions" in f.tables)
 
     a, b = presence(generic), presence(substituted)
     print(f"\ngeneric plan:     {a.plan_note}\n  nodes: {a.plan_shape}")
@@ -177,7 +177,7 @@ def test_placeholder_plans_give_the_same_finding(postgres, tmp_path):
     assert b.plan_note.startswith("plan with placeholder values")
     assert b.diagnosis == a.diagnosis == "index_then_filter"
     assert b.candidate_index == a.candidate_index
-    assert 'ON "UserPresenceSessions" ("ConnectionId") WHERE "DisconnectedAt" IS NULL' in b.candidate_index
+    assert 'ON "CheckoutSessions" ("ConnectionId") WHERE "DisconnectedAt" IS NULL' in b.candidate_index
     assert "InitPlan" not in b.explanation
 
 

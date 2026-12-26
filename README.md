@@ -4,10 +4,10 @@
 Mirqab reviews your database in read-only mode and shows the results in a local HTML report, slides or Slack.
 It works without an LLM.
 
-In Arabic, **مرقاب** means *lookout post*. Watch how three findings led to a shared search cache,
-a rewritten query and a more selective index.
+In Arabic, **مرقاب** means *lookout post*. The trailer follows three ways to reduce database work.
+A search runs once for both the list and its total, a report checks each sender once, and a test index skips deleted records.
 
-[![Watch the 33-second Mirqab trailer. Compare weekly lookups, blocks read per report and block accesses per count before and after each change.](media/mirqab.webp)](media/mirqab.mp4?raw=true)
+[![Watch Mirqab compare three changes. Caching cut weekly lookups by 52%, a query rewrite cut blocks read per report by 83.9%, and an index test cut block accesses per count by 94.3%.](media/mirqab.webp)](media/mirqab.mp4?raw=true)
 
 [**Watch the trailer (33s)**](media/mirqab.mp4?raw=true) ·
 [Results](media/README.md#trailer) ·

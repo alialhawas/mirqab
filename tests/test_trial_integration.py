@@ -18,7 +18,7 @@ from mirqab.trial import SAME_DATABASE, TrialDatabase, run_trials
 
 pytestmark = pytest.mark.integration
 
-PRESENCE_TABLE = """CREATE TABLE "UserPresenceSessions" (
+PRESENCE_TABLE = """CREATE TABLE "CheckoutSessions" (
     "Id" bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     "UserId" uuid NOT NULL,
     "ConnectionId" text NOT NULL,
@@ -26,7 +26,7 @@ PRESENCE_TABLE = """CREATE TABLE "UserPresenceSessions" (
     "ConnectedAt" timestamptz NOT NULL,
     "DisconnectedAt" timestamptz,
     "EndReason" text)"""
-PRESENCE_ROWS = """INSERT INTO "UserPresenceSessions"
+PRESENCE_ROWS = """INSERT INTO "CheckoutSessions"
     ("UserId", "ConnectionId", "DeviceInfo", "ConnectedAt", "DisconnectedAt", "EndReason")
 SELECT gen_random_uuid(), 'conn-' || (i % 1000), md5(i::text) || md5((i * 7)::text),
        now() - make_interval(secs => i),
@@ -39,7 +39,7 @@ ORDERS_ROWS = """INSERT INTO orders
 SELECT i, i % 4000, CASE WHEN (i / 4000) % 10 = 0 THEN 'open' ELSE 'closed' END, md5(i::text)
   FROM generate_series(1, 400000) AS i"""
 SCHEMA = [PRESENCE_TABLE, PRESENCE_ROWS,
-          'CREATE INDEX "IX_UserPresenceSessions_ConnectionId" ON "UserPresenceSessions" ("ConnectionId")',
+          'CREATE INDEX "IX_CheckoutSessions_ConnectionId" ON "CheckoutSessions" ("ConnectionId")',
           ORDERS_TABLE, ORDERS_ROWS]
 
 REVIEWED_SETUP = [
@@ -50,9 +50,9 @@ REVIEWED_SETUP = [
     "GRANT pg_read_all_data TO it_reader",
     "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
     *SCHEMA,
-    'GRANT SELECT, UPDATE ON "UserPresenceSessions" TO app',
+    'GRANT SELECT, UPDATE ON "CheckoutSessions" TO app',
     "GRANT SELECT ON orders TO app",
-    'VACUUM ANALYZE "UserPresenceSessions"',
+    'VACUUM ANALYZE "CheckoutSessions"',
     "VACUUM ANALYZE orders",
     "CREATE ROLE staging_owner LOGIN PASSWORD 'owner'",
     "CREATE DATABASE staging",
@@ -62,16 +62,16 @@ STAGING_SETUP = [
     "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
     "GRANT CREATE ON SCHEMA public TO staging_owner",
     *SCHEMA,
-    'ALTER TABLE "UserPresenceSessions" OWNER TO staging_owner',
+    'ALTER TABLE "CheckoutSessions" OWNER TO staging_owner',
     "ALTER TABLE orders OWNER TO staging_owner",
-    'VACUUM ANALYZE "UserPresenceSessions"',
+    'VACUUM ANALYZE "CheckoutSessions"',
     "VACUUM ANALYZE orders",
 ]
-UPDATE = ('UPDATE "UserPresenceSessions" AS u SET "EndReason" = %s, "DisconnectedAt" = %s '
+UPDATE = ('UPDATE "CheckoutSessions" AS u SET "EndReason" = %s, "DisconnectedAt" = %s '
           'WHERE u."ConnectionId" = %s AND u."DisconnectedAt" IS NULL')
 SELECT = "SELECT * FROM orders WHERE customer_id = %s AND status = 'open'"
 CHECKSUM = {
-    "UserPresenceSessions": 'SELECT md5(string_agg(t::text, \',\' ORDER BY "Id")) AS sum FROM "UserPresenceSessions" t',
+    "CheckoutSessions": 'SELECT md5(string_agg(t::text, \',\' ORDER BY "Id")) AS sum FROM "CheckoutSessions" t',
     "orders": "SELECT md5(string_agg(t::text, ',' ORDER BY id)) AS sum FROM orders t",
 }
 
@@ -161,9 +161,9 @@ def checksums(srv: Server) -> dict[str, str]:
 
 
 def demo_review() -> Review:
-    update = finding(1, 'UPDATE "UserPresenceSessions" AS u SET "EndReason" = $1, "DisconnectedAt" = $2 '
+    update = finding(1, 'UPDATE "CheckoutSessions" AS u SET "EndReason" = $1, "DisconnectedAt" = $2 '
                         'WHERE u."ConnectionId" = $3 AND u."DisconnectedAt" IS NULL',
-                     "UserPresenceSessions", ["ConnectionId"], '"DisconnectedAt" IS NULL')
+                     "CheckoutSessions", ["ConnectionId"], '"DisconnectedAt" IS NULL')
     select = finding(2, "SELECT * FROM orders WHERE customer_id = $1 AND status = 'open'", "orders",
                      ["customer_id", "status"])
     return Review(database="postgres", source_name="it", server_version="17", generated_at=datetime.now(UTC),
@@ -260,7 +260,7 @@ def test_run_dry_run_with_trial_end_to_end(server, tmp_path, monkeypatch):
 def test_an_equivalent_index_on_staging_is_reported_not_built(server):
     with server.admin("staging") as conn:
         conn.execute("SET ROLE staging_owner")
-        conn.execute('CREATE INDEX "IX_UserPresenceSessions_ConnectionId_Open" ON "UserPresenceSessions" '
+        conn.execute('CREATE INDEX "IX_CheckoutSessions_ConnectionId_Open" ON "CheckoutSessions" '
                      '("ConnectionId") WHERE ("DisconnectedAt" IS NULL)')
         conn.execute("CREATE INDEX orders_status_customer_id_idx ON orders (status, customer_id)")
     cfg = Config(source_type="postgres", postgres_dsn=server.reader, trial_dsn=server.staging,
@@ -274,15 +274,15 @@ def test_an_equivalent_index_on_staging_is_reported_not_built(server):
         assert summary.reason == "" and summary.tested == 2
         update, select = (f.trial for f in review.findings)
         assert update.status == TRIAL_ALREADY_PRESENT, update
-        assert update.existing_index == "IX_UserPresenceSessions_ConnectionId_Open" and update.existing_used
-        assert update.plan_after.index == "IX_UserPresenceSessions_ConnectionId_Open"
+        assert update.existing_index == "IX_CheckoutSessions_ConnectionId_Open" and update.existing_used
+        assert update.plan_after.index == "IX_CheckoutSessions_ConnectionId_Open"
         assert update.measured_after.blocks is not None and update.build_seconds is None
         assert select.existing_index is None and select.build_seconds is not None
         assert "• *Tests:* Staging: already has this index." in render_summary(review)
         assert trial_indexes(server, "staging") == []
     finally:
         with server.admin("staging") as conn:
-            conn.execute('DROP INDEX "IX_UserPresenceSessions_ConnectionId_Open"')
+            conn.execute('DROP INDEX "IX_CheckoutSessions_ConnectionId_Open"')
             conn.execute("DROP INDEX orders_status_customer_id_idx")
 
 

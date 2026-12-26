@@ -16,7 +16,7 @@ from mirqab.config import (
 
 
 def test_save_is_mode_0600_and_round_trips(tmp_path):
-    cfg = Config(source_type="metabase", metabase_url="https://mb", metabase_api_key="mb_key_1234567890abc",
+    cfg = Config(source_type="metabase", metabase_url="https://mb", metabase_api_key="test-key",
                  metabase_database_id=2, slack_method="bot", slack_token="xoxb-abcdefghijklmnop",
                  slack_channel="C1", review=ReviewSettings(app_roles=["app"], period_days=7))
     path = save_config(cfg, tmp_path / "dir" / "config.toml")
@@ -69,9 +69,9 @@ def test_llm_settings_round_trip_and_env_key(tmp_path):
                  llm_model="local-model", llm_base_url="http://llm.local/v1", llm_api_key="sk-local-123456789")
     path = save_config(cfg, tmp_path / "c.toml")
     assert load_config(path, env={}) == cfg
-    loaded = load_config(path, env={"MIRQAB_LLM_API_KEY": "sk-from-env-987654321"})
-    assert loaded.llm_api_key == "sk-from-env-987654321"
-    assert "sk-from-env-987654321" in loaded.secrets()
+    loaded = load_config(path, env={"MIRQAB_LLM_API_KEY": "test-env-key"})
+    assert loaded.llm_api_key == "test-env-key"
+    assert "test-env-key" in loaded.secrets()
     assert "sk-local" not in to_toml(cfg, include_secrets=False)
 
 

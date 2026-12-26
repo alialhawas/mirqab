@@ -205,7 +205,7 @@ def index_row(index_id, table_id, table, name, columns, *, mb=1.0, scans=100, un
     }
 
 
-PRESENCE_UPDATE = ('UPDATE "UserPresenceSessions" AS u SET "EndReason" = $1, "DisconnectedAt" = $2 '
+PRESENCE_UPDATE = ('UPDATE "CheckoutSessions" AS u SET "EndReason" = $1, "DisconnectedAt" = $2 '
                    'WHERE u."ConnectionId" = $3 AND u."DisconnectedAt" IS NULL')
 STAGES_UPDATE = 'UPDATE "Stages" SET "LastModificationTime" = $1 WHERE "Id" = $2'
 ORDERS_SEQ = "SELECT * FROM orders WHERE customer_id = $1 AND status = 'open'"
@@ -216,20 +216,20 @@ ORDERS_SUBPLANS = ("/* route='%2Fapi%2Forders',controller='orders',action='index
                    "FROM orders o WHERE o.customer_id = $1")
 EVENTS_SORT = "SELECT * FROM events WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2"
 USERS_PK = '-- GetCurrentUser\nSELECT * FROM "Users" AS u WHERE u."Id" = $1 LIMIT 1'
-PRESENCE_INSERT = ('INSERT INTO "UserPresenceSessions" ("Id", "UserId", "ConnectionId", "ConnectedAt") '
+PRESENCE_INSERT = ('INSERT INTO "CheckoutSessions" ("Id", "UserId", "ConnectionId", "ConnectedAt") '
                    'VALUES ($1, $2, $3, $4)')
-PRESENCE_READ = 'SELECT * FROM "UserPresenceSessions" WHERE "UserId" = $1 AND "DisconnectedAt" IS NULL'
+PRESENCE_READ = 'SELECT * FROM "CheckoutSessions" WHERE "UserId" = $1 AND "DisconnectedAt" IS NULL'
 REPORT_HEAVY = "SELECT tenant_id, sum(amount) FROM ledger_entries WHERE created_at > $1 GROUP BY tenant_id"
-EVENTS_JOIN = ('SELECT c."Id", c."ConversationId", c."SourceId", c."Direction", c."CreationTime" '
-               'FROM "ConversationEvents" AS c INNER JOIN "Conversations" AS c0 ON c."ConversationId" = c0."Id" '
-               'AND c."WorkspaceId" = c0."WorkspaceId" WHERE c."WorkspaceId" = $1 AND c."SourceType" = $2 '
-               'AND c."ChannelId" = $3 AND c0."Status" = $4 ORDER BY c."CreationTime" DESC, c."Id" DESC '
+EVENTS_JOIN = ('SELECT c."Id", c."TicketId", c."SourceId", c."Direction", c."CreatedAt" '
+               'FROM "TicketEvents" AS c INNER JOIN "Tickets" AS c0 ON c."TicketId" = c0."Id" '
+               'AND c."StoreId" = c0."StoreId" WHERE c."StoreId" = $1 AND c."SourceType" = $2 '
+               'AND c."RegionId" = $3 AND c0."Status" = $4 ORDER BY c."CreatedAt" DESC, c."Id" DESC '
                'LIMIT $5 OFFSET $6')
 
 DAYS = 14
 PRESENCE_READ_WITHOUT = {13: [('"UserId" = $1 AND "DisconnectedAt"', {"Plan": {
-    "Node Type": "Index Scan", "Index Name": "IX_UserPresenceSessions_UserId_ConnectedAt",
-    "Relation Name": "UserPresenceSessions", "Startup Cost": 0.43, "Total Cost": 12.88,
+    "Node Type": "Index Scan", "Index Name": "IX_CheckoutSessions_UserId_ConnectedAt",
+    "Relation Name": "CheckoutSessions", "Startup Cost": 0.43, "Total Cost": 12.88,
     "Index Cond": '("UserId" = $1)', "Filter": '("DisconnectedAt" IS NULL)'}})]}
 
 
@@ -273,7 +273,7 @@ def stored_finding(rank, queryid, query, rule, mean_ms, blocks_per_call, candida
                          share_pct, calls_per_day, mean_ms, blocks_per_call, rows_per_call)
 
 
-APPLIED_SINCE = ("IX_UserPresenceSessions_ConnectionId", "orders_customer_id_idx")
+APPLIED_SINCE = ("IX_CheckoutSessions_ConnectionId", "orders_customer_id_idx")
 
 
 def demo_indexes() -> list[StoredIndex]:
@@ -298,7 +298,7 @@ def previous_review(at: datetime = PREVIOUS_AT, findings: list[StoredFinding] | 
     if findings is None:
         findings = [
             stored_finding(1, 101, PRESENCE_UPDATE, "index_then_filter", 12.0, 480,
-                           candidate_index_sql("UserPresenceSessions", ["ConnectionId"]), 83_000, 40.0),
+                           candidate_index_sql("CheckoutSessions", ["ConnectionId"]), 83_000, 40.0),
             stored_finding(2, 104, ORDERS_SUBPLANS, "seq_scan_big_table", 600.0, 18_000,
                            candidate_index_sql("orders", ["customer_id"]), 12_000, 25.0, 40.0),
             stored_finding(3, 106, USERS_PK, "high_frequency", 0.6, 4, None, 900_000, 9.0),
@@ -309,8 +309,8 @@ def previous_review(at: datetime = PREVIOUS_AT, findings: list[StoredFinding] | 
         ]
     if writes is None:
         calls = 83_000 * DAYS
-        writes = [StoredWrite("app", "101", "UserPresenceSessions", calls, calls * 12.0, DAYS),
-                  StoredWrite("app", "107", "UserPresenceSessions", calls, calls * 0.45, DAYS)]
+        writes = [StoredWrite("app", "101", "CheckoutSessions", calls, calls * 12.0, DAYS),
+                  StoredWrite("app", "107", "CheckoutSessions", calls, calls * 0.45, DAYS)]
     if indexes is ...:
         indexes = previous_indexes()
     return StoredReview(0, SOURCE_KEY, at, at - timedelta(days=DAYS), at, findings, writes, indexes)
@@ -343,7 +343,7 @@ def readonly_row(**kw) -> dict:
 
 def demo_responses(now: datetime = NOW, scale: float = 1.0, stats_reset: datetime | None = None) -> dict:
     tables = [
-        table_row(1, "UserPresenceSessions", 3_100_000, total_mb=1_200, n_tup_upd=5_000_000,
+        table_row(1, "CheckoutSessions", 3_100_000, total_mb=1_200, n_tup_upd=5_000_000,
                   n_tup_hot_upd=1_000_000, n_dead_tup=900_000, relallvisible=10_000),
         table_row(2, "Stages", 40_000, total_mb=20),
         table_row(3, "orders", 2_400_000, total_mb=900),
@@ -353,11 +353,11 @@ def demo_responses(now: datetime = NOW, scale: float = 1.0, stats_reset: datetim
         table_row(7, "ledger_entries", 30_000_000, total_mb=9_000),
     ]
     indexes = [
-        index_row(11, 1, "UserPresenceSessions", "PK_UserPresenceSessions", ["Id"], mb=90, unique=True,
+        index_row(11, 1, "CheckoutSessions", "PK_CheckoutSessions", ["Id"], mb=90, unique=True,
                   primary=True, constraint=True),
-        index_row(12, 1, "UserPresenceSessions", "IX_UserPresenceSessions_ConnectionId", ["ConnectionId"], mb=120),
-        index_row(13, 1, "UserPresenceSessions", "IX_UserPresenceSessions_UserId", ["UserId"], mb=80),
-        index_row(14, 1, "UserPresenceSessions", "IX_UserPresenceSessions_UserId_ConnectedAt",
+        index_row(12, 1, "CheckoutSessions", "IX_CheckoutSessions_ConnectionId", ["ConnectionId"], mb=120),
+        index_row(13, 1, "CheckoutSessions", "IX_CheckoutSessions_UserId", ["UserId"], mb=80),
+        index_row(14, 1, "CheckoutSessions", "IX_CheckoutSessions_UserId_ConnectedAt",
                   ["UserId", "ConnectedAt"], mb=110),
         index_row(31, 3, "orders", "orders_legacy_ref_idx", ["legacy_ref"], mb=310, scans=0),
         index_row(32, 3, "orders", "orders_customer_id_idx", ["customer_id"], mb=60),
@@ -408,7 +408,7 @@ def instance_row(**kw) -> dict:
 
 
 DEMO_COLUMNS = {
-    "UserPresenceSessions": [("Id", "uuid"), ("UserId", "uuid"), ("ConnectionId", "text"),
+    "CheckoutSessions": [("Id", "uuid"), ("UserId", "uuid"), ("ConnectionId", "text"),
                              ("ConnectedAt", "timestamp without time zone"),
                              ("DisconnectedAt", "timestamp without time zone"), ("EndReason", "text")],
     "Stages": [("Id", "uuid"), ("LastModificationTime", "timestamp without time zone")],
@@ -428,7 +428,7 @@ def demo_columns() -> list[dict]:
 
 def demo_explains() -> list[tuple[str, object]]:
     return [
-        ('"UserPresenceSessions" AS u SET', plan_fixture("presence_update.json")),
+        ('"CheckoutSessions" AS u SET', plan_fixture("presence_update.json")),
         ('UPDATE "Stages"', plan_fixture("stages_update.json")),
         ("status = 'open'", plan_fixture("orders_seq_scan.json")),
         ("FROM order_items i", plan_fixture("orders_repeated_subplans.json")),
@@ -449,7 +449,7 @@ TRIAL_TABLES = {
     "orders": {"schema": "public", "name": "orders", "relkind": "r", "reltuples": 2_000_000.0,
                "total_bytes": 700 * 2**20, "owns": True, "schema_create": True,
                "columns": json.dumps(["id", "customer_id", "status", "created_at"])},
-    "UserPresenceSessions": {"schema": "public", "name": "UserPresenceSessions", "relkind": "r",
+    "CheckoutSessions": {"schema": "public", "name": "CheckoutSessions", "relkind": "r",
                              "reltuples": 3_000_000.0, "total_bytes": 1_000 * 2**20, "owns": True,
                              "schema_create": True,
                              "columns": json.dumps(["Id", "UserId", "ConnectionId", "ConnectedAt", "DisconnectedAt",
@@ -461,7 +461,7 @@ TRIAL_STATS = [
      "middle_bound": "2000", "upper_quarter_bound": "3000", "last_bound": "3999"},
     {"schema": "public", "table_name": "orders", "column_name": "status", "common_value": "open",
      "middle_bound": None, "upper_quarter_bound": None, "last_bound": None},
-    {"schema": "public", "table_name": "UserPresenceSessions", "column_name": "ConnectionId", "common_value": None,
+    {"schema": "public", "table_name": "CheckoutSessions", "column_name": "ConnectionId", "common_value": None,
      "middle_bound": "conn-500", "upper_quarter_bound": "conn-750", "last_bound": "conn-999"},
 ]
 
@@ -571,7 +571,7 @@ class FakeTrialDatabase(TrialDatabase):
         if plans is not None:
             return [{"QUERY PLAN": [json.loads(json.dumps(plans[bool(self.statistics)]))]}]
         relation = "orders"
-        for name in ("UserPresenceSessions", "orders"):
+        for name in ("CheckoutSessions", "orders"):
             if name in self.statements[-1]:
                 relation = name
                 break

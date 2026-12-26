@@ -268,37 +268,37 @@ each time it runs.
   new query meets the thresholds. Up to three follow-ups show results, with problems first.
 - A quiet day gets a short recap. Stopped reviews keep the error message.
 
-Slack notifications and text-only clients use the existing text summary below. If Slack rejects the
+This fictional shop shows the summary used in Slack notifications and text-only clients. If Slack rejects the
 bot's blocks with `invalid_blocks`, Mirqab retries the message once as text.
 
 ```
-*Mirqab review: Voxa* · 2026-12-03 to 2026-12-13 (9.5 days)
+*Mirqab review: Shop* · 2026-01-01 to 2026-01-15 (14 days)
 12 findings · 23% of database time · expected saving ~7.5%
 
-*1. Contacts · 4.0%*
-• *Change:* add a partial index on Contacts (WorkspaceId)
-• *Pull request:* PR #5484
+*1. Buyers · 4.0%*
+• *Change:* add a partial index on Buyers (StoreId)
+• *Pull request:* PR #42
 
-*2. WhatsAppMessages, ConversationEvents · 2.4%*
-• *Change:* add a partial index on WhatsAppMessages (WorkspaceId, CreationTime)
-• *Tried 2026-12-12 by index, no pull request:* staging trial: not used, and staging is too small to confirm
+*2. ShipmentEvents, TicketEvents · 2.4%*
+• *Change:* add a partial index on ShipmentEvents (StoreId, CreatedAt)
+• *Tried 2026-01-12 by index, no pull request:* staging trial: not used, and staging is too small to confirm
 
-*3. Workspaces +9 · 2.1%*
+*3. Stores +9 · 2.1%*
 • *Change:* none proposed
 
-*4. Registrations, ConversationEvents · 2.0%*
+*4. Signups, TicketEvents · 2.0%*
 • *Change:* none proposed
 
-*5. Calls, WhatsAppMessages · 1.7%*
+*5. Sales, ShipmentEvents · 1.7%*
 • *Change:* none proposed
 
 _+7 more in the full report_
 
 *Other pull requests*
-• PR #5483 · 7. WhatsAppMessages +3
+• PR #41 · 7. ShipmentEvents +3
 
 *Indexes*
-• 4 unused (129.2 MB) · 33 duplicates · 1 invalid · 2 foreign keys without an index
+• 3 unused (80 MB) · 2 duplicates · 1 invalid · 2 foreign keys without an index
 
 _Slides and full report in this thread. Reply here to ask about a finding._
 ```
@@ -352,7 +352,7 @@ The summary is a list a reader can take in at a glance:
     "not counted: staging did not use the index", "…staging measured no gain", "…the row estimate is known to be
     too low" or "…neither the production planner nor staging tested the index".
   - **Measured:** with `measure_findings` on, one line on the [measured run](how-it-works.md#measured-runs): the
-    strongest thing it showed ("87% of blocks are an Index Scan on WhatsAppBusinessAccounts run 26,794 times."),
+    strongest thing it showed ("87% of blocks are an Index Scan on ShippingPartners run 12,000 times."),
     a plan that does not support the diagnosis, "One run read 484 blocks in 3.2 ms; no pattern stood out.", or why
     it did not run ("skipped (takes 3.4 s per call, above the 2.0 s ceiling of measure_max_mean_ms).").
   - **Pull request:** the recorded pull request as a link, or **Declined:** the reason, or, without a decision, one
@@ -372,8 +372,8 @@ For a proposed index, the summary and finding details show whichever comparisons
 Here is an example with both checks available.
 
 ```text
-HypoPG estimated planner cost · 2.66 → 2.28 (14.3% lower)
-Measured staging blocks/call · 35 → 2 (94.3% lower)
+HypoPG estimated planner cost · 3.75 → 3.25 (13.3% lower)
+Measured staging blocks/call · 40 → 5 (87.5% lower)
 90,000 staging rows vs ~900,000 in production
 ```
 

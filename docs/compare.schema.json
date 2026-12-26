@@ -75,7 +75,7 @@
       "additionalProperties": false,
       "required": ["kind", "description", "equivalent", "rows_before", "rows_after", "order_checked", "order_matches", "reason"],
       "properties": {
-        "kind": {"type": "string", "description": "most_common or histogram. A newer engine may add kinds."},
+        "kind": {"type": "string", "description": "most_common, histogram or observed. A newer engine may add kinds."},
         "description": {"type": "string", "description": "What kind of sample values were used; never the values."},
         "equivalent": {"$ref": "#/$defs/nullableBoolean", "description": "null: not compared (timeout, error)."},
         "rows_before": {"type": ["integer", "null"]},

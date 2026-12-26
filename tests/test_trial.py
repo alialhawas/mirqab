@@ -1165,3 +1165,14 @@ def test_the_summary_counts_distinct_statistics_candidates():
                                            "(4 distinct) · 5 tested")
     summary.statistics_distinct = 6
     assert trial_summary_text(summary).endswith("· 6 statistics candidates · 5 tested")
+
+
+@pytest.mark.parametrize("relation", [
+    'FROM (SELECT o.customer_id FROM orders o) AS q',
+    'FROM items i JOIN LATERAL (SELECT o.customer_id FROM orders o WHERE i.id = o.id LIMIT 1) AS q ON true',
+])
+def test_derived_filters_reuse_statistics_only_for_direct_projected_columns(relation):
+    statement = f"SELECT count(*) {relation} WHERE q.customer_id = $1"
+    assert samples(statement).values == {1: "CAST('4711' AS bigint)"}
+    computed = statement.replace("o.customer_id", "o.customer_id + 1 AS customer_id")
+    assert samples(computed).missing == [1]

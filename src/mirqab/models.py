@@ -1039,6 +1039,11 @@ class AnswerSet:
     order_checked: bool = False
     order_matches: bool | None = None
     reason: str = ""
+    zero_count: bool = False
+
+    @property
+    def has_matches(self) -> bool:
+        return bool(self.rows_before) and not self.zero_count
 
 
 @dataclass

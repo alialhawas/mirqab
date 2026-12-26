@@ -53,6 +53,12 @@ reviewed database itself. Then:
   the most common values, with values taken jointly from one row where columns are compared together. The second
   set is the middle histogram bounds. It is skipped when it gives the same values as the first. Both statements get
   the same value for the same `$n`.
+- **Sparse staging data.** When parameters lack statistics or every input returns an empty result, Mirqab can
+  recover equality values from up to three public staging tables referenced by the original SQL. Each read
+  considers up to 5,000 qualifying rows under the trial statement timeout. Values from the same table stay
+  together. At most three distinct additional input sets are compared. The report labels these sets `observed`
+  and keeps their values private. This fallback never reads rows from production or inserts rows into staging.
+  An empty table or an unsupported parameter can still leave a comparison untested.
 - **The comparison** runs both statements in one `READ ONLY` statement on the trial database, under the trial's
   statement timeout, so both see the same snapshot. Each result row is reduced to the md5 of its text form. Mirqab
   then compares the number of rows and the sorted list of those hashes. This compares the results as **multisets**:
@@ -68,8 +74,8 @@ reviewed database itself. Then:
 
 `equivalent` is `true` when every set of sample values gave the same result. It is `false` when any set differed,
 and the report names the set and how it differed (row counts, or the same count with other rows, or the same rows in
-another order). It is `null` when nothing could be compared: a timeout, an error, missing sample values, or every
-set returning no rows from both statements. Errors are reported by their PostgreSQL condition name only, because the
+another order). Without a mismatch, any failed comparison, missing inputs, all-empty results or a scalar
+`COUNT` that only returns zero leave the verdict untested. Errors are reported by their PostgreSQL condition name only, because the
 message can carry a sample value.
 
 This is a test, not a proof. Two statements can agree on every sample and still differ on other values. Compare a
@@ -78,7 +84,7 @@ rewrite of a rarely used branch with `--before` and values that reach it.
 ## Faster on staging
 
 Both statements are measured as in the trial: one warm-up, then `[trial] runs` runs of `EXPLAIN (ANALYZE, BUFFERS)`
-with the first set of sample values, in `READ ONLY` transactions. The median is reported. An `UPDATE` or `DELETE` is
+with the first equivalent input that produced matches, in `READ ONLY` transactions. The median is reported. An `UPDATE` or `DELETE` is
 measured as its `SELECT 1 FROM … WHERE …` form. The report gives blocks and time per call, plus a plan summary: the
 top node, each scan with its table and index, and the indexes used.
 
@@ -105,7 +111,7 @@ It is skipped, with the reason in the report, unless all of these hold, checked 
    limit its run time on the database server ([why](read-only.md#the-one-place-mirqab-runs-a-statement-on-the-reviewed-database)).
    The production plans (plain `EXPLAIN`) still run.
 2. Both statements are `SELECT`s. An `UPDATE` or `DELETE` never runs on production, not even as its `SELECT` form.
-3. They did not give different answers on staging.
+3. When staging is configured, the comparison must establish equivalent results with at least one match.
 4. The original's mean time on production is known (its `queryid` is in `pg_stat_statements`) and is at most
    `max_production_mean_ms` (2,000 ms by default).
 5. Both production plans were read, and the rewrite's estimated cost is at most `max_cost_ratio` (10 by default)

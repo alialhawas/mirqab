@@ -46,7 +46,7 @@ def _table_name(table: exp.Table) -> str:
     return _identifier(table.args.get("this"))
 
 
-def _alias(table: exp.Table) -> str:
+def _alias(table: exp.Expression) -> str:
     alias = table.args.get("alias")
     return _identifier(alias.this) if alias is not None else ""
 
@@ -94,6 +94,10 @@ class _Resolver:
         for scope in _scopes(column):
             tables = _sources(scope)
             if qualifier:
+                for clause in [scope.args.get("from_"), *(scope.args.get("joins") or [])]:
+                    relation = clause.this if clause is not None else None
+                    if isinstance(relation, exp.Subquery | exp.Lateral) and _alias(relation) == qualifier:
+                        return self._projected(relation, name)
                 for t in tables:
                     if qualifier in (_alias(t), _table_name(t)):
                         return self._lookup(_table_name(t), name)
@@ -110,6 +114,24 @@ class _Resolver:
         hits = [(_table_name(t), self.by_table[_table_name(t)][name]) for t in self.all_tables
                 if name in self.by_table.get(_table_name(t), {})]
         return hits[0] if len({type_ for _, type_ in hits}) == 1 else None
+
+    def _projected(self, relation: exp.Expression, name: str) -> tuple[str, str] | None:
+        """Follow an unchanged projected column to its catalog statistics, without inferring expressions."""
+        if relation.alias_column_names:
+            return None
+        if isinstance(relation, exp.Lateral):
+            relation = relation.this
+        if not isinstance(relation, exp.Subquery) or not isinstance(relation.this, exp.Select):
+            return None
+        select = relation.this
+        direct = [c for c in select.expressions if isinstance(c, exp.Column) and _identifier(c.this) == name]
+        if len(direct) != 1 or any(c.is_star or _alias(c) == name for c in select.expressions):
+            return None
+        qualifier = _identifier(direct[0].args.get("table"))
+        sources = [t for t in _sources(select) if (_alias(t) or _table_name(t)) == qualifier]
+        if len(sources) != 1 or sources[0].alias_column_names:
+            return None
+        return self._lookup(_table_name(sources[0]), name)
 
     def _lookup(self, table: str, name: str) -> tuple[str, str] | None:
         type_ = self.by_table.get(table, {}).get(name)

@@ -890,7 +890,7 @@ def test_the_worst_case_short_summary_fits_one_slack_message():
         title, change, status = block.splitlines()
         assert len(change.removeprefix("• *Change:* ")) == SHORT_CHANGE
         label, reason = status.split(":* ", 1)
-        assert label == "• *Tried 2026-01-12 by index, no pull request"
+        assert label == "• *Tried 2026-12-12 by index, no pull request"
         assert reason.startswith("a &lt;b&gt; &amp; c y") and len(reason) == SHORT_REASON and reason.endswith("y…")
     assert blocks[6] == "_+7 more in the full report_" and blocks[7].count("\n• ") == 4
     assert blocks[7].endswith("\n• +1 more")

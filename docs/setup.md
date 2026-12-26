@@ -268,7 +268,7 @@ each time it runs.
   new query meets the thresholds. Up to three follow-ups show results, with problems first.
 - A quiet day gets a short recap. Stopped reviews keep the error message.
 
-Slack notifications and text-only clients use the existing text summary below. If Slack rejects the
+This fictional shop shows the summary used in Slack notifications and text-only clients. If Slack rejects the
 bot's blocks with `invalid_blocks`, Mirqab retries the message once as text.
 
 ```

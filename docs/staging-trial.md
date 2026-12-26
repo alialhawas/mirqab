@@ -1,47 +1,61 @@
 # Staging trial
 
-When Mirqab suggests a candidate index or a statistics candidate, it can test it on a staging database you connect
-during set-up, and report whether it works there and how much it changes the statement. This is the one place Mirqab writes; the
-limits on what it writes are in [The one place Mirqab writes](read-only.md#the-one-place-mirqab-writes-the-optional-trial-database).
+Mirqab can test an index or extended statistics on a separate database you connect during
+[set-up](#set-up). A trial [creates and drops objects on staging](read-only.md#the-one-place-mirqab-writes-the-optional-trial-database).
+Start with [the trial results](#what-it-shows) to see whether the planner chose the index and how much work changed.
 
 ## Evidence before an index pull request
 
-Enable `index_evidence = true` under `[trial]` for a configured staging database. The default is off.
-The publication check also needs HypoPG and a successful [measured run](how-it-works.md) on the reviewed
-database. Enabling evidence alone never turns on production measurements.
+A trial can confirm an index for one set of parameters. To check whether it also helps customers with
+few orders and those with many, enable the optional comparison across four groups of keys. The regular
+[Slack comparison](setup.md#index-comparisons-in-slack) works without this extra step.
 
-Index PRs and Slack show the same before-and-after comparisons. For example, a HypoPG planner cost
-of 2.66 → 2.28 is 14.3% lower. A measured staging result of 35 → 2 shared blocks per call is 94.3%
-lower. Neither percentage measures production runtime. Slack flags undersized staging tables.
-The PR also shows the change in blocks for each key group. The Slack announcement uses the summary
-saved after the trial, so posting a PR link requires no new database measurements.
+### Collect the evidence
 
-Mirqab samples joint equality keys from up to 50,000 qualifying staging rows. It tests the smallest,
-median, p95 and largest groups using one warm-up and five executions per side of the same trial index
-build. Only measurements and catalog metadata enter the review document. The probe stops starting
-measurements after 45 seconds per side or 180 seconds across the review. Each statement retains the
-configured timeout. A failed probe cannot bypass cleanup.
+1. Configure a [separate staging database](#set-up) with `mirqab init --trial`. For the full PR check,
+   connect directly to the reviewed PostgreSQL database with [HypoPG](how-it-works.md#hypothetical-indexes).
+   Metabase cannot run the required production measurement.
+2. In the existing `[trial]` section of `~/.config/mirqab/config.toml`, set `index_evidence = true`
+   (default `false`). This adds staging reads only.
+3. For the production sample, set `measure_findings = "all"` under `[review]`. **This executes each
+   eligible plain `SELECT` once on the reviewed database**, even in a dry run. Review the
+   [limits and skip conditions](read-only.md#measured-runs-in-a-review) first. The default is `"off"`.
+   The `"unexplained"` mode skips the rules that propose indexes.
+4. Check the connections and export a review. This example runs the configured staging trial and
+   saves the findings locally. Omit `--no-slack` to post the review and enable a later
+   [PR announcement](setup.md#announcing-a-pull-request) with a bot token.
+
+```bash
+mirqab check
+mirqab run --trial --no-slack --no-llm --json > review.json
+```
+
+### What the extra measurements cover
+
+Mirqab groups up to 50,000 qualifying staging rows by the values used in equality filters, then
+selects keys at the smallest, median, 95th percentile and largest group sizes. For each key it runs
+one warm-up and five measured executions before and after the same index build. That adds up to
+48 staging executions per eligible candidate, independent of `[trial] runs`. The probe stops starting
+measurements after 45 seconds per side or 180 seconds across the review. Each statement retains its
+configured timeout. Cleanup still runs if the probe fails.
+
+If [`index_evidence`](json-and-library.md#index-evidence-in-json) is absent, check the configuration,
+HypoPG result and table size first. Mirqab also skips the extra work for a recorded decision, an
+equivalent staging index, missing samples or missing table statistics. A trial marked `confirmed`
+can still fail the checks below.
+
+### What the PR check requires
 
 | Check | Required evidence |
 |---|---|
-| Workload | The measured plan supports the candidate. One executed target scan matches rows and total shared blocks fall within 0.5–2× the workload average. A count over zero matches fails. |
+| Workload | The measured plan supports the candidate. Exactly one scan of the target table runs and returns rows. For `COUNT(*)`, Mirqab checks the scan below the aggregate. Total shared blocks must fall within 0.5–2× the workload average. |
 | Planner | HypoPG chooses the index at lower cost and provides a size estimate. A counted index projection has normal confidence. |
 | Staging | A confirmed trial on at least 10,000 rows and at least 10% of production reduces both time and blocks. Missing samples, timeouts and relevant schema differences block publication. |
 | Key groups | The candidate is used after creation. Positive scan counts agree before and after across at least two sizes. Median time and blocks fall in the median and larger groups. The smallest group may regress by at most 5% on either metric. |
 | Trade-offs | The report lists first-key overlap, page visibility, write counters and a synthetic write comparison. Review the overhead before merging. |
 
-Call the Python API on a finding from `mirqab run --json` before creating or recovering a PR.
-Keep application permissions, EF mapping and GitHub changes in the caller.
-
-```python
-import mirqab
-
-check = mirqab.check_index(finding, benchmark=True)
-if check.ready:
-    print(check.markdown)
-else:
-    print(check.reason)
-```
+Use [`mirqab.check_index` on the saved JSON](json-and-library.md#check-an-index-candidate) to see
+the first unmet requirement or generate Markdown for a PR. The caller creates the PR.
 
 The default preview never launches Docker and cannot authorize publication. With `benchmark=True`,
 a qualifying finding starts a disposable PostgreSQL 17 container on the runner with networking disabled.
@@ -118,7 +132,9 @@ One finding at a time, never two trial indexes at once:
 1. The candidate's table and columns must exist on the trial database, and the role must be able to index it.
 2. The statement, without comments, becomes a `SELECT`. `UPDATE` and `DELETE` use their `SELECT 1 FROM … WHERE …`
    form; other statements cannot be tested.
-3. Each `$n` gets a sample value from that database's own `pg_stats` (no table rows are read): `col = $n`, `IN` and
+3. Mirqab can sample up to 5,000 qualifying staging rows to find a common combination of values for
+   [multiple equality filters](#sampling-related-columns). For individual parameters it uses staging
+   `pg_stats`. `col = $n`, `IN` and
    `LIKE` take the column's most common value (or the middle histogram bound when there are no common values),
    `= ANY($n)` a one-element array of it, `>`/`>=` the histogram bound three quarters of the way up, `<`/`<=` the
    last bound, `LIMIT` the statement's rows per call, `OFFSET` 0, a bare condition `true`. Values are quoted by psycopg
@@ -128,7 +144,8 @@ One finding at a time, never two trial indexes at once:
    for $3 and $4 (Orders.CreatedAt) in the trial database's statistics; Orders has no statistics on the trial
    database". When a sample is missing because a table has never been analysed on
    the trial database (no `pg_stats` rows, and not known to be empty), the report says so: "Table X has no
-   statistics on the trial database. Run ANALYZE "X" there and try again." Mirqab never runs `ANALYZE` itself.
+   statistics on the trial database. Run ANALYZE "X" there and try again." Only a [statistics trial](#statistics-candidates)
+   runs `ANALYZE` on staging.
 4. Before: the plan (`EXPLAIN (GENERIC_PLAN)` on PostgreSQL 16+, placeholder values below 16), then
    `EXPLAIN (ANALYZE, BUFFERS)` of the `SELECT` in a `READ ONLY` transaction.
 5. The trial index is built with `CREATE INDEX CONCURRENTLY` under `build_timeout_s`.
@@ -174,7 +191,7 @@ object and `ANALYZE` of its table, but use a database you could restore, never p
 | Command | Flag | Meaning |
 |---|---|---|
 | `run` | (none) | trials run when the trial is configured and confirmed |
-| `run` | `--dry-run` | trials do not run (a dry run does not write anywhere by surprise); Mirqab says so |
+| `run` | `--dry-run` | skips staging by default and still saves a local counter snapshot |
 | `run` | `--trial` | run trials, also in a dry run |
 | `run` | `--no-trial` | do not run trials |
 | `init` | `--trial` | skip the first question; with `--yes`, enables the trial from `MIRQAB_TRIAL_DSN` and counts as the confirmation |
@@ -223,9 +240,12 @@ the table, the same check as for an index. The result:
 The report shows the estimate before and after against the actual rows, whether the plan changed, and blocks and
 time per call.
 
-When a statement compares two or more columns of one table with `=`, their sample values come together from one row:
-the most common combination among the first 5,000 rows where all of them are set, read in a `READ ONLY` transaction
-with the trial's statement timeout. A parameter used on two tables keeps one value; the second table's combination
+## Sampling related columns
+
+Index and statistics trials sample related columns together. When a statement compares two or more
+columns of one table with `=`, Mirqab chooses the most common combination among the first 5,000 rows
+where all of them are set. It reads them in a `READ ONLY` transaction with the trial's statement timeout.
+A parameter used on two tables keeps one value. The second table's combination
 is chosen with it fixed. When no such row exists, the values are chosen one column at a time and the sample
 description says so.
 

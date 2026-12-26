@@ -23,9 +23,15 @@ The tool does the same for a database. It watches quietly and reports every two 
 - Say "candidate, test before applying", never "fix".
 - No exclamation marks. No emoji in reports.
 
+## README and trailer
+
+The [database mark](assets/mirqab-database.svg) sits beside Mirqab and مرقاب in the README and
+[trailer](media/README.md#trailer). Its middle tier uses terracotta (`#ba573c`) against charcoal
+(`#242522`). The README uses lighter shades on dark backgrounds.
+
 ## Logo
 
-The mark is the letter M with a beacon above it: two watchtowers and the light between them.
+The product mark is the letter M with a beacon above it: two watchtowers and the light between them.
 The amber dot is the one recurring element. It is the beacon in the mark and the only accent colour in reports.
 
 | File | Use |

@@ -159,8 +159,9 @@ rollback as `mirqab compare`. A finding is skipped, with its reason in the repor
 - the source is Metabase (the reason above).
 
 A timeout or an error marks that one finding `failed` with a short reason; the review and the other findings go on.
-`mirqab run --dry-run` measures the same findings as a real run: it only skips saving the review and posting to
-Slack. The sampled values, and the conditions and filters of the measured plan that would show them, are not kept:
+`mirqab run --dry-run` measures the same findings as a real run. It saves a local counter snapshot,
+skips follow-up history and Slack delivery, and skips the staging trial unless you add `--trial`.
+The sampled values, and the conditions and filters of the measured plan that would show them, are not kept:
 not in the review JSON, the reports, Slack or what is sent to the LLM.
 
 ## The one place Mirqab writes: the optional trial database
@@ -196,7 +197,11 @@ at a time there, a candidate index or a candidate statistics object, and creates
 - `DROP` accepts only names that match `mirqab_trial_[0-9a-f]{8}`.
 - Every other statement on the trial connection passes the same guard as above. The statement under test is only
   ever run as a `SELECT` (an `UPDATE` or `DELETE` becomes `SELECT 1 FROM … WHERE …`), inside a `READ ONLY`
-  transaction with `SET LOCAL statement_timeout`. Mirqab never executes a write statement there.
+  transaction with `SET LOCAL statement_timeout`. Mirqab never executes application writes there.
+- [Joint sampling](staging-trial.md#sampling-related-columns) can read values from up to 5,000 qualifying
+  staging rows. The optional [index evidence check](staging-trial.md#what-the-extra-measurements-cover)
+  samples up to 50,000 qualifying staging rows. Both use read-only transactions and the staging
+  statement timeout. Enabling `[trial] index_evidence` leaves production measurements unchanged.
 - The index or statistics object is dropped in a `finally` block, also when anything fails or times out (a failed
   concurrent build leaves an invalid index; that is dropped too). A session starts by dropping any `mirqab_trial_…`
   index or statistics object a crashed run left behind, and holds an advisory lock so two Mirqab runs never test on
@@ -212,6 +217,13 @@ The reviewed database's guard refuses every one of these statements: `CREATE`, `
 
 Building an index makes PostgreSQL refresh the table's size estimate in `pg_class`. Apart from the `ANALYZE` around a
 statistics trial, Mirqab changes nothing else.
+
+### Synthetic writes for an index PR
+
+[`mirqab.check_index(finding, benchmark=True)`](json-and-library.md#check-an-index-candidate) can run
+inserts and updates in a disposable PostgreSQL 17 container with networking disabled. The benchmark
+generates synthetic rows and SQL locally from the index shape. It uses neither database connection.
+The default preview and `mirqab run` never start this container.
 
 ## Read-only check
 

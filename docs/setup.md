@@ -23,13 +23,18 @@
 ```bash
 uv tool install mirqab      # or: pipx install mirqab
 mirqab init                 # database, Slack, LLM; writes ~/.config/mirqab/config.toml (0600)
-mirqab run --dry-run        # prints the Slack messages, writes the .md report, slides and HTML report; sends nothing
+mirqab run --dry-run --no-llm  # preview Slack locally and write the reports without calling an LLM
 mirqab run                  # collect, analyse, post
 mirqab report review.json   # the slides and HTML report again from a saved `mirqab run --json`, no database
 mirqab schedule             # prints a crontab and a GitHub Actions workflow
 mirqab status               # what is set up, the snapshot history, and what to do next
 mirqab listen               # answer questions in the review threads in Slack (optional; bot token)
 ```
+
+**What a dry run does.** It queries the reviewed database, saves a [local snapshot of counters and SQL text](how-it-works.md#how-the-two-week-window-works)
+and writes the reports. It skips posting to Slack and leaves the findings out of follow-up history. A configured
+staging trial runs only if you add `--trial`. [Measured runs](read-only.md#measured-runs-in-a-review)
+still execute eligible queries when enabled. Use `--no-llm` to skip a configured LLM.
 
 Other commands: `mirqab check` (connection, read-only access, privileges, Slack, LLM, hypothetical indexes and
 staging trial settings),
@@ -206,6 +211,7 @@ See [Staging trial](staging-trial.md) for what the trial does and the role it ne
 | `runs` | 3 | measured runs per statement, after one warm-up; the median is reported |
 | `statement_timeout_ms` | 30000 | limit for each read on the trial database |
 | `build_timeout_s` | 600 | limit for building (and dropping) one trial index |
+| `index_evidence` | `false` | Set to `true` to [test four groups of staging keys](staging-trial.md#evidence-before-an-index-pull-request) for eligible index candidates. Each group uses five measured runs per side regardless of `runs`. Production measurements have a separate setting. |
 
 ## Rewrite check (`[compare]` in the config)
 
@@ -360,12 +366,36 @@ The summary is a list a reader can take in at a glance:
 When the summary would pass Slack's size limit, the last findings lose their Tests bullet, then their Change and
 Measured bullets, and then move to the report ("and 2 more findings in the full report.").
 
+### Index comparisons in Slack
+
+For a proposed index, the summary and finding details show whichever comparisons the review collected.
+Here is an example with both checks available.
+
+```text
+HypoPG estimated planner cost · 2.66 → 2.28 (14.3% lower)
+Measured staging blocks/call · 35 → 2 (94.3% lower)
+90,000 staging rows vs ~900,000 in production
+```
+
+- **Planner cost** appears when HypoPG shows that the planner would use the index. Cost is in planner units.
+- **Staging blocks** count shared buffer hits and reads per call. This line needs a `confirmed` or
+  `used_small_gain` trial with measurements on both sides and no timeout.
+- **Table size** gives context for the block counts. Slack flags staging tables with fewer than 10,000 rows
+  or less than 10% of production's rows. Missing row estimates show as `Staging coverage unknown`.
+
+These comparisons work with `index_evidence` and `measure_findings` off. To check production runtime,
+use [Since the last review](how-it-works.md#since-the-last-review) after deployment.
+
 ### Announcing a pull request
 
-`mirqab decide 3 --pr <url> --announce` records the decision and posts "Pull request for finding 3 (Contacts):
-<url>" in the thread of the review that holds the finding. Mirqab stores the channel and the summary's `ts` of
-each review it posts with a bot token. When it cannot post (no bot token, no stored thread, or Slack refuses), it
-prints a one-line note and still exits 0. The same URL is not posted twice for the same finding.
+After opening a PR, run `mirqab decide 3 --pr <url> --announce` with the same state file used to post
+the review. Replace `3` with a rank from the latest stored review or a query ID. Mirqab records the
+decision and posts the URL with any saved index comparison in the original Slack thread. It reuses the
+stored results without querying the database again.
+
+The announcement needs a bot token and a stored thread. A review run with `--no-slack` has no thread.
+If the announcement fails, the decision remains recorded and the command prints a note and exits 0.
+Mirqab skips duplicate announcements for the same review, query ID and URL.
 
 ## Answering in Slack (`mirqab listen`)
 
@@ -379,7 +409,9 @@ free-form questions, the LLM key.
   `--max-age-minutes`. Each pending question gets one reply in the thread.
 - **Commands** (no LLM): `3` or `finding 3` posts finding 3 in detail, `sql 3` its statement, `indexes` the index
   clean-up, `prs` (or `pull requests`) the recorded pull requests with their links (those of the review's findings
-  and of the statements followed up from the previous review) and those announced in the thread, `help` the list. An unknown number names the findings that exist.
+  and of the statements followed up from the previous review) and those announced in the thread, `help` the list.
+  The `prs` reply includes [index comparisons](#index-comparisons-in-slack) when available.
+  An unknown number names the findings that exist.
 - **Other questions** go to the configured LLM with the review's data and the thread so far. It answers from that
   data only, in plain text. Without an LLM, or when the call fails, the reply is the help text (with one line saying
   why the LLM did not answer).

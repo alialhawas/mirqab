@@ -10,8 +10,8 @@ a rewritten query and a more selective index.
 [![Watch the 33-second Mirqab trailer. Compare weekly lookups, blocks read per report and block accesses per count before and after each change.](media/mirqab.webp)](media/mirqab.mp4?raw=true)
 
 [**Watch the trailer (33s)**](media/mirqab.mp4?raw=true) ·
-[Results explained](media/README.md#trailer) ·
-[Narrated walkthrough (1m 21s)](media/walkthrough.mp4) ·
+[Results](media/README.md#trailer) ·
+[Walkthrough (81s)](media/walkthrough.mp4) ·
 [Terminal setup](media/setup.mp4) ·
 [Sample slides](#did-the-change-help) ·
 [Setup guide](docs/setup.md)

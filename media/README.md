@@ -2,16 +2,21 @@
 
 ## Trailer
 
-[Watch Mirqab · مرقاب (20 seconds)](mirqab.mp4?raw=true) · [Animated preview](mirqab.webp)
+[Watch Mirqab · مرقاب (33 seconds)](mirqab.mp4?raw=true) · [Animated preview](mirqab.webp)
 
-The watchtower represents **مرقاب**, a lookout post. The trailer uses music and on-screen text.
-The table rows and index diagram illustrate [finding 2 in the sample shop review](../clients/fixtures/review.json).
+This silent trailer follows three PostgreSQL findings. Mirqab tells the story in the first person.
+In this setup, a separate workflow turned findings into code changes for review.
+Running a standard Mirqab review does not deploy changes.
 
-- **0:02** A query for one customer's open orders scans 2,000,001 rows and returns 12.
-- **0:07** Mirqab suggests testing a partial index on `orders (customer_id)` for rows where `status = 'open'`.
-- **0:11** In the sample staging test, the query touches 24 shared blocks per call, down from 5,200.
-  The 99.5% reduction measures block activity on staging. Production latency still needs a separate check.
-- **0:17** Install Mirqab with `uv tool install mirqab` or [try the sample without a database](../README.md#try-the-sample-without-a-database).
+| Start | What changed | Before | After | Result |
+|---|---|---:|---:|---|
+| 0:02 | A search ran twice to show a list and its total. Both now reuse one lookup per request. | 2,619,563 | 1,257,890 | 52% fewer lookups per week |
+| 0:11 | A report checked the same sender for every message. Grouping messages by sender removed repeated checks. | 124,997 | 20,102 | 83.9% fewer database blocks read per report |
+| 0:19 | A count excluded deleted records. A test index left them out from the start. | 35 | 2 | 94.3% fewer database block accesses per count |
+
+The search comparison covers one week before and one week after deployment. The report returned
+the same totals for the same 30 days of data. The index comparison measured a staging test.
+The percentages describe database work. They do not measure endpoint response time.
 
 ## Walkthrough
 

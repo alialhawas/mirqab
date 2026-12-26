@@ -25,9 +25,9 @@ The tool does the same for a database. It watches quietly and reports every two 
 
 ## README and trailer
 
-The [database mark](assets/mirqab-database.svg) highlights the middle tier in red.
-The [trailer](media/README.md#trailer) pairs the names Mirqab and مرقاب with a watchtower above the database.
-The highlighted tier represents the `orders` table in the sample review.
+The [database mark](assets/mirqab-database.svg) sits beside Mirqab and مرقاب in the README and
+[trailer](media/README.md#trailer). Its middle tier uses terracotta (`#ba573c`) against charcoal
+(`#242522`). The README uses lighter shades on dark backgrounds.
 
 ## Logo
 

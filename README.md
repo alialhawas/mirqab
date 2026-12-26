@@ -4,18 +4,17 @@
 Mirqab reviews your database in read-only mode and shows the results in a local HTML report, slides or Slack.
 It works without an LLM.
 
-In Arabic, **مرقاب** means *lookout post*. Watch Mirqab spot a query that scans 2,000,001 rows
-to return just 12 open orders.
+In Arabic, **مرقاب** means *lookout post*. Watch how three findings led to a shared search cache,
+a rewritten query and a more selective index.
 
-[![Watch the 20-second Mirqab trailer. A watchtower overlooks a PostgreSQL database with the orders table highlighted.](media/mirqab.webp)](media/mirqab.mp4?raw=true)
+[![Watch the 33-second Mirqab trailer. Compare weekly lookups, blocks read per report and block accesses per count before and after each change.](media/mirqab.webp)](media/mirqab.mp4?raw=true)
 
-[**Watch the trailer (20s)**](media/mirqab.mp4?raw=true) ·
+[**Watch the trailer (33s)**](media/mirqab.mp4?raw=true) ·
+[Results explained](media/README.md#trailer) ·
 [Narrated walkthrough (1m 21s)](media/walkthrough.mp4) ·
 [Terminal setup](media/setup.mp4) ·
 [Sample slides](#did-the-change-help) ·
 [Setup guide](docs/setup.md)
-
-The videos use fictional shop data. [Trailer summary, walkthrough chapters and captions](media/README.md)
 
 ## Try the sample without a database
 

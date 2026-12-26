@@ -27,14 +27,14 @@
               "Parallel Aware": false,
               "Async Capable": false,
               "Scan Direction": "Backward",
-              "Index Name": "IX_Calls_WorkspaceId_ChannelId_UserId",
-              "Relation Name": "Calls",
+              "Index Name": "IX_Sales_StoreId_RegionId_UserId",
+              "Relation Name": "Sales",
               "Alias": "c0",
               "Startup Cost": 0.56,
               "Total Cost": 3120.11,
               "Plan Rows": 2,
               "Plan Width": 40,
-              "Index Cond": "((\"WorkspaceId\" = $1) AND (\"ChannelId\" = $2) AND (\"UserId\" = $3))"
+              "Index Cond": "((\"StoreId\" = $1) AND (\"RegionId\" = $2) AND (\"UserId\" = $3))"
             },
             {
               "Node Type": "Index Scan",
@@ -42,15 +42,15 @@
               "Parallel Aware": false,
               "Async Capable": false,
               "Scan Direction": "Forward",
-              "Index Name": "IX_CallContactSuggestions_CallId",
-              "Relation Name": "CallContactSuggestions",
+              "Index Name": "IX_SaleItems_SaleId",
+              "Relation Name": "SaleItems",
               "Alias": "c",
               "Startup Cost": 0.43,
               "Total Cost": 8.45,
               "Plan Rows": 1,
               "Plan Width": 48,
-              "Index Cond": "(\"CallId\" = c0.\"Id\")",
-              "Filter": "((\"WorkspaceId\" = $1) AND (\"Status\" = $4))"
+              "Index Cond": "(\"SaleId\" = c0.\"Id\")",
+              "Filter": "((\"StoreId\" = $1) AND (\"Status\" = $4))"
             }
           ]
         }

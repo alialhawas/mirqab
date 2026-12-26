@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "mirqab_version": "0.9.2",
+  "mirqab_version": "0.9.3",
   "database": "shop",
   "source": "fake://demo",
   "server_version": "17.2",
@@ -44,18 +44,18 @@
     {
       "rank": 1,
       "new": null,
-      "label": "SELECT on CallContactSuggestions, Calls",
+      "label": "SELECT on SaleItems, Sales",
       "kind": "SELECT",
       "tables": [
-        "CallContactSuggestions",
-        "Calls"
+        "SaleItems",
+        "Sales"
       ],
       "role": "app",
       "queryid": "402",
       "rule": "join_then_filter",
       "headline": "joins row by row, filters after the join",
       "reason": "Filters after a row-by-row join: 24,000 blocks per call for 20 rows.",
-      "explanation": "The plan walks Calls through IX_Calls_WorkspaceId_ChannelId_UserId and, for each row, looks up its CallContactSuggestions row by IX_CallContactSuggestions_CallId. Only then does it apply the filter (\"WorkspaceId\" = $1) AND (\"Status\" = $4), which is on CallContactSuggestions. When few rows pass, it keeps walking: each call reads 24,000 blocks to return 20 rows. No single-table index fixes this, because the rows are chosen on one table and filtered on the other. Status does not narrow the rows: its most common value covers 59% of CallContactSuggestions. Options: copy Calls.UserId onto CallContactSuggestions and index (WorkspaceId, UserId, Status, CreationTime DESC, Id DESC), so one index on CallContactSuggestions finds the rows without the join. The planner estimates 2 rows from Calls for WorkspaceId, ChannelId and UserId together. It multiplies the selectivity of each column as if they were independent; when one column determines another, the real count is much higher and a plan meant for a few rows reads far more. Mirqab cannot see the real count on production; the staging trial measures it. Extended statistics with dependencies tell the planner how these columns relate.",
+      "explanation": "The plan walks Sales through IX_Sales_StoreId_RegionId_UserId and, for each row, looks up its SaleItems row by IX_SaleItems_SaleId. Only then does it apply the filter (\"StoreId\" = $1) AND (\"Status\" = $4), which is on SaleItems. When few rows pass, it keeps walking: each call reads 24,000 blocks to return 20 rows. No single-table index fixes this, because the rows are chosen on one table and filtered on the other. Status does not narrow the rows: its most common value covers 59% of SaleItems. Options: copy Sales.UserId onto SaleItems and index (StoreId, UserId, Status, CreatedAt DESC, Id DESC), so one index on SaleItems finds the rows without the join. The planner estimates 2 rows from Sales for StoreId, RegionId and UserId together. It multiplies the selectivity of each column as if they were independent; when one column determines another, the real count is much higher and a plan meant for a few rows reads far more. Mirqab cannot see the real count on production; the staging trial measures it. Extended statistics with dependencies tell the planner how these columns relate.",
       "share_pct": 66.667,
       "calls": 112000,
       "calls_per_day": 8000.0,
@@ -68,19 +68,19 @@
       ],
       "candidate_index": null,
       "statistics": {
-        "sql": "CREATE STATISTICS \"Calls_WorkspaceId_ChannelId_UserId_stats\" (dependencies) ON \"WorkspaceId\", \"ChannelId\", \"UserId\" FROM \"public\".\"Calls\";",
+        "sql": "CREATE STATISTICS \"Sales_StoreId_RegionId_UserId_stats\" (dependencies) ON \"StoreId\", \"RegionId\", \"UserId\" FROM \"public\".\"Sales\";",
         "schema": "public",
-        "table": "Calls",
+        "table": "Sales",
         "columns": [
-          "WorkspaceId",
-          "ChannelId",
+          "StoreId",
+          "RegionId",
           "UserId"
         ],
         "estimated_rows": 2.0,
         "other_statements": 0,
         "trial": {
           "status": "confirmed",
-          "sentence": "With the statistics the plan changes, and blocks per call fall from 24,000 to 2,900; the planner's estimate for Calls moves from 2 to 1,650 rows (actual 1,800 rows per loop).",
+          "sentence": "With the statistics the plan changes, and blocks per call fall from 24,000 to 2,900; the planner's estimate for Sales moves from 2 to 1,650 rows (actual 1,800 rows per loop).",
           "reason": null,
           "estimate_before": 2.0,
           "estimate_after": 1650.0,
@@ -99,30 +99,30 @@
           "unanalyzed_tables": [],
           "schema_difference": {
             "tables": [
-              "CallContactSuggestions",
-              "Calls"
+              "SaleItems",
+              "Sales"
             ],
             "staging_only": [],
             "production_only": [
-              "IX_CallContactSuggestions_CallId",
-              "IX_Calls_WorkspaceId_ChannelId_UserId"
+              "IX_SaleItems_SaleId",
+              "IX_Sales_StoreId_RegionId_UserId"
             ],
             "plan_uses": [],
-            "sentence": "Indexes on CallContactSuggestions and Calls: 0 only on staging, 2 only on production."
+            "sentence": "Indexes on SaleItems and Sales: 0 only on staging, 2 only on production."
           },
           "dependencies": [
             {
               "columns": [
-                "ChannelId"
+                "RegionId"
               ],
-              "column": "WorkspaceId",
+              "column": "StoreId",
               "degree": 1.0
             },
             {
               "columns": [
                 "UserId"
               ],
-              "column": "WorkspaceId",
+              "column": "StoreId",
               "degree": 1.0
             }
           ]
@@ -146,13 +146,13 @@
         }
       },
       "plan_note": "generic plan",
-      "statement": "SELECT c.\"Id\", c.\"ContactId\", c.\"CreationTime\" FROM \"CallContactSuggestions\" AS c INNER JOIN \"Calls\" AS c0 ON c.\"CallId\" = c0.\"Id\" WHERE c.\"WorkspaceId\" = $1 AND c0.\"WorkspaceId\" = $1 AND c0.\"ChannelId\" = $2 AND c0.\"UserId\" = $3 AND c.\"Status\" = $4 ORDER BY c.\"CreationTime\" DESC, c.\"Id\" DESC LIMIT 20",
+      "statement": "SELECT c.\"Id\", c.\"BuyerId\", c.\"CreatedAt\" FROM \"SaleItems\" AS c INNER JOIN \"Sales\" AS c0 ON c.\"SaleId\" = c0.\"Id\" WHERE c.\"StoreId\" = $1 AND c0.\"StoreId\" = $1 AND c0.\"RegionId\" = $2 AND c0.\"UserId\" = $3 AND c.\"Status\" = $4 ORDER BY c.\"CreatedAt\" DESC, c.\"Id\" DESC LIMIT 20",
       "explained": null,
       "hypothetical": null,
       "trial": null,
       "index_projection": null,
       "option": {
-        "text": "Copy Calls.UserId onto CallContactSuggestions and index (WorkspaceId, UserId, Status, CreationTime DESC, Id DESC), so one index on CallContactSuggestions finds the rows without the join.",
+        "text": "Copy Sales.UserId onto SaleItems and index (StoreId, UserId, Status, CreatedAt DESC, Id DESC), so one index on SaleItems finds the rows without the join.",
         "projection": {
           "kind": "option",
           "share_saved_pct": 66.667,
@@ -179,17 +179,17 @@
     {
       "rank": 2,
       "new": null,
-      "label": "SELECT on WhatsAppMessages",
+      "label": "SELECT on ShipmentEvents",
       "kind": "SELECT",
       "tables": [
-        "WhatsAppMessages"
+        "ShipmentEvents"
       ],
       "role": "app",
       "queryid": "401",
       "rule": "index_then_filter",
       "headline": "reads many rows through an index to return few",
       "reason": "Index scan reads 4,200 blocks per call to return 3 rows.",
-      "explanation": "The index IX_WhatsAppMessages_InboundLookup finds rows by (\"WorkspaceId\" = $1) AND (\"ChannelId\" = $2) AND (\"CreationTime\" >= $3), then the filter (NOT \"IsGroupMessage\") AND (NOT \"IsTest\") is checked on each of them. Each call reads 4,200 blocks to return 3 rows. A partial index that already applies the filter helps only if the filter is what removes the rows; Mirqab does not measure how many it removes. The range on CreationTime cannot narrow the scan because ContactId comes before it in IX_WhatsAppMessages_InboundLookup, and the statement has no condition on ContactId. The candidate includes ContactId and ProviderId so the statement can be answered from the index alone (an index-only scan), without reading the table rows. The planner estimates 3 rows from WhatsAppMessages for WorkspaceId and ChannelId together. It multiplies the selectivity of each column as if they were independent; when one column determines another, the real count is much higher and a plan meant for a few rows reads far more. Mirqab cannot see the real count on production; the staging trial measures it. Extended statistics with dependencies tell the planner how these columns relate.",
+      "explanation": "The index IX_ShipmentEvents_InboundLookup finds rows by (\"StoreId\" = $1) AND (\"RegionId\" = $2) AND (\"CreatedAt\" >= $3), then the filter (NOT \"IsBatch\") AND (NOT \"IsTest\") is checked on each of them. Each call reads 4,200 blocks to return 3 rows. A partial index that already applies the filter helps only if the filter is what removes the rows; Mirqab does not measure how many it removes. The range on CreatedAt cannot narrow the scan because BuyerId comes before it in IX_ShipmentEvents_InboundLookup, and the statement has no condition on BuyerId. The candidate includes BuyerId and CarrierId so the statement can be answered from the index alone (an index-only scan), without reading the table rows. The planner estimates 3 rows from ShipmentEvents for StoreId and RegionId together. It multiplies the selectivity of each column as if they were independent; when one column determines another, the real count is much higher and a plan meant for a few rows reads far more. Mirqab cannot see the real count on production; the staging trial measures it. Extended statistics with dependencies tell the planner how these columns relate.",
       "share_pct": 33.333,
       "calls": 420000,
       "calls_per_day": 30000.0,
@@ -200,20 +200,20 @@
       "flags": [
         "reads 4,200 blocks per call"
       ],
-      "candidate_index": "CREATE INDEX CONCURRENTLY \"WhatsAppMessages_WorkspaceId_ChannelId_CreationTime_partial\" ON \"WhatsAppMessages\" (\"WorkspaceId\", \"ChannelId\", \"CreationTime\") INCLUDE (\"ContactId\", \"ProviderId\") WHERE NOT \"FromMe\" AND NOT \"IsGroupMessage\" AND NOT \"IsTest\";",
+      "candidate_index": "CREATE INDEX CONCURRENTLY \"ShipmentEvents_StoreId_RegionId_CreatedAt_partial\" ON \"ShipmentEvents\" (\"StoreId\", \"RegionId\", \"CreatedAt\") INCLUDE (\"BuyerId\", \"CarrierId\") WHERE NOT \"IsBatch\" AND NOT \"IsLocal\" AND NOT \"IsTest\";",
       "statistics": {
-        "sql": "CREATE STATISTICS \"WhatsAppMessages_WorkspaceId_ChannelId_stats\" (dependencies) ON \"WorkspaceId\", \"ChannelId\" FROM \"public\".\"WhatsAppMessages\";",
+        "sql": "CREATE STATISTICS \"ShipmentEvents_StoreId_RegionId_stats\" (dependencies) ON \"StoreId\", \"RegionId\" FROM \"public\".\"ShipmentEvents\";",
         "schema": "public",
-        "table": "WhatsAppMessages",
+        "table": "ShipmentEvents",
         "columns": [
-          "WorkspaceId",
-          "ChannelId"
+          "StoreId",
+          "RegionId"
         ],
         "estimated_rows": 3.0,
         "other_statements": 0,
         "trial": {
           "status": "plan_unchanged",
-          "sentence": "The planner keeps the same plan; the planner's estimate for WhatsAppMessages moves from 3 to 3 rows (actual 2,400 rows per loop).",
+          "sentence": "The planner keeps the same plan; the planner's estimate for ShipmentEvents moves from 3 to 3 rows (actual 2,400 rows per loop).",
           "reason": null,
           "estimate_before": 3.0,
           "estimate_after": 3.0,
@@ -232,21 +232,21 @@
           "unanalyzed_tables": [],
           "schema_difference": {
             "tables": [
-              "WhatsAppMessages"
+              "ShipmentEvents"
             ],
             "staging_only": [],
             "production_only": [
-              "IX_WhatsAppMessages_InboundLookup"
+              "IX_ShipmentEvents_InboundLookup"
             ],
             "plan_uses": [],
-            "sentence": "Indexes on WhatsAppMessages: 0 only on staging, 1 only on production."
+            "sentence": "Indexes on ShipmentEvents: 0 only on staging, 1 only on production."
           },
           "dependencies": [
             {
               "columns": [
-                "ChannelId"
+                "RegionId"
               ],
-              "column": "WorkspaceId",
+              "column": "StoreId",
               "degree": 1.0
             }
           ]
@@ -270,7 +270,7 @@
         }
       },
       "plan_note": "generic plan",
-      "statement": "SELECT w.\"ContactId\", w.\"ProviderId\" FROM \"WhatsAppMessages\" AS w WHERE w.\"WorkspaceId\" = $1 AND w.\"ChannelId\" = $2 AND w.\"CreationTime\" >= $3 AND NOT w.\"FromMe\" AND NOT w.\"IsGroupMessage\" AND NOT w.\"IsTest\"",
+      "statement": "SELECT w.\"BuyerId\", w.\"CarrierId\" FROM \"ShipmentEvents\" AS w WHERE w.\"StoreId\" = $1 AND w.\"RegionId\" = $2 AND w.\"CreatedAt\" >= $3 AND NOT w.\"IsLocal\" AND NOT w.\"IsBatch\" AND NOT w.\"IsTest\"",
       "explained": null,
       "hypothetical": {
         "status": "not_run",
@@ -303,14 +303,14 @@
         "unanalyzed_tables": [],
         "schema_difference": {
           "tables": [
-            "WhatsAppMessages"
+            "ShipmentEvents"
           ],
           "staging_only": [],
           "production_only": [
-            "IX_WhatsAppMessages_InboundLookup"
+            "IX_ShipmentEvents_InboundLookup"
           ],
           "plan_uses": [],
-          "sentence": "Indexes on WhatsAppMessages: 0 only on staging, 1 only on production."
+          "sentence": "Indexes on ShipmentEvents: 0 only on staging, 1 only on production."
         }
       },
       "index_projection": {
@@ -325,10 +325,10 @@
         "blocks_per_row": 0.0071,
         "rows_estimate_before": null,
         "rows_estimate_after": 9523.81,
-        "reason": "Staging's planner did not use it; installing hypopg lets the production planner decide. The range on CreationTime uses the planner's default for an unknown range (one third of the rows). Terms of the partial-index condition without production statistics are not counted. Blocks per row: the default for an index-only scan. Low confidence: neither the production planner nor staging measured it.",
+        "reason": "Staging's planner did not use it; installing hypopg lets the production planner decide. The range on CreatedAt uses the planner's default for an unknown range (one third of the rows). Terms of the partial-index condition without production statistics are not counted. Blocks per row: the default for an index-only scan. Low confidence: neither the production planner nor staging measured it.",
         "counted": false,
         "not_counted_reason": "staging_not_used",
-        "sentence": "not counted. If production used it: ~33% of database time (~6 min/day) · blocks per call 4,200 → ~72 · basis: production statistics only; rows: production statistics corrected by staging dependencies. Staging's planner did not use it; installing hypopg lets the production planner decide. The range on CreationTime uses the planner's default for an unknown range (one third of the rows). Terms of the partial-index condition without production statistics are not counted. Blocks per row: the default for an index-only scan. Low confidence: neither the production planner nor staging measured it."
+        "sentence": "not counted. If production used it: ~33% of database time (~6 min/day) · blocks per call 4,200 → ~72 · basis: production statistics only; rows: production statistics corrected by staging dependencies. Staging's planner did not use it; installing hypopg lets the production planner decide. The range on CreatedAt uses the planner's default for an unknown range (one third of the rows). Terms of the partial-index condition without production statistics are not counted. Blocks per row: the default for an index-only scan. Low confidence: neither the production planner nor staging measured it."
       },
       "option": null,
       "rewrite": null,

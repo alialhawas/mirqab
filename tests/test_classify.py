@@ -42,7 +42,7 @@ def stmt(query, calls_per_day, mean_ms, blocks_per_call, rows_per_call=1.0, role
 
 
 def tables():
-    rows = [table_row(1, "UserPresenceSessions", 3_100_000), table_row(2, "Stages", 40_000),
+    rows = [table_row(1, "CheckoutSessions", 3_100_000), table_row(2, "Stages", 40_000),
             table_row(3, "orders", 2_400_000), table_row(4, "order_items", 9_000_000),
             table_row(5, "events", 12_000_000), table_row(6, "Users", 50_000)]
     return [TableInfo(**{k: v for k, v in r.items()}) for r in rows]
@@ -67,9 +67,9 @@ def test_case_a_presence_update_is_index_then_filter_with_partial_index():
     d = run(PRESENCE_UPDATE, s, plan("presence_update.json"))
     assert d.code == "index_then_filter"
     assert d.code != "lock_wait"
-    assert 'ON "UserPresenceSessions" ("ConnectionId") WHERE "DisconnectedAt" IS NULL' in d.candidate_index
+    assert 'ON "CheckoutSessions" ("ConnectionId") WHERE "DisconnectedAt" IS NULL' in d.candidate_index
     assert d.candidate_index.startswith("CREATE INDEX CONCURRENTLY ")
-    assert "IX_UserPresenceSessions_ConnectionId" in d.explanation
+    assert "IX_CheckoutSessions_ConnectionId" in d.explanation
 
 
 def test_index_then_filter_states_only_what_is_measured():
@@ -142,7 +142,7 @@ def test_index_then_filter_composite_when_filter_is_not_constant():
     s = stmt(PRESENCE_UPDATE, 83_000, 36.0, 507)
     d = run(PRESENCE_UPDATE, s, PlanResult(plan=data))
     assert d.code == "index_then_filter"
-    assert 'ON "UserPresenceSessions" ("ConnectionId", "DisconnectedAt");' in d.candidate_index
+    assert 'ON "CheckoutSessions" ("ConnectionId", "DisconnectedAt");' in d.candidate_index
     assert "WHERE" not in d.candidate_index
 
 
@@ -186,9 +186,9 @@ def test_consequences_list_writers_and_readers_of_the_same_table():
     finding = stmt(PRESENCE_UPDATE, 83_000, 36.0, 507, qid="a")
     insert = stmt(PRESENCE_INSERT, 83_000, 0.5, 12, qid="b")
     reader = stmt(PRESENCE_READ, 20_000, 2.0, 20, qid="c")
-    reader2 = stmt('SELECT count(*) FROM "UserPresenceSessions"', 1_500, 30.0, 1000, qid="d")
+    reader2 = stmt('SELECT count(*) FROM "CheckoutSessions"', 1_500, 30.0, 1000, qid="d")
     unrelated = stmt(STAGES_UPDATE, 150, 1454.0, 30, qid="e")
-    rare = stmt('DELETE FROM "UserPresenceSessions" WHERE "ConnectedAt" < $1', 1, 50.0, 100, qid="f")
+    rare = stmt('DELETE FROM "CheckoutSessions" WHERE "ConnectedAt" < $1', 1, 50.0, 100, qid="f")
     period = [finding, insert, reader, reader2, unrelated, rare]
     scope = select_scope(period, ReviewSettings(min_calls=1000), ["app"])
     total = scope.total_ms
@@ -208,30 +208,30 @@ def index_info(*args, **kw) -> IndexInfo:
 
 
 def join_tables():
-    return TableIndex(tables() + [TableInfo(**table_row(7, "ConversationEvents", 8_000_000)),
-                                  TableInfo(**table_row(8, "Conversations", 1_500_000))])
+    return TableIndex(tables() + [TableInfo(**table_row(7, "TicketEvents", 8_000_000)),
+                                  TableInfo(**table_row(8, "Tickets", 1_500_000))])
 
 
 def join_indexes(unique: bool = True) -> dict[str, IndexInfo]:
-    found = [index_info(1, 7, "ConversationEvents", "IX_ConversationEvents_Channel_SourceType_Timeline",
-                        ["WorkspaceId", "ChannelId", "SourceType", "CreationTime", "Id"]),
-             index_info(2, 8, "Conversations", "PK_Conversations", ["Id"], unique=unique, primary=unique)]
+    found = [index_info(1, 7, "TicketEvents", "IX_TicketEvents_Channel_SourceType_Timeline",
+                        ["StoreId", "RegionId", "SourceType", "CreatedAt", "Id"]),
+             index_info(2, 8, "Tickets", "PK_Tickets", ["Id"], unique=unique, primary=unique)]
     return {ix.name: ix for ix in found}
 
 
 def join_plan(**changes) -> PlanResult:
-    data = normalize_plan(plan_fixture("conversation_events_join.json"))
+    data = normalize_plan(plan_fixture("ticket_events_join.json"))
     data["Plans"][4]["Plans"][1].update(changes)
     return PlanResult(plan=data, method=PLACEHOLDER_PLAN)
 
 
 JOIN_EXPLANATION = (
-    "The plan walks ConversationEvents through IX_ConversationEvents_Channel_SourceType_Timeline and, for each "
-    "row, looks up its Conversations row by PK_Conversations. Only then does it apply the filter "
-    '("WorkspaceId" = a parameter) AND ("Status" = a parameter), which is on Conversations. When few rows pass, '
+    "The plan walks TicketEvents through IX_TicketEvents_Channel_SourceType_Timeline and, for each "
+    "row, looks up its Tickets row by PK_Tickets. Only then does it apply the filter "
+    '("StoreId" = a parameter) AND ("Status" = a parameter), which is on Tickets. When few rows pass, '
     "it keeps walking: each call reads 11,757 blocks to return 18 rows. No single-table index fixes this, "
     "because the rows are chosen on one table and filtered on the other. Options: keep a copy of the filtered "
-    "column on ConversationEvents so one index covers both, or rewrite the query to start from Conversations "
+    "column on TicketEvents so one index covers both, or rewrite the query to start from Tickets "
     "when the filter is selective.")
 
 
@@ -242,7 +242,7 @@ def test_join_lookup_by_primary_key_is_join_then_filter():
     assert d.candidate_index is None and d.candidate_table is None
     assert d.explanation == JOIN_EXPLANATION
     assert d.rewrite.reason == REWRITE_START_FROM_FILTERED_TABLE
-    assert d.rewrite.detail.startswith("Start the query from Conversations, where the filter is")
+    assert d.rewrite.detail.startswith("Start the query from Tickets, where the filter is")
 
 
 def test_join_lookup_on_unknown_index_falls_back_to_plan_rows():
@@ -250,20 +250,20 @@ def test_join_lookup_on_unknown_index_falls_back_to_plan_rows():
     assert diagnose(s, "SELECT", join_plan(), join_tables(), SETTINGS).code == "join_then_filter"
     d = diagnose(s, "SELECT", join_plan(**{"Plan Rows": 40}), join_tables(), SETTINGS)
     assert d.code == "index_then_filter"
-    assert "ConversationId" not in d.candidate_index
+    assert "TicketId" not in d.candidate_index
 
 
 def test_join_lookup_on_non_unique_index_suggests_own_columns_only():
     s = stmt(EVENTS_JOIN, 5_000, 30.0, 11_757, rows_per_call=18)
     d = diagnose(s, "SELECT", join_plan(), join_tables(), SETTINGS, join_indexes(unique=False))
     assert d.code == "index_then_filter"
-    assert d.candidate_index == ('CREATE INDEX CONCURRENTLY "Conversations_Id_WorkspaceId_Status_idx" '
-                                 'ON "Conversations" ("Id", "WorkspaceId", "Status");')
-    assert '"Id" = c."ConversationId"' in d.explanation
+    assert d.candidate_index == ('CREATE INDEX CONCURRENTLY "Tickets_Id_StoreId_Status_idx" '
+                                 'ON "Tickets" ("Id", "StoreId", "Status");')
+    assert '"Id" = c."TicketId"' in d.explanation
 
 
 def test_join_explanation_without_a_known_outer_side():
-    data = normalize_plan(plan_fixture("conversation_events_join.json"))
+    data = normalize_plan(plan_fixture("ticket_events_join.json"))
     inner = data["Plans"][4]["Plans"][1]
     inner.pop("Parent Relationship")
     s = stmt(EVENTS_JOIN, 5_000, 30.0, 11_757, rows_per_call=18)
@@ -271,7 +271,7 @@ def test_join_explanation_without_a_known_outer_side():
                  join_indexes())
     assert d.code == "join_then_filter"
     assert d.explanation.startswith("The plan walks the rows of another table and, for each row, looks up its "
-                                    "Conversations row by PK_Conversations.")
+                                    "Tickets row by PK_Tickets.")
     assert "keep a copy of the filtered column on that table" in d.explanation
 
 
@@ -287,13 +287,13 @@ def test_unique_lookup_without_a_join_is_not_index_then_filter():
 
 
 def test_outer_references_never_become_index_columns():
-    cond = parse_condition('(("Id" = c."ConversationId") AND (c0."Kind" = 3) AND ("Score" > c."Score"))',
-                           "c0", "Conversations")
+    cond = parse_condition('(("Id" = c."TicketId") AND (c0."Kind" = 3) AND ("Score" > c."Score"))',
+                           "c0", "Tickets")
     assert sorted(cond.columns) == ["Id", "Kind", "Score"]
     assert sorted(cond.equality_columns) == ["Id", "Kind"]
     assert cond.join_columns == ["Id"]
-    assert parse_condition('("Conversations"."Id" = c."ConversationId")', None, "Conversations").columns == ["Id"]
-    assert parse_condition('("Id" = c."ConversationId")').columns == ["Id", "ConversationId"]
+    assert parse_condition('("Tickets"."Id" = c."TicketId")', None, "Tickets").columns == ["Id"]
+    assert parse_condition('("Id" = c."TicketId")').columns == ["Id", "TicketId"]
 
 
 def test_seq_scan_candidate_skips_outer_references():

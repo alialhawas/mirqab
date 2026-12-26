@@ -249,7 +249,7 @@ def table_name(f: Finding, limit: int) -> str:
 
 
 def index_words(ddl: str) -> str:
-    """A CREATE INDEX statement in plain words: "a partial index on Contacts (WorkspaceId)"."""
+    """A CREATE INDEX statement in plain words: "a partial index on Buyers (StoreId)"."""
     match = INDEX_TARGET.match(" ".join(ddl.split()))
     if match is None:
         return "the candidate index in the full report"

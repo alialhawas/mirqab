@@ -114,11 +114,11 @@ def test_every_review_stores_its_findings_and_reviewed_writes():
         [(f.rank, f.statement.queryid, f.label, f.diagnosis) for f in review.findings]
     first = stored.findings[0]
     assert first.candidate_index == review.findings[0].candidate_index
-    assert first.tables == ["UserPresenceSessions"] and first.blocks_per_call == pytest.approx(507)
-    assert {(w.queryid, w.target) for w in stored.writes} == {("101", "UserPresenceSessions"),
-                                                              ("107", "UserPresenceSessions"), ("102", "Stages")}
+    assert first.tables == ["CheckoutSessions"] and first.blocks_per_call == pytest.approx(507)
+    assert {(w.queryid, w.target) for w in stored.writes} == {("101", "CheckoutSessions"),
+                                                              ("107", "CheckoutSessions"), ("102", "Stages")}
     assert stored.indexes == demo_indexes()
-    assert "IX_UserPresenceSessions_ConnectionId" in {ix.name for ix in stored.indexes}
+    assert "IX_CheckoutSessions_ConnectionId" in {ix.name for ix in stored.indexes}
     assert "orders_created_at_idx" not in {ix.name for ix in stored.indexes}
     assert review.followups == [] and review.previous_review is None
 
@@ -188,7 +188,7 @@ def test_each_status_against_the_demo_database():
     fu = by_rank(review)
     assert [fu[r].status for r in range(1, 7)] == [FOLLOWUP_APPLIED, FOLLOWUP_APPLIED, FOLLOWUP_DECLINED,
                                                    FOLLOWUP_OPEN, FOLLOWUP_IN_PROGRESS, FOLLOWUP_OPEN]
-    assert fu[1].index == "IX_UserPresenceSessions_ConnectionId" and fu[1].decision.pr_url == PRESENCE_PR
+    assert fu[1].index == "IX_CheckoutSessions_ConnectionId" and fu[1].decision.pr_url == PRESENCE_PR
     assert fu[2].index == "orders_customer_id_idx" and fu[2].decision is None
     assert fu[3].decision.reason == "cached in app instead" and fu[3].index is None
     assert fu[5].decision.pr_url == ORDERS_PR and fu[5].index is None
@@ -220,7 +220,7 @@ def test_an_applied_index_whose_statement_stopped_has_no_result_and_no_revert():
 def test_an_index_that_already_existed_at_the_previous_review_is_not_applied():
     previous = previous_review(indexes=demo_indexes())
     fu = by_rank(review_with_history(previous=previous)[0])
-    note = "an equivalent index (IX_UserPresenceSessions_ConnectionId) already existed at the previous review"
+    note = "an equivalent index (IX_CheckoutSessions_ConnectionId) already existed at the previous review"
     assert fu[1].status == FOLLOWUP_IN_PROGRESS and fu[1].index is None and fu[1].notes == [note]
     assert fu[1].revert_sql is None and fu[1].read_ms_saved_per_day is None
     assert fu[2].status == FOLLOWUP_OPEN and fu[2].result == RESULT_IMPROVED
@@ -260,13 +260,13 @@ def reviewed_indexes(*rows):
 
 
 def test_equivalent_index_needs_same_table_schema_columns_and_condition():
-    partial = split_candidate(candidate_index_sql("UserPresenceSessions", ["ConnectionId"], '"DisconnectedAt" IS NULL'))
-    rows = [index_row(1, 1, "UserPresenceSessions", "full", ["ConnectionId"]),
-            index_row(2, 1, "UserPresenceSessions", "open", ["ConnectionId"], predicate='("DisconnectedAt" IS NULL)')]
+    partial = split_candidate(candidate_index_sql("CheckoutSessions", ["ConnectionId"], '"DisconnectedAt" IS NULL'))
+    rows = [index_row(1, 1, "CheckoutSessions", "full", ["ConnectionId"]),
+            index_row(2, 1, "CheckoutSessions", "open", ["ConnectionId"], predicate='("DisconnectedAt" IS NULL)')]
     assert F.equivalent_index(reviewed_indexes(*rows), partial).name == "open"
     assert [ix.predicate for ix in reviewed_indexes(*rows)] == ["", '"DisconnectedAt" IS NULL']
     assert F.equivalent_index(reviewed_indexes(rows[0]), partial) is None
-    invalid = index_row(3, 1, "UserPresenceSessions", "broken", ["ConnectionId"], valid=False,
+    invalid = index_row(3, 1, "CheckoutSessions", "broken", ["ConnectionId"], valid=False,
                         predicate='("DisconnectedAt" IS NULL)')
     assert F.equivalent_index(reviewed_indexes(invalid), partial) is None and reviewed_indexes(invalid) == []
     plain = split_candidate(candidate_index_sql("orders", ["customer_id", "status"]))
@@ -371,7 +371,7 @@ def improved_with_slower_writes(writes_per_day: float):
     at `writes_per_day` calls a day in the previous period."""
     calls = writes_per_day * DAYS
     previous = previous_review(findings=[previous_review().findings[0]],
-                               writes=[StoredWrite("app", "107", "UserPresenceSessions", calls, calls * 0.1, DAYS)])
+                               writes=[StoredWrite("app", "107", "CheckoutSessions", calls, calls * 0.1, DAYS)])
     previous.findings[0].mean_ms, previous.findings[0].blocks_per_call = 80.0, 5_000
     review, _ = review_with_history(previous=previous, decisions={})
     (item,) = review.followups
@@ -389,10 +389,10 @@ def test_slower_writes_without_a_revert_when_the_reads_saved_more():
     assert f"; net: {fmt.hours(net / 3_600_000)} saved per day." in render_slack(review).summary
     assert "revert" not in render_slack(review).summary
     bullets = dict(followup_bullets(item))
-    assert bullets["Writes on UserPresenceSessions"].startswith("slower: 1 other write statement, 0.1 → 0.5 ms")
+    assert bullets["Writes on CheckoutSessions"].startswith("slower: 1 other write statement, 0.1 → 0.5 ms")
     assert (f"; net: {fmt.hours(net / 3_600_000)} saved per day (the statement's reads save "
             f"{fmt.hours(item.read_ms_saved_per_day / 3_600_000)}, the writes add 13 min)"
-            ) in bullets["Writes on UserPresenceSessions"]
+            ) in bullets["Writes on CheckoutSessions"]
     doc = export.review_to_dict(review)["followups"][0]
     assert doc["write_ms_added_per_day"] == 800_000.0 and doc["revert_sql"] is None
 
@@ -400,10 +400,10 @@ def test_slower_writes_without_a_revert_when_the_reads_saved_more():
 def test_slower_writes_suggest_a_revert_when_they_cost_more_than_the_reads_saved():
     review, item = improved_with_slower_writes(20_000_000)
     assert item.write_ms_added_per_day > item.read_ms_saved_per_day
-    assert item.revert_sql == 'DROP INDEX CONCURRENTLY IF EXISTS "public"."IX_UserPresenceSessions_ConnectionId";'
-    assert "writes on UserPresenceSessions slower, 0.1 → 0.5 ms per call; revert suggested." in \
+    assert item.revert_sql == 'DROP INDEX CONCURRENTLY IF EXISTS "public"."IX_CheckoutSessions_ConnectionId";'
+    assert "writes on CheckoutSessions slower, 0.1 → 0.5 ms per call; revert suggested." in \
         render_slack(review).summary
-    assert "added per day" in dict(followup_bullets(item))["Writes on UserPresenceSessions"]
+    assert "added per day" in dict(followup_bullets(item))["Writes on CheckoutSessions"]
 
 
 @pytest.mark.parametrize("before, after, result, deciding", [
@@ -504,7 +504,7 @@ def test_revert_sql_quotes_identifiers():
 def test_worse_suggests_a_revert_and_improved_or_unapplied_do_not():
     fu = by_rank(review_with_history()[0])
     assert fu[1].revert_suggested and not fu[1].writes_slower
-    assert fu[1].revert_sql == 'DROP INDEX CONCURRENTLY IF EXISTS "public"."IX_UserPresenceSessions_ConnectionId";'
+    assert fu[1].revert_sql == 'DROP INDEX CONCURRENTLY IF EXISTS "public"."IX_CheckoutSessions_ConnectionId";'
     assert not any(fu[r].revert_suggested for r in range(2, 7))
 
 
@@ -520,7 +520,7 @@ def test_slack_summary_block_is_short_and_ordered(history):
     report = render_slack(history)
     summary = report.summary_message()
     block = summary.split("*Since the last review*\n", 1)[1].split("\n\n", 1)[0].splitlines()
-    assert block[0] == ("• UPDATE on UserPresenceSessions: index applied, worse: time per call 12 → 36 ms (+200%); "
+    assert block[0] == ("• UPDATE on CheckoutSessions: index applied, worse: time per call 12 → 36 ms (+200%); "
                         "blocks per call 480 → 507 (+5.6%); revert suggested.")
     assert block[-1] == f"• +{len(history.followups) - len(block) + 1}{MORE_IN_THREAD}"
     suggestion = H.slack_suggestion(history.hypopg)
@@ -543,7 +543,7 @@ def test_slack_summary_shows_up_to_three_when_there_is_room():
     summary = render_slack(build_review(demo_source(), cfg, store)).summary
     block = summary.split("*Since the last review*\n", 1)[1].split("\n\n", 1)[0].splitlines()
     assert block == [
-        "• UPDATE on UserPresenceSessions: index applied, worse: time per call 12 → 36 ms (+200%); "
+        "• UPDATE on CheckoutSessions: index applied, worse: time per call 12 → 36 ms (+200%); "
         "blocks per call 480 → 507 (+5.6%); revert suggested.",
         "• route=/api/orders controller=orders action=index: index applied, improved: time per call 600 → 40 ms "
         "(−93%) and blocks per call 18,000 → 400 (−98%).",
@@ -556,9 +556,9 @@ def test_slack_thread_reply_has_the_detail_and_the_revert_sql(history):
     report = render_slack(history)
     (reply,) = [d for d in report.details if d.startswith("*Since the last review*")]
     assert report.details.index(reply) == 1 + len(history.findings)
-    assert "*UPDATE on UserPresenceSessions · index applied*" in reply
+    assert "*UPDATE on CheckoutSessions · index applied*" in reply
     assert "• Result: worse: time per call 12 → 36 ms (+200%); blocks per call 480 → 507 (+5.6%)" in reply
-    assert ('```DROP INDEX CONCURRENTLY IF EXISTS "public"."IX_UserPresenceSessions_ConnectionId";```\n'
+    assert ('```DROP INDEX CONCURRENTLY IF EXISTS "public"."IX_CheckoutSessions_ConnectionId";```\n'
             "If this index came from a pull request, revert that pull request instead. Recorded pull request: "
             f"{PRESENCE_PR}") in reply
     assert "*GetCurrentUser · declined*" in reply and "• Decision: declined: cached in app instead" in reply
@@ -590,8 +590,8 @@ def test_markdown_section(history):
     section = markdown.split("## Since the last review\n", 1)[1].split("\n## ", 1)[0]
     assert section.startswith("\nWhat happened to the findings of the review of 2026-11-07 (2026-10-24 to "
                               "2026-11-07).")
-    assert "### UPDATE on UserPresenceSessions: index applied" in section
-    assert ('```sql\nDROP INDEX CONCURRENTLY IF EXISTS "public"."IX_UserPresenceSessions_ConnectionId";\n```'
+    assert "### UPDATE on CheckoutSessions: index applied" in section
+    assert ('```sql\nDROP INDEX CONCURRENTLY IF EXISTS "public"."IX_CheckoutSessions_ConnectionId";\n```'
             in section)
     assert "### GetCurrentUser: declined" in section and "- Decision: declined: cached in app instead" in section
     assert "### SELECT on orders: change in progress" in section
@@ -724,15 +724,15 @@ def test_json_followups(history):
     jsonschema.Draft202012Validator(SCHEMA_DOC).validate(json.loads(json.dumps(doc)))
     first = doc["followups"][0]
     assert first == {
-        "label": "UPDATE on UserPresenceSessions", "queryid": "101", "previous_rank": 1,
+        "label": "UPDATE on CheckoutSessions", "queryid": "101", "previous_rank": 1,
         "previous_review_at": "2026-11-07T06:00:00Z", "current_rank": 1, "status": "applied",
-        "index": "IX_UserPresenceSessions_ConnectionId",
+        "index": "IX_CheckoutSessions_ConnectionId",
         "decision": {"kind": "pr", "reason": None, "pr_url": PRESENCE_PR, "decided_at": "2026-11-09T06:00:00Z"},
         "result": "worse",
         "before": {"mean_ms": 12.0, "blocks_per_call": 480.0}, "after": {"mean_ms": 36.0, "blocks_per_call": 507.0},
         "after_since": "2026-11-08T06:00:00Z", "writes_slower": False,
         "read_ms_saved_per_day": first["read_ms_saved_per_day"], "write_ms_added_per_day": 4150.0,
-        "revert_sql": 'DROP INDEX CONCURRENTLY IF EXISTS "public"."IX_UserPresenceSessions_ConnectionId";',
+        "revert_sql": 'DROP INDEX CONCURRENTLY IF EXISTS "public"."IX_CheckoutSessions_ConnectionId";',
         "notes": [],
     }
     assert first["read_ms_saved_per_day"] < 0
@@ -823,7 +823,7 @@ def test_decide_uses_the_configured_source(state, monkeypatch):
     store.close()
     result = decide(state, "1", "--declined", "kept")
     assert result.exit_code == 0, result.output
-    assert "(UPDATE on UserPresenceSessions, queryid 101, database shop)" in result.output
+    assert "(UPDATE on CheckoutSessions, queryid 101, database shop)" in result.output
     assert decide(state, "900", "--declined", "x").exit_code == 1
     monkeypatch.setattr(cli, "source_name", lambda cfg: "postgres://billing.internal:5432/billing")
     result = decide(state, "1", "--pr", ORDERS_PR)
@@ -884,7 +884,7 @@ def test_a_recorded_decision_shows_in_the_next_review(env, monkeypatch):
     assert result.exit_code == 0, result.output
     result = run(tmp, config, "--dry-run")
     assert result.exit_code == 0, result.output
-    assert ("\n*1. UserPresenceSessions · 46%*\n• *Change:* add a partial index on UserPresenceSessions "
+    assert ("\n*1. CheckoutSessions · 46%*\n• *Change:* add a partial index on CheckoutSessions "
             f"(ConnectionId)\n• *Pull request:* {pr_link(PRESENCE_PR)}\n\n") in result.output
     assert f"- Decision: pull request {PRESENCE_PR}" in (tmp / "r.md").read_text()
 
@@ -1041,9 +1041,9 @@ def test_decide_announce_includes_stored_index_comparisons_once(bot_state):
         review = build_review(demo_source(), CFG, StateStore(":memory:"))
         review.stored_id = review_id
         f = next(f for f in review.findings if f.statement.queryid == "103")
-        f.hypothetical = HypotheticalResult("would_use", cost_before=2.66, cost_after=2.28)
-        f.trial = TrialResult("confirmed", trial_rows=167, production_rows=957130,
-                              measured_before=Measurement(35), measured_after=Measurement(2))
+        f.hypothetical = HypotheticalResult("would_use", cost_before=3.75, cost_after=3.25)
+        f.trial = TrialResult("confirmed", trial_rows=250, production_rows=800000,
+                              measured_before=Measurement(40), measured_after=Measurement(5))
         store.save_index_summaries(review)
         store.save_thread(review_id, "C0999THREAD", "1699999999.000100")
     for _ in range(2):
@@ -1051,5 +1051,5 @@ def test_decide_announce_includes_stored_index_comparisons_once(bot_state):
     assert len(slack.messages) == 1
     text = slack.messages[0]["text"]
     assert text.startswith(f"Pull request for finding 5 (orders): {ORDERS_PR}")
-    assert "2.66 → 2.28 (14.3% lower)" in text and "35 → 2 (94.3% lower)" in text
+    assert "3.75 → 3.25 (13.3% lower)" in text and "40 → 5 (87.5% lower)" in text
     assert "too small to project savings" in text

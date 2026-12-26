@@ -197,11 +197,11 @@ def test_hostile_text_is_escaped_in_the_rail_and_inside_svg_text():
 def test_long_names_are_shortened_on_stations_and_in_full_in_the_note(full):
     review = copy.deepcopy(full)
     long = "ContactSocialIdentitiesWithAVeryLongName"
-    review.findings[0].tables = [long, "Contacts"]
+    review.findings[0].tables = [long, "Buyers"]
     found = assert_valid_deck(review)
     finding = next((a, b) for a, b in found if attr(a, "data-station").startswith("1 "))
     assert attr(finding[0], "data-station") == D.shorten(f"1 {long}", D.STATION_MAX)
-    assert f"{long}, Contacts" in finding[1]
+    assert f"{long}, Buyers" in finding[1]
     chart = next(b for a, b in found if attr(a, "data-station") == "Where the time goes")
     assert long not in chart
 

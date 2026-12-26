@@ -89,7 +89,7 @@ def test_range_selectivity_uses_the_planner_defaults():
 
 def test_partial_index_terms_from_pg_stats():
     stats = {"DisconnectedAt": stat("DisconnectedAt", null_frac=0.3),
-             "FromMe": stat("FromMe", n_distinct=2, values=["f", "t"], freqs=[0.9, 0.1]),
+             "IsLocal": stat("IsLocal", n_distinct=2, values=["f", "t"], freqs=[0.9, 0.1]),
              "status": stat("status", null_frac=0.01, n_distinct=12, values=["closed", "open"], freqs=[0.7, 0.25]),
              "kind": stat("kind", n_distinct=12, values=["a", "b"], freqs=[0.5, 0.3])}
     rows = 1_000_000.0
@@ -99,9 +99,9 @@ def test_partial_index_terms_from_pg_stats():
 
     assert sel('"DisconnectedAt" IS NULL') == pytest.approx(0.3)
     assert sel('"DisconnectedAt" IS NOT NULL') == pytest.approx(0.7)
-    assert sel('"FromMe"') == pytest.approx(0.1)
-    assert sel('NOT "FromMe"') == pytest.approx(0.9)
-    assert sel('"FromMe" IS FALSE') == pytest.approx(0.9)
+    assert sel('"IsLocal"') == pytest.approx(0.1)
+    assert sel('NOT "IsLocal"') == pytest.approx(0.9)
+    assert sel('"IsLocal" IS FALSE') == pytest.approx(0.9)
     assert sel("status = 'open'") == pytest.approx(0.25)
     assert sel("status <> 'open'") == pytest.approx(1 - 0.25 - 0.01)
     assert sel("kind = 'z'") == pytest.approx((1 - 0.8) / 10)
@@ -475,7 +475,7 @@ def test_markdown_and_slack_show_the_projection(reviews):
     stats_md = render_markdown(stats)
     assert "With these statistics the production planner would estimate ~19 rows instead of 2." in stats_md
     assert "Mirqab cannot apply or test a code change." in stats_md
-    assert "2. **SELECT on WhatsAppMessages**" in stats_md
+    assert "2. **SELECT on ShipmentEvents**" in stats_md
     assert "Not counted: staging did not use the index. Expected up to 33% saved." in stats_md
     assert "Expected on production: not counted. If production used it: ~33% of database time" in stats_md
     assert "• *Expected saving:* not counted: staging did not use the index" in render_slack(stats).summary_message()
@@ -496,8 +496,8 @@ def test_json_carries_every_projection(reviews):
     assert frequent["option"]["projection"]["ceiling"] is True and frequent["index_projection"] is None
     calls = review_to_dict(stats)["findings"][0]["statistics"]
     assert calls["projection"]["rows_estimate_after"] == pytest.approx(18.75)
-    assert calls["trial"]["dependencies"] == [{"columns": ["ChannelId"], "column": "WorkspaceId", "degree": 1.0},
-                                              {"columns": ["UserId"], "column": "WorkspaceId", "degree": 1.0}]
+    assert calls["trial"]["dependencies"] == [{"columns": ["RegionId"], "column": "StoreId", "degree": 1.0},
+                                              {"columns": ["UserId"], "column": "StoreId", "degree": 1.0}]
 
 
 # --- inputs: trial, pg_stats, plans ------------------------------------------------------------------------------
@@ -546,8 +546,8 @@ def test_pg_stats_read_stays_read_only_and_reads_common_values_only_where_needed
 
 
 def test_loops_limits_and_two_sided_ranges_from_the_plan():
-    root = build_tree(plan_fixture("call_contact_suggestions_join.json")[0]["Plan"])
-    inner = next(n for n in root.walk() if n.relation == "CallContactSuggestions")
+    root = build_tree(plan_fixture("sale_items_join.json")[0]["Plan"])
+    inner = next(n for n in root.walk() if n.relation == "SaleItems")
     assert estimated_loops(inner) == 2.0
     plan = {"Node Type": "Limit", "Plan Rows": 5, "Plans": [
         {"Node Type": "Index Scan", "Parent Relationship": "Outer", "Relation Name": "orders", "Plan Rows": 900}]}

@@ -5,15 +5,15 @@
       "Parallel Aware": false,
       "Async Capable": false,
       "Scan Direction": "Forward",
-      "Index Name": "IX_WhatsAppMessages_InboundLookup",
-      "Relation Name": "WhatsAppMessages",
+      "Index Name": "IX_ShipmentEvents_InboundLookup",
+      "Relation Name": "ShipmentEvents",
       "Alias": "w",
       "Startup Cost": 0.56,
       "Total Cost": 4211.38,
       "Plan Rows": 3,
       "Plan Width": 48,
-      "Index Cond": "((\"WorkspaceId\" = $1) AND (\"ChannelId\" = $2) AND (\"CreationTime\" >= $3))",
-      "Filter": "((NOT \"IsGroupMessage\") AND (NOT \"IsTest\"))"
+      "Index Cond": "((\"StoreId\" = $1) AND (\"RegionId\" = $2) AND (\"CreatedAt\" >= $3))",
+      "Filter": "((NOT \"IsBatch\") AND (NOT \"IsTest\"))"
     }
   }
 ]

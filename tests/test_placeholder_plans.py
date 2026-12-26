@@ -32,15 +32,15 @@ def test_real_placeholder_plan_classifies_like_the_generic_plan():
     s = stmt(PRESENCE_UPDATE, 83_000, 36.0, 507)
     d = run(PRESENCE_UPDATE, s, placeholder_plan())
     assert d.code == "index_then_filter"
-    assert 'ON "UserPresenceSessions" ("ConnectionId") WHERE "DisconnectedAt" IS NULL' in d.candidate_index
+    assert 'ON "CheckoutSessions" ("ConnectionId") WHERE "DisconnectedAt" IS NULL' in d.candidate_index
     assert "InitPlan" not in d.explanation and "col1" not in d.explanation
     assert '"ConnectionId" = a parameter' in d.explanation
 
 
 def test_plan_shape_ignores_parameter_initplans():
     shape = plan_shape(build_tree(placeholder_plan().plan))
-    assert shape == ["ModifyTable on UserPresenceSessions", "Bitmap Heap Scan on UserPresenceSessions",
-                     "Bitmap Index Scan using IX_UserPresenceSessions_ConnectionId"]
+    assert shape == ["ModifyTable on CheckoutSessions", "Bitmap Heap Scan on CheckoutSessions",
+                     "Bitmap Index Scan using IX_CheckoutSessions_ConnectionId"]
 
 
 def test_initplan_results_are_not_repeated_subqueries():
@@ -64,10 +64,10 @@ def test_sort_under_limit_found_when_an_initplan_comes_first():
 
 
 def test_planner_substitutes_when_the_source_cannot_send_parameters():
-    source = FakeSource({}, [('"UserPresenceSessions" AS u SET', plan_fixture("presence_update_placeholders.json"))],
+    source = FakeSource({}, [('"CheckoutSessions" AS u SET', plan_fixture("presence_update_placeholders.json"))],
                         supports_generic_plan=False)
-    types = {("UserPresenceSessions", "ConnectionId"): "text", ("UserPresenceSessions", "EndReason"): "text",
-             ("UserPresenceSessions", "DisconnectedAt"): "timestamp without time zone"}
+    types = {("CheckoutSessions", "ConnectionId"): "text", ("CheckoutSessions", "EndReason"): "text",
+             ("CheckoutSessions", "DisconnectedAt"): "timestamp without time zone"}
     result = collect.plan_statement(source, info(), PRESENCE_UPDATE, types, 1.0)
     assert result.plan is not None and result.method == PLACEHOLDER_PLAN
     assert source.queries[0].startswith("EXPLAIN (FORMAT JSON) UPDATE")

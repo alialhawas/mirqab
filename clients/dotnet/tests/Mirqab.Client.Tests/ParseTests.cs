@@ -11,7 +11,7 @@ public class ParseTests
         var review = MirqabClient.Parse(Fixtures.Read(Fixtures.Review));
 
         Assert.Equal(1, review.Schema);
-        Assert.Equal("0.9.2", review.MirqabVersion);
+        Assert.Equal("0.9.3", review.MirqabVersion);
         Assert.Equal("shop", review.Database);
         Assert.Equal("fake://demo", review.Source);
         Assert.Equal("17.2", review.ServerVersion);
@@ -71,10 +71,10 @@ public class ParseTests
         var finding = MirqabClient.Parse(Fixtures.Read(Fixtures.Review)).Findings[0];
 
         Assert.Equal("index_then_filter", finding.Rule);
-        Assert.Equal(["UserPresenceSessions"], finding.Tables);
+        Assert.Equal(["CheckoutSessions"], finding.Tables);
         var trial = Assert.IsType<Trial>(finding.Trial);
         Assert.Equal(TrialStatus.AlreadyPresent, trial.Status);
-        Assert.Equal("IX_UserPresenceSessions_ConnectionId_Open", trial.ExistingIndex);
+        Assert.Equal("IX_CheckoutSessions_ConnectionId_Open", trial.ExistingIndex);
         Assert.True(trial.ExistingIndexUsed);
         Assert.Null(trial.BlocksBefore);
         Assert.Null(trial.MsBefore);
@@ -194,12 +194,12 @@ public class ParseTests
         var previous = new DateTimeOffset(2026, 11, 7, 6, 0, 0, TimeSpan.Zero);
 
         var worse = followups[0];
-        Assert.Equal("UPDATE on UserPresenceSessions", worse.Label);
+        Assert.Equal("UPDATE on CheckoutSessions", worse.Label);
         Assert.Equal("101", worse.QueryId);
         Assert.Equal(1, worse.PreviousRank);
         Assert.Equal(previous, worse.PreviousReviewAt);
         Assert.Equal(FollowupStatus.Applied, worse.Status);
-        Assert.Equal("IX_UserPresenceSessions_ConnectionId", worse.Index);
+        Assert.Equal("IX_CheckoutSessions_ConnectionId", worse.Index);
         Assert.Equal(new Decision { Kind = DecisionKind.PullRequest, Reason = null, PrUrl = "https://github.com/example/shop/pull/41" }, worse.Decision);
         Assert.Equal(FollowupResult.Worse, worse.Result);
         Assert.Equal(new PerCall { MeanMs = 12.0, BlocksPerCall = 480.0 }, worse.Before);
@@ -209,7 +209,7 @@ public class ParseTests
         Assert.Equal(4150.0, worse.WriteMsAddedPerDay);
         Assert.Empty(worse.Notes);
         Assert.True(worse.RevertSuggested);
-        Assert.Equal("DROP INDEX CONCURRENTLY IF EXISTS \"public\".\"IX_UserPresenceSessions_ConnectionId\";", worse.RevertSql);
+        Assert.Equal("DROP INDEX CONCURRENTLY IF EXISTS \"public\".\"IX_CheckoutSessions_ConnectionId\";", worse.RevertSql);
 
         var improved = followups[1];
         Assert.Equal(FollowupStatus.Applied, improved.Status);
@@ -318,7 +318,7 @@ public class ParseTests
         Assert.Equal(12_000_000, hygiene.Unused[1].TableWrites);
 
         var duplicate = Assert.Single(hygiene.Duplicates);
-        Assert.Equal("IX_UserPresenceSessions_UserId_ConnectedAt", duplicate.CoveredBy);
+        Assert.Equal("IX_CheckoutSessions_UserId_ConnectedAt", duplicate.CoveredBy);
         Assert.Equal(100, duplicate.Scans);
         Assert.Equal(new HideCheck
         {
@@ -330,9 +330,9 @@ public class ParseTests
                 {
                     QueryId = "108",
                     RolName = "app",
-                    Label = "SELECT on UserPresenceSessions",
+                    Label = "SELECT on CheckoutSessions",
                     Outcome = "switches",
-                    UsesAfter = "IX_UserPresenceSessions_UserId_ConnectedAt",
+                    UsesAfter = "IX_CheckoutSessions_UserId_ConnectedAt",
                     NodeAfter = "Index Scan",
                     CostBefore = 12.46,
                     CostAfter = 12.88,
@@ -526,10 +526,10 @@ public class ParseTests
         var review = MirqabClient.Parse(Fixtures.Read(Fixtures.Statistics));
         var statistics = Assert.IsType<Statistics>(review.Findings[0].Statistics);
 
-        Assert.Equal("CREATE STATISTICS \"Calls_WorkspaceId_ChannelId_UserId_stats\" (dependencies) ON \"WorkspaceId\", \"ChannelId\", \"UserId\" FROM \"public\".\"Calls\";", statistics.Sql);
+        Assert.Equal("CREATE STATISTICS \"Sales_StoreId_RegionId_UserId_stats\" (dependencies) ON \"StoreId\", \"RegionId\", \"UserId\" FROM \"public\".\"Sales\";", statistics.Sql);
         Assert.Equal("public", statistics.Schema);
-        Assert.Equal("Calls", statistics.Table);
-        Assert.Equal(["WorkspaceId", "ChannelId", "UserId"], statistics.Columns);
+        Assert.Equal("Sales", statistics.Table);
+        Assert.Equal(["StoreId", "RegionId", "UserId"], statistics.Columns);
         Assert.Equal(2.0, statistics.EstimatedRows);
         Assert.Equal(0, statistics.OtherStatements);
 
@@ -549,7 +549,7 @@ public class ParseTests
         Assert.Empty(trial.MissingSamples);
 
         Assert.Equal(StatisticsTrialStatus.PlanUnchanged, review.Findings[1].Statistics?.Trial?.Status);
-        Assert.Contains(" INCLUDE (\"ContactId\", \"ProviderId\") WHERE ", review.Findings[1].CandidateIndex);
+        Assert.Contains(" INCLUDE (\"BuyerId\", \"CarrierId\") WHERE ", review.Findings[1].CandidateIndex);
         Assert.Equal(2, review.Trial?.Statistics);
         Assert.Equal(2, review.Trial?.StatisticsTested);
     }
@@ -597,8 +597,8 @@ public class ParseTests
         Assert.Equal(18.75, projected.RowsEstimateAfter);
         Assert.Equal("staging dependencies + production statistics", projected.Basis);
         var dependency = Assert.Single(statistics.Findings[1].Statistics!.Trial!.Dependencies);
-        Assert.Equal(["ChannelId"], dependency.Columns);
-        Assert.Equal("WorkspaceId", dependency.Column);
+        Assert.Equal(["RegionId"], dependency.Columns);
+        Assert.Equal("StoreId", dependency.Column);
         Assert.Equal(1.0, dependency.Degree);
         Assert.Equal(ProjectionConfidence.Low, statistics.Findings[1].IndexProjection?.Confidence);
         Assert.Equal("production statistics only; rows: production statistics corrected by staging dependencies", statistics.Findings[1].IndexProjection?.Basis);
@@ -625,8 +625,8 @@ public class ParseTests
         Assert.Empty(orders.PlanUses);
         Assert.Equal("Indexes on orders: 0 only on staging, 2 only on production.", orders.Sentence);
         var presence = review.Findings[0].Trial!.SchemaDifference!;
-        Assert.Equal(["IX_UserPresenceSessions_ConnectionId_Open"], presence.PlanUses);
-        Assert.StartsWith("Staging's plan uses IX_UserPresenceSessions_ConnectionId_Open, which production does not have", presence.Sentence);
+        Assert.Equal(["IX_CheckoutSessions_ConnectionId_Open"], presence.PlanUses);
+        Assert.StartsWith("Staging's plan uses IX_CheckoutSessions_ConnectionId_Open, which production does not have", presence.Sentence);
 
         var statistics = MirqabClient.Parse(Fixtures.Read(Fixtures.Statistics));
         Assert.Equal(NotCountedReason.StagingNotUsed, statistics.Findings[1].IndexProjection?.NotCountedReason);
@@ -634,7 +634,7 @@ public class ParseTests
         Assert.StartsWith("No saving can be counted yet: staging did not use the index (1 finding)", statistics.Projection.Sentence);
         var statisticsTrial = statistics.Findings[0].Statistics!.Trial!;
         Assert.Empty(statisticsTrial.UnanalyzedTables);
-        Assert.Equal(["CallContactSuggestions", "Calls"], statisticsTrial.SchemaDifference?.Tables);
+        Assert.Equal(["SaleItems", "Sales"], statisticsTrial.SchemaDifference?.Tables);
         Assert.Equal(2, statistics.Trial?.StatisticsDistinct);
 
         foreach (var (value, expected) in new[]

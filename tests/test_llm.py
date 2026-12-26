@@ -51,11 +51,11 @@ def test_evidence_has_the_facts_the_report_shows(review):
     assert len(data["findings"]) <= llm.MAX_FINDINGS
     first = data["findings"][0]
     assert first["id"] == 1 and first["diagnosis"] == "index_then_filter"
-    assert first["statement"].startswith('UPDATE "UserPresenceSessions"')
+    assert first["statement"].startswith('UPDATE "CheckoutSessions"')
     assert 'WHERE "DisconnectedAt" IS NULL' in first["candidate_index"]
     table = first["tables"][0]
-    assert table["name"] == "UserPresenceSessions" and table["rows"] == 3_100_000
-    assert "IX_UserPresenceSessions_ConnectionId (ConnectionId)" in table["existing_indexes"]
+    assert table["name"] == "CheckoutSessions" and table["rows"] == 3_100_000
+    assert "IX_CheckoutSessions_ConnectionId (ConnectionId)" in table["existing_indexes"]
     assert first["candidate_consequences"]["other_statements_writing_the_table"]
     assert data["index_hygiene"]["unused_indexes"] == len(review.hygiene.unused)
 

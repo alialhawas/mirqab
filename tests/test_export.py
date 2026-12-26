@@ -59,7 +59,7 @@ def test_full_fixture_covers_what_the_wrappers_test():
     assert confirmed["candidate_index"].startswith("CREATE INDEX CONCURRENTLY")
     assert isinstance(confirmed["trial"]["blocks_before"], float) and confirmed["trial"]["build_ms"] == 250.0
     present = next(f for f in doc["findings"] if f["trial"] and f["trial"]["status"] == "already_present")
-    assert present["trial"]["existing_index"] == "IX_UserPresenceSessions_ConnectionId_Open"
+    assert present["trial"]["existing_index"] == "IX_CheckoutSessions_ConnectionId_Open"
     assert any(f["candidate_index"] is None and f["trial"] is None for f in doc["findings"])
     assert doc["inactive"] and doc["previous_reading"] == "2026-11-22T06:00:00Z"
     kinds = {(f["status"], f["result"], f["revert_sql"] is not None) for f in doc["followups"]}
@@ -79,7 +79,7 @@ def test_full_fixture_covers_what_the_wrappers_test():
                              "suggestion": None}
     duplicate = doc["hygiene"]["duplicates"][0]["hide_check"]
     assert duplicate["status"] == "safe_to_drop" and duplicate["statements"][0]["uses_after"] == (
-        "IX_UserPresenceSessions_UserId_ConnectedAt")
+        "IX_CheckoutSessions_UserId_ConnectedAt")
     assert {u["hide_check"]["status"] for u in doc["hygiene"]["unused"]} == {"not_used"}
     stopped = json.loads((FIXTURES / "review-stopped.json").read_text())
     assert stopped["stopped"].startswith("pg_stat_statements is not installed")

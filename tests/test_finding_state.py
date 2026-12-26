@@ -184,7 +184,7 @@ def test_each_short_block_ends_with_what_was_recorded(recorded):
         "*5. events · 7.0%*\n• *Change:* an index that matches the WHERE columns followed by the ORDER BY columns "
         f"lets it stop early\n• *Tried 2026-11-21 by index, no pull request:* {INCLUDE}")
     assert finding_block(found["101"], recorded) == (
-        "*1. UserPresenceSessions · 46%*\n• *Change:* add a partial index on UserPresenceSessions (ConnectionId)")
+        "*1. CheckoutSessions · 46%*\n• *Change:* add a partial index on CheckoutSessions (ConnectionId)")
     blocks = render_slack(recorded, STYLE_SHORT).summary.split("\n\n")
     for f in recorded.findings[:5]:
         assert finding_block(f, recorded) in blocks

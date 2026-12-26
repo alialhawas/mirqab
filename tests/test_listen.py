@@ -639,10 +639,10 @@ def test_prs_command_preserves_index_comparisons_from_the_review():
     f = r.findings[1]
     url = "https://github.com/example/shop/pull/42"
     f.decision = Decision(DECISION_PR, pr_url=url)
-    f.hypothetical = HypotheticalResult("would_use", cost_before=2.66, cost_after=2.28, index_bytes=2048)
-    f.trial = TrialResult("confirmed", trial_rows=167, production_rows=957130,
-                          measured_before=Measurement(35, .037), measured_after=Measurement(2, .019))
+    f.hypothetical = HypotheticalResult("would_use", cost_before=3.75, cost_after=3.25, index_bytes=2048)
+    f.trial = TrialResult("confirmed", trial_rows=250, production_rows=800000,
+                          measured_before=Measurement(40, .060), measured_after=Measurement(5, .025))
     channel = FakeChannel({ROOT: review_thread(r, human("prs", ts(2)))}, page=render_html(r).encode())
     listener(channel).step()
     text, = texts(channel)
-    assert "PR #42" in text and "14.3% lower" in text and "94.3% lower" in text
+    assert "PR #42" in text and "13.3% lower" in text and "87.5% lower" in text

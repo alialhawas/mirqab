@@ -223,26 +223,26 @@ A candidate index is built from the plan's own conditions on the scanned table:
   order the conditions appear, then at most one range column (`<`, `<=`, `>`, `>=`, `BETWEEN`). Nothing else: a
   column after a range column cannot narrow an index scan.
 - **Partial-index condition**: every whitelisted constant condition from the Index Cond and the Filter (for example
-  `status = 'open'` or `NOT "FromMe"`), plus the condition of the partial index the plan used, which the query
+  `status = 'open'` or `NOT "IsLocal"`), plus the condition of the partial index the plan used, which the query
   implies. The conditions are sorted and joined with `AND`, so the same set always gives the same text.
 - **`INCLUDE`**: for a `SELECT`, the table's other columns the statement uses, when there are at most 4, all of
   known type, and none wide or variable-length (`text`, `bytea`, `json`, arrays, `varchar` over 128). The statement
   can then be answered by an index-only scan.
 
 When the plan used an index whose column order stops a range condition from narrowing the scan, the explanation says
-so, for example "The range on CreationTime cannot narrow the scan because ContactId comes before it in
-IX_WhatsAppMessages_InboundLookup, and the statement has no condition on ContactId."
+so, for example "The range on CreatedAt cannot narrow the scan because BuyerId comes before it in
+IX_ShipmentEvents_InboundLookup, and the statement has no condition on BuyerId."
 
 ### Statistics candidates
 
 The planner multiplies the selectivity of each `=` condition as if the columns were independent. When one column
-determines another (a channel belongs to one workspace), its row estimate is far too low and it picks a plan meant
+determines another (a store belongs to one region), its row estimate is far too low and it picks a plan meant
 for a few rows. For an `index_then_filter` finding, or the outer scan of a `join_then_filter` finding, whose scan
 compares two or more columns of one table with `=`, Mirqab reads `pg_statistic_ext` and, when no extended statistics
 with `dependencies` or `ndistinct` cover those columns, suggests:
 
 ```sql
-CREATE STATISTICS "Calls_WorkspaceId_ChannelId_UserId_stats" (dependencies) ON "WorkspaceId", "ChannelId", "UserId" FROM "public"."Calls";
+CREATE STATISTICS "Sales_StoreId_RegionId_UserId_stats" (dependencies) ON "StoreId", "RegionId", "UserId" FROM "public"."Sales";
 ```
 
 The explanation gives the planner's estimated rows. Mirqab cannot see the real count on production; the
@@ -254,9 +254,9 @@ table takes a little longer, and the plans of other statements on that table may
 For `join_then_filter`, Mirqab reads `pg_stats` (`n_distinct` and the most common value's frequency) for the
 columns the scans compare with `=`. When a filter column's most common value covers at least 30% of the table (or
 it has 3 or fewer distinct values), the explanation says so: "Status does not narrow the rows: its most common value
-covers 59% of CallContactSuggestions." When the outer scan has a selective `=` column (more than 100 distinct
-values), the option names it: "copy Calls.UserId onto CallContactSuggestions and index (WorkspaceId, UserId, Status,
-CreationTime DESC, Id DESC)". Without those statistics the explanation keeps the general advice.
+covers 59% of SaleItems." When the outer scan has a selective `=` column (more than 100 distinct
+values), the option names it: "copy Sales.UserId onto SaleItems and index (StoreId, UserId, Status,
+CreatedAt DESC, Id DESC)". Without those statistics the explanation keeps the general advice.
 
 ### Measured runs
 
@@ -397,7 +397,7 @@ product, at most 1):
 The saving is a ceiling: up to the statement's share, confirmed by the first review after the statistics are
 deployed. When N is less than twice M, the plan is not expected to change and the projection is 0. Confidence is low
 when the staging table has fewer than 1,000 rows, or when a column of a dependency used has one distinct value on
-staging; the reason says which. Structural dependencies (a channel belongs to one workspace) hold at any table size;
+staging; the reason says which. Structural dependencies (a store belongs to one region) hold at any table size;
 behavioural ones (most users call from one channel) can differ between staging and production. Without measured
 degrees the projection is the statement's share, with basis `statement share`.
 

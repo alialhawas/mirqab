@@ -33,9 +33,9 @@ from mirqab.sources.base import UnsafeQueryError
 
 ORDERS = "SELECT * FROM orders WHERE customer_id = $1 AND status = $2"
 ORDERS_INDEX = candidate_index_sql("orders", ["customer_id", "status"])
-PRESENCE = ('UPDATE "UserPresenceSessions" AS u SET "EndReason" = $1, "DisconnectedAt" = $2 '
+PRESENCE = ('UPDATE "CheckoutSessions" AS u SET "EndReason" = $1, "DisconnectedAt" = $2 '
             'WHERE u."ConnectionId" = $3 AND u."DisconnectedAt" IS NULL')
-PRESENCE_INDEX = candidate_index_sql("UserPresenceSessions", ["ConnectionId"], '"DisconnectedAt" IS NULL')
+PRESENCE_INDEX = candidate_index_sql("CheckoutSessions", ["ConnectionId"], '"DisconnectedAt" IS NULL')
 TRIAL_DSN = "postgresql://mirqab_trial:stagingSECRET99@staging.internal:5432/staging"
 
 
@@ -142,7 +142,7 @@ def test_candidate_is_accepted_and_renamed():
     db = FakeTrialDatabase()
     name = db.create_trial_index(PRESENCE_INDEX)
     assert re.fullmatch(r"mirqab_trial_[0-9a-f]{8}", name)
-    assert db.created == [f'CREATE INDEX CONCURRENTLY "{name}" ON "public"."UserPresenceSessions" ("ConnectionId") '
+    assert db.created == [f'CREATE INDEX CONCURRENTLY "{name}" ON "public"."CheckoutSessions" ("ConnectionId") '
                           'WHERE "DisconnectedAt" IS NULL']
     db.drop_trial_index(name)
     assert db.dropped == [name]
@@ -256,7 +256,7 @@ def test_the_write_allowlist_refuses_a_unicode_escape_inside_a_trial_index():
 
 TYPES = {("orders", "customer_id"): "bigint", ("orders", "status"): "character varying(20)",
          ("orders", "created_at"): "timestamp with time zone", ("orders", "flag"): "boolean",
-         ("UserPresenceSessions", "ConnectionId"): "text"}
+         ("CheckoutSessions", "ConnectionId"): "text"}
 
 
 def samples(sql: str, rows_per_call: float | None = 12.0, stats=None):
@@ -289,7 +289,7 @@ def test_reversed_comparison_and_between_use_the_matching_bound():
 
 
 def test_equality_without_common_values_uses_the_middle_of_the_histogram():
-    s = samples('SELECT 1 FROM "UserPresenceSessions" AS u WHERE u."ConnectionId" = $1 AND u."DisconnectedAt" IS NULL')
+    s = samples('SELECT 1 FROM "CheckoutSessions" AS u WHERE u."ConnectionId" = $1 AND u."DisconnectedAt" IS NULL')
     assert s.values == {1: "CAST('conn-500' AS text)"} and s.from_histogram
 
 
@@ -341,7 +341,7 @@ def test_classification():
 
 def test_run_trials_confirms_and_drops_every_index(fake_trial):
     made, _ = fake_trial
-    review = review_with(finding(), finding(PRESENCE, PRESENCE_INDEX, 2, 3_100_000, "UserPresenceSessions"),
+    review = review_with(finding(), finding(PRESENCE, PRESENCE_INDEX, 2, 3_100_000, "CheckoutSessions"),
                          finding(candidate=None, rank=3))
     summary = T.run_trials(review, trial_cfg(), demo_source())
     db = made[0]
@@ -822,7 +822,7 @@ def test_init_keeps_a_configured_trial_when_enter_is_pressed(init_env):
 # --- an equivalent index already on the trial database ---------------------------------------------------------
 
 
-OPEN_INDEX = "IX_UserPresenceSessions_ConnectionId_Open"
+OPEN_INDEX = "IX_CheckoutSessions_ConnectionId_Open"
 
 
 @pytest.mark.parametrize("ours, theirs", [
@@ -868,13 +868,13 @@ def test_equivalent_index_needs_same_method_columns_order_and_predicate():
 
 
 def presence_finding() -> Finding:
-    return finding(PRESENCE, PRESENCE_INDEX, 2, 3_100_000, "UserPresenceSessions")
+    return finding(PRESENCE, PRESENCE_INDEX, 2, 3_100_000, "CheckoutSessions")
 
 
 def test_an_equivalent_existing_index_is_not_built_again(fake_trial):
     made, options = fake_trial
-    options["existing_indexes"] = {"UserPresenceSessions": [
-        existing_index_row("IX_UserPresenceSessions_UserId", ["UserId"], equivalent=False),
+    options["existing_indexes"] = {"CheckoutSessions": [
+        existing_index_row("IX_CheckoutSessions_UserId", ["UserId"], equivalent=False),
         existing_index_row(OPEN_INDEX, ["ConnectionId"], '("DisconnectedAt" IS NULL)')]}
     review = review_with(finding(), presence_finding())
     summary = T.run_trials(review, trial_cfg(), demo_source())
@@ -900,14 +900,14 @@ def test_an_equivalent_existing_index_is_not_built_again(fake_trial):
 
 def test_an_existing_index_the_planner_ignores_is_reported(fake_trial):
     _, options = fake_trial
-    options.update(use_index=False, existing_indexes={"UserPresenceSessions": [
+    options.update(use_index=False, existing_indexes={"CheckoutSessions": [
         existing_index_row(OPEN_INDEX, ["ConnectionId"], '("DisconnectedAt" IS NULL)')]})
-    TRIAL_TABLES["UserPresenceSessions"]["owns"] = False
+    TRIAL_TABLES["CheckoutSessions"]["owns"] = False
     try:
         review = review_with(presence_finding())
         T.run_trials(review, trial_cfg(), demo_source())
     finally:
-        TRIAL_TABLES["UserPresenceSessions"]["owns"] = True
+        TRIAL_TABLES["CheckoutSessions"]["owns"] = True
     t = review.findings[0].trial
     assert t.status == T.TRIAL_ALREADY_PRESENT and t.existing_used is False
     assert t.plan_after.node == "Seq Scan"
@@ -916,8 +916,8 @@ def test_an_existing_index_the_planner_ignores_is_reported(fake_trial):
 
 def test_a_similar_but_different_index_does_not_stop_the_trial(fake_trial):
     made, options = fake_trial
-    options["existing_indexes"] = {"UserPresenceSessions": [
-        existing_index_row("IX_UserPresenceSessions_ConnectionId", ["ConnectionId"], equivalent=False)]}
+    options["existing_indexes"] = {"CheckoutSessions": [
+        existing_index_row("IX_CheckoutSessions_ConnectionId", ["ConnectionId"], equivalent=False)]}
     review = review_with(presence_finding())
     T.run_trials(review, trial_cfg(), demo_source())
     assert review.findings[0].trial.status == TRIAL_CONFIRMED and len(made[0].created) == 1
@@ -992,14 +992,14 @@ def test_the_staging_case_one_to_two_blocks(fake_trial):
 
 def test_a_table_without_statistics_gets_the_analyze_advice(fake_trial):
     made, options = fake_trial
-    options["responses"] = {"trial_stats": [r for r in TRIAL_STATS if r["table_name"] != "UserPresenceSessions"]}
+    options["responses"] = {"trial_stats": [r for r in TRIAL_STATS if r["table_name"] != "CheckoutSessions"]}
     review = review_with(presence_finding())
     T.run_trials(review, trial_cfg(), demo_source())
     t = review.findings[0].trial
-    assert t.missing_samples == [1] and t.unanalyzed_tables == ["UserPresenceSessions"]
+    assert t.missing_samples == [1] and t.unanalyzed_tables == ["CheckoutSessions"]
     assert t.status == TRIAL_CONFIRMED and not t.measured
     _, detail, markdown = rendered(t)
-    advice = ('Table UserPresenceSessions has no statistics on the trial database. Run ANALYZE "UserPresenceSessions" '
+    advice = ('Table CheckoutSessions has no statistics on the trial database. Run ANALYZE "CheckoutSessions" '
               "there and try again.")
     assert f"• Measured: not measured, so only the plans are compared\n• {advice}" in detail
     assert f"- {advice}" in markdown
@@ -1008,13 +1008,13 @@ def test_a_table_without_statistics_gets_the_analyze_advice(fake_trial):
 
 def test_an_empty_analysed_table_is_not_called_unanalysed(fake_trial):
     _, options = fake_trial
-    options["responses"] = {"trial_stats": [r for r in TRIAL_STATS if r["table_name"] != "UserPresenceSessions"]}
-    TRIAL_TABLES["UserPresenceSessions"]["reltuples"] = 0.0
+    options["responses"] = {"trial_stats": [r for r in TRIAL_STATS if r["table_name"] != "CheckoutSessions"]}
+    TRIAL_TABLES["CheckoutSessions"]["reltuples"] = 0.0
     try:
         review = review_with(presence_finding())
         T.run_trials(review, trial_cfg(), demo_source())
     finally:
-        TRIAL_TABLES["UserPresenceSessions"]["reltuples"] = 3_000_000.0
+        TRIAL_TABLES["CheckoutSessions"]["reltuples"] = 3_000_000.0
     t = review.findings[0].trial
     assert t.missing_samples == [1] and t.unanalyzed_tables == []
     assert "no sample value for $1" in rendered(t)[1]

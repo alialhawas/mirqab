@@ -39,7 +39,7 @@ from mirqab.sources.base import SourceError, UnsafeQueryError, check_read_only
 from mirqab.state import StateStore
 
 NEEDLE = '"UserId" = $1 AND "DisconnectedAt"'
-DUPLICATE = "IX_UserPresenceSessions_UserId"
+DUPLICATE = "IX_CheckoutSessions_UserId"
 
 
 def review_with(hypopg: FakeHypopg | None = None, row: dict | None = None, cfg: Config | None = None, *,
@@ -60,7 +60,7 @@ def checks(review):
     return out
 
 
-def plan(node: str, cost: float, index: str | None = None, relation: str = "UserPresenceSessions") -> dict:
+def plan(node: str, cost: float, index: str | None = None, relation: str = "CheckoutSessions") -> dict:
     data = {"Node Type": node, "Relation Name": relation, "Total Cost": cost}
     if index:
         data["Index Name"] = index
@@ -82,8 +82,8 @@ def test_a_duplicate_whose_readers_switch_to_the_covering_index_is_safe_to_drop(
     review, source = review_with(FakeHypopg())
     c = checks(review)[DUPLICATE]
     assert c == HideCheck(HIDE_SAFE, statements=[HiddenStatement(
-        "108", "app", "SELECT on UserPresenceSessions", SWITCHES,
-        uses_after="IX_UserPresenceSessions_UserId_ConnectedAt", node_after="Index Scan", cost_before=12.46,
+        "108", "app", "SELECT on CheckoutSessions", SWITCHES,
+        uses_after="IX_CheckoutSessions_UserId_ConnectedAt", node_after="Index Scan", cost_before=12.46,
         cost_after=12.88)])
     assert hide_statements(source) == [
         'SELECT pg_backend_pid() AS pid, "public".hypopg_hide_index(13) AS hidden',
@@ -91,8 +91,8 @@ def test_a_duplicate_whose_readers_switch_to_the_covering_index_is_safe_to_drop(
         "END AS unhidden"]
     assert source.hypopg.hidden == {}
     assert all("ANALYZE" not in q for q in source.queries if q.startswith("EXPLAIN"))
-    assert hide_check_text(c, "UserPresenceSessions") == (
-        "safe to drop: SELECT on UserPresenceSessions switches to IX_UserPresenceSessions_UserId_ConnectedAt, "
+    assert hide_check_text(c, "CheckoutSessions") == (
+        "safe to drop: SELECT on CheckoutSessions switches to IX_CheckoutSessions_UserId_ConnectedAt, "
         "cost 12.5 → 12.9")
 
 
@@ -101,19 +101,19 @@ def test_a_fall_back_to_a_seq_scan_keeps_the_index():
     c = checks(review)[DUPLICATE]
     assert c.status == HIDE_KEEP and c.statements[0].outcome == SEQ_SCAN
     assert c.statements[0].uses_after is None and c.statements[0].node_after == "Seq Scan"
-    assert hide_check_text(c, "UserPresenceSessions") == (
-        "keep: SELECT on UserPresenceSessions falls back to a Seq Scan, cost 12.5 → 81,234")
+    assert hide_check_text(c, "CheckoutSessions") == (
+        "keep: SELECT on CheckoutSessions falls back to a Seq Scan, cost 12.5 → 81,234")
 
 
 def test_a_cost_that_rises_by_more_than_a_quarter_keeps_the_index():
-    review, _ = review_with(FakeHypopg(without=without(plan("Index Scan", 15.7, "IX_UserPresenceSessions_UserId_"
+    review, _ = review_with(FakeHypopg(without=without(plan("Index Scan", 15.7, "IX_CheckoutSessions_UserId_"
                                                                                 "ConnectedAt"))))
     c = checks(review)[DUPLICATE]
     assert c.status == HIDE_KEEP and c.statements[0].outcome == SLOWER
-    assert hide_check_text(c, "UserPresenceSessions") == (
-        "keep: SELECT on UserPresenceSessions switches to IX_UserPresenceSessions_UserId_ConnectedAt but its cost "
+    assert hide_check_text(c, "CheckoutSessions") == (
+        "keep: SELECT on CheckoutSessions switches to IX_CheckoutSessions_UserId_ConnectedAt but its cost "
         "rises 12.5 → 15.7")
-    review, _ = review_with(FakeHypopg(without=without(plan("Index Scan", 15.5, "IX_UserPresenceSessions_UserId_"
+    review, _ = review_with(FakeHypopg(without=without(plan("Index Scan", 15.5, "IX_CheckoutSessions_UserId_"
                                                                                 "ConnectedAt"))))
     assert checks(review)[DUPLICATE].status == HIDE_SAFE
 
@@ -164,7 +164,7 @@ def test_through_metabase_a_plan_that_still_uses_the_index_is_unproven():
     assert c.status == HIDE_UNTESTED and c.reason == D.OTHER_SESSION
     assert c.statements[0].outcome == UNPROVEN and c.statements[0].uses_after == DUPLICATE
     assert source.hypopg.hidden == {}
-    assert hide_check_text(c, "UserPresenceSessions") == f"could not check: {D.OTHER_SESSION}"
+    assert hide_check_text(c, "CheckoutSessions") == f"could not check: {D.OTHER_SESSION}"
 
 
 def test_through_metabase_a_plan_without_the_index_proves_the_hide():
@@ -385,17 +385,17 @@ def test_markdown_slack_and_json_show_the_hide_check():
     assert "| Index | Table | Size | Scans | Last scan | Table writes | Planner without it |" in markdown
     assert ("| `orders_legacy_ref_idx` | orders | 310.0 MB | 0 | never | 2,400,000 | not used by the busiest "
             "statements on orders |") in markdown
-    assert ("`. Planner without it: safe to drop: SELECT on UserPresenceSessions switches to "
-            "IX_UserPresenceSessions_UserId_ConnectedAt, cost 12.5 → 12.9.") in markdown
+    assert ("`. Planner without it: safe to drop: SELECT on CheckoutSessions switches to "
+            "IX_CheckoutSessions_UserId_ConnectedAt, cost 12.5 → 12.9.") in markdown
     assert index_bullets(review)[-1] == "• Production planner check: 1 of 3 drop candidates safe to drop"
     report = render_slack(review)
     hygiene = report.details[-1]
-    assert "· planner without it: safe to drop: SELECT on UserPresenceSessions switches to" in hygiene
+    assert "· planner without it: safe to drop: SELECT on CheckoutSessions switches to" in hygiene
     assert "plain EXPLAIN only" in hygiene
     doc = json.loads(export.dumps(export.review_to_dict(review)))
     assert doc["hygiene"]["duplicates"][0]["hide_check"]["statements"][0] == {
-        "queryid": "108", "rolname": "app", "label": "SELECT on UserPresenceSessions", "outcome": "switches",
-        "uses_after": "IX_UserPresenceSessions_UserId_ConnectedAt", "node_after": "Index Scan", "cost_before": 12.46,
+        "queryid": "108", "rolname": "app", "label": "SELECT on CheckoutSessions", "outcome": "switches",
+        "uses_after": "IX_CheckoutSessions_UserId_ConnectedAt", "node_after": "Index Scan", "cost_before": 12.46,
         "cost_after": 12.88, "reason": None}
 
 
@@ -403,14 +403,14 @@ def test_several_statements_name_every_index_they_switch_to_and_the_largest_chan
     statements = [HiddenStatement("1", "app", "A", SWITCHES, "ix_b", "Index Scan", 8.1, 8.3),
                   HiddenStatement("2", "app", "B", SWITCHES, "ix_c", "Index Scan", 4.0, 7.5),
                   HiddenStatement("3", "app", "C", SWITCHES, "ix_b", "Index Scan", 3.0, 3.0)]
-    assert hide_check_text(HideCheck(HIDE_SAFE, statements=statements), "Contacts") == (
-        "safe to drop: 3 statements on Contacts switch to ix_b, ix_c, largest cost change 4.0 → 7.5")
+    assert hide_check_text(HideCheck(HIDE_SAFE, statements=statements), "Buyers") == (
+        "safe to drop: 3 statements on Buyers switch to ix_b, ix_c, largest cost change 4.0 → 7.5")
     keep = [statements[0], HiddenStatement("4", "app", "D", SEQ_SCAN, None, "Seq Scan", 8.0, 5000.0),
             HiddenStatement("5", "app", "E", SLOWER, "ix_b", "Index Scan", 8.0, 50.0)]
-    assert hide_check_text(HideCheck(HIDE_KEEP, statements=keep), "Contacts") == (
+    assert hide_check_text(HideCheck(HIDE_KEEP, statements=keep), "Buyers") == (
         "keep: D falls back to a Seq Scan, cost 8.0 → 5,000; 1 more statement also slow down")
-    assert hide_check_text(HideCheck(HIDE_NOT_RUN, reason="turned off"), "Contacts") == ""
-    assert hide_check_text(None, "Contacts") == ""
+    assert hide_check_text(HideCheck(HIDE_NOT_RUN, reason="turned off"), "Buyers") == ""
+    assert hide_check_text(None, "Buyers") == ""
 
 
 def test_documents_without_the_new_fields_still_validate():
@@ -441,12 +441,12 @@ SESSION = ("Nothing is created or dropped: hypothetical indexes and hidden index
 
 
 def test_suggestion_when_hypopg_is_available_but_not_installed():
-    text = H.suggestion(summary(available="1.4.1"), "Voxa", "17", (1, 33, 13))
+    text = H.suggestion(summary(available="1.4.1"), "Shop", "17", (1, 33, 13))
     assert text == (
         "Mirqab would ask the production planner whether it would use the 1 candidate index in this review, and "
         "whether the 33 duplicate and 13 unused indexes (the 20 largest in each review) can be dropped without "
         f"slowing the statements that read their tables. {SESSION}\n\n"
-        "An administrator runs once on Voxa: `CREATE EXTENSION hypopg;` (hypopg 1.4.1 is available on the server). "
+        "An administrator runs once on Shop: `CREATE EXTENSION hypopg;` (hypopg 1.4.1 is available on the server). "
         "It adds functions only; it changes no table. Mirqab never installs or updates it.")
     assert H.suggestion_title(summary(available="1.4.1")) == "Suggested: install hypopg"
 

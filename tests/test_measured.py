@@ -56,10 +56,10 @@ def test_exclusive_blocks_add_up_to_the_root_and_none_is_negative(name):
 
 def test_nested_loop_inner_side_is_counted_over_all_its_loops():
     nodes = by_label(M.breakdown(tree("measured_nested_loop.json")))
-    inner = nodes[("Index Scan", "WhatsAppBusinessAccounts", None)]
-    assert (inner.loops, inner.blocks, inner.blocks_per_loop, inner.rows_per_loop, inner.rows) == (26794, 80382, 3, 1,
-                                                                                                    26794)
-    assert inner.index == "PK_WhatsAppBusinessAccounts" and inner.rows_removed_by_filter == 0
+    inner = nodes[("Index Scan", "ShippingPartners", None)]
+    assert (inner.loops, inner.blocks, inner.blocks_per_loop, inner.rows_per_loop, inner.rows) == (27000, 81000, 3, 1,
+                                                                                                    27000)
+    assert inner.index == "PK_ShippingPartners" and inner.rows_removed_by_filter == 0
     assert nodes[("Index Scan", "Channels", None)].blocks == 12500
     assert nodes[("Nested Loop", None, None)].blocks == 0 and nodes[("Aggregate", None, None)].blocks == 0
 
@@ -116,9 +116,9 @@ def observations(name):
 def test_repeated_probe_names_the_node_its_loops_and_blocks_per_loop():
     [probe] = observations("measured_nested_loop.json")
     assert probe.kind == "repeated_probe"
-    assert probe.sentence == ("87% of the blocks are an Index Scan on WhatsAppBusinessAccounts using "
-                              "PK_WhatsAppBusinessAccounts, run 26,794 times, 3 blocks each.")
-    assert probe.short == "87% of blocks are an Index Scan on WhatsAppBusinessAccounts run 26,794 times."
+    assert probe.sentence == ("87% of the blocks are an Index Scan on ShippingPartners using "
+                              "PK_ShippingPartners, run 27,000 times, 3 blocks each.")
+    assert probe.short == "87% of blocks are an Index Scan on ShippingPartners run 27,000 times."
 
 
 def test_filter_spill_and_disk_are_named_with_their_numbers():
@@ -340,42 +340,42 @@ def test_leading_comments_are_dropped_before_the_run():
 def test_measured_heavy_read_says_what_was_measured():
     heavy = by_rule(review("unexplained"))["heavy_read"]
     m = heavy.measured
-    assert (m.status, m.ms, m.blocks, m.blocks_read, m.rows) == (RUN_MEASURED, 61.4, 92882, 3500, 1)
+    assert (m.status, m.ms, m.blocks, m.blocks_read, m.rows) == (RUN_MEASURED, 61.4, 93500, 3500, 1)
     assert m.sample_values == "most common values and histogram bounds from production's pg_stats"
     assert heavy.headline == "reads many blocks per call; measured on production"
     assert heavy.explanation.endswith("Mirqab ran it once on production with EXPLAIN (ANALYZE, BUFFERS) and sampled "
-                                      "values. 87% of the blocks are an Index Scan on WhatsAppBusinessAccounts using "
-                                      "PK_WhatsAppBusinessAccounts, run 26,794 times, 3 blocks each.")
-    assert m.summary == "87% of blocks are an Index Scan on WhatsAppBusinessAccounts run 26,794 times."
+                                      "values. 87% of the blocks are an Index Scan on ShippingPartners using "
+                                      "PK_ShippingPartners, run 27,000 times, 3 blocks each.")
+    assert m.summary == "87% of blocks are an Index Scan on ShippingPartners run 27,000 times."
     assert m.caveat == ("One run with one set of parameter values sampled from production's statistics, not the "
-                        "statement's average: this run read 92,882 blocks against an average of 90,000 per call.")
+                        "statement's average: this run read 93,500 blocks against an average of 90,000 per call.")
 
 
 def test_reports_show_the_measured_run():
     r = review("all")
     markdown = render_markdown(r)
-    assert "Measured on production:\n\n- Run: 61 ms, 92,882 blocks (3,500 from disk) against 90,000 per call on " \
+    assert "Measured on production:\n\n- Run: 61 ms, 93,500 blocks (3,500 from disk) against 90,000 per call on " \
            "average, 1 row returned." in markdown
-    assert ("| Index Scan on WhatsAppBusinessAccounts using PK_WhatsAppBusinessAccounts | 80,382 | 87% | 26,794 | 1 "
+    assert ("| Index Scan on ShippingPartners using PK_ShippingPartners | 81,000 | 87% | 27,000 | 1 "
             "| 0 |  |") in markdown
     assert "Measured on production: skipped (only a plain SELECT runs on production, and this is an UPDATE)." \
            in markdown
     slack = render_slack(r)
     summary = slack.summary_message()
-    assert "• *Measured:* 87% of blocks are an Index Scan on WhatsAppBusinessAccounts run 26,794 times." in summary
+    assert "• *Measured:* 87% of blocks are an Index Scan on ShippingPartners run 27,000 times." in summary
     assert "none proposed; no known pattern matched. See what the run on production measured." in summary
     assert MANUAL_EXPLAIN not in summary
     assert any("*Measured on production*" in m for m in slack.thread_messages())
     html = render_html(r)
     assert "<h4>Measured on production</h4>" in html and "None: measured on production" in html
-    assert "<strong>Measured:</strong> 87% of blocks are an Index Scan on WhatsAppBusinessAccounts" in render_deck(r)
+    assert "<strong>Measured:</strong> 87% of blocks are an Index Scan on ShippingPartners" in render_deck(r)
 
 
 def test_measured_run_round_trips_through_the_json_document():
     r = review("all")
     doc = export.review_to_dict(r)
     heavy = next(f for f in doc["findings"] if f["rule"] == "heavy_read")["measured"]
-    assert heavy["status"] == "measured" and heavy["nodes"][0]["blocks"] == 80382
+    assert heavy["status"] == "measured" and heavy["nodes"][0]["blocks"] == 81000
     assert heavy["observations"][0]["kind"] == "repeated_probe"
     assert export.review_to_dict(export.review_from_dict(json.loads(export.dumps(doc)))) == doc
 

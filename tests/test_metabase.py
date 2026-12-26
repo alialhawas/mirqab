@@ -8,7 +8,7 @@ from mirqab.production_run import MEASURED_PREFIX
 from mirqab.sources.base import SourceError, UnsafeQueryError, query_all
 from mirqab.sources.metabase import MEASURED_RUN_REFUSAL, MetabaseSource
 
-KEY = "mb_SECRETKEY1234567890"
+KEY = "test-mb-key"
 
 
 def make(handler) -> MetabaseSource:

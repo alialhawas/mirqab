@@ -271,7 +271,7 @@ def _unquote(name: str) -> str:
 
 
 def index_text(ddl: str) -> str:
-    """A CREATE INDEX statement in a few words: "a partial index on Contacts (WorkspaceId)"."""
+    """A CREATE INDEX statement in a few words: "a partial index on Buyers (StoreId)"."""
     match = INDEX_TARGET.match(" ".join(ddl.split()))
     if match is None:
         return f"the index {code(esc(' '.join(ddl.split())))}"

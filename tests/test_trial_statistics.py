@@ -263,9 +263,9 @@ def test_the_result_is_rendered_in_markdown_slack_and_json(stats_trial):
 
 SAMPLE_TYPES = {("orders", "customer_id"): "bigint", ("orders", "status"): "character varying(20)",
                 ("orders", "created_at"): "timestamp with time zone",
-                **{("CallContactSuggestions", c): "uuid" for c in ("Id", "WorkspaceId", "CallId", "ContactId")},
-                ("CallContactSuggestions", "Status"): "text",
-                **{("Calls", c): "uuid" for c in ("Id", "WorkspaceId", "ChannelId", "UserId")}}
+                **{("SaleItems", c): "uuid" for c in ("Id", "StoreId", "SaleId", "BuyerId")},
+                ("SaleItems", "Status"): "text",
+                **{("Sales", c): "uuid" for c in ("Id", "StoreId", "RegionId", "UserId")}}
 
 
 def test_related_equality_columns_are_sampled_together_from_one_common_row():
@@ -291,21 +291,21 @@ def test_related_equality_columns_are_sampled_together_from_one_common_row():
 def test_a_parameter_shared_across_tables_keeps_one_value():
     def answer():
         text = db.joint_samples[-1]
-        if '"public"."Calls"' in text:
+        if '"public"."Sales"' in text:
             return [{"v0": "w-1", "v1": "ch-1", "v2": "u-1", "n": 9}]
-        assert "\"WorkspaceId\" = CAST('w-1' AS uuid)" in text and '"Status" IS NOT NULL' in text
+        assert "\"StoreId\" = CAST('w-1' AS uuid)" in text and '"Status" IS NOT NULL' in text
         return [{"v0": "Pending", "n": 5}]
 
     db = FakeTrialDatabase(responses={"trial_joint_sample": answer})
-    query = ('SELECT c."Id" FROM "CallContactSuggestions" AS c INNER JOIN "Calls" AS c0 ON c."CallId" = c0."Id" '
-             'WHERE c."WorkspaceId" = $1 AND c0."WorkspaceId" = $1 AND c0."ChannelId" = $2 AND c0."UserId" = $3 '
+    query = ('SELECT c."Id" FROM "SaleItems" AS c INNER JOIN "Sales" AS c0 ON c."SaleId" = c0."Id" '
+             'WHERE c."StoreId" = $1 AND c0."StoreId" = $1 AND c0."RegionId" = $2 AND c0."UserId" = $3 '
              'AND c."Status" = $4')
     s = T.sample_values(db, query, SAMPLE_TYPES, 20)
     assert s.values == {1: "CAST('w-1' AS uuid)", 2: "CAST('ch-1' AS uuid)", 3: "CAST('u-1' AS uuid)",
                         4: "CAST('Pending' AS text)"}
     assert len(db.joint_samples) == 2 and s.missing == []
-    assert s.describe().startswith("the most common combination of WorkspaceId, ChannelId and UserId in sampled rows "
-                                   "of Calls and the most common combination of WorkspaceId and Status")
+    assert s.describe().startswith("the most common combination of StoreId, RegionId and UserId in sampled rows "
+                                   "of Sales and the most common combination of StoreId and Status")
 
 
 @pytest.mark.parametrize("responses, fail", [({"trial_joint_sample": []}, None),
@@ -361,7 +361,7 @@ def test_not_reproduced_wording():
 
     t = unchanged(844, 899)
     t.status, t.estimate_after, t.actual_after = STATS_NOT_REPRODUCED, 899, 899
-    c = StatisticsCandidate("public", "Calls", ["WorkspaceId", "ChannelId"], STATS_SQL, 1.0, trial=t)
+    c = StatisticsCandidate("public", "Sales", ["StoreId", "RegionId"], STATS_SQL, 1.0, trial=t)
     assert statistics_result_sentence(c, t) == (
         "Staging does not underestimate this scan (844 estimated, 899 actual rows per loop), so the trial cannot "
         "show whether the statistics help; production estimates 1 row.")

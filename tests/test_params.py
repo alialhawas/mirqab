@@ -4,24 +4,24 @@ from mirqab.analyze.params import substitute_params
 from mirqab.sqllex import mask_sql
 
 PRESENCE = {
-    ("UserPresenceSessions", "ConnectionId"): "text",
-    ("UserPresenceSessions", "EndReason"): "text",
-    ("UserPresenceSessions", "DisconnectedAt"): "timestamp without time zone",
+    ("CheckoutSessions", "ConnectionId"): "text",
+    ("CheckoutSessions", "EndReason"): "text",
+    ("CheckoutSessions", "DisconnectedAt"): "timestamp without time zone",
 }
 CONVERSATIONS = {
-    ("ConversationEvents", "ConversationId"): "uuid",
-    ("ConversationEvents", "WorkspaceId"): "uuid",
-    ("ConversationEvents", "SourceType"): "text",
-    ("ConversationEvents", "ChannelId"): "uuid",
-    ("Conversations", "Id"): "uuid",
-    ("Conversations", "WorkspaceId"): "uuid",
-    ("Conversations", "Status"): "text",
+    ("TicketEvents", "TicketId"): "uuid",
+    ("TicketEvents", "StoreId"): "uuid",
+    ("TicketEvents", "SourceType"): "text",
+    ("TicketEvents", "RegionId"): "uuid",
+    ("Tickets", "Id"): "uuid",
+    ("Tickets", "StoreId"): "uuid",
+    ("Tickets", "Status"): "text",
 }
 CONTACTS = {
-    ("Contacts", "Id"): "uuid",
-    ("Contacts", "WorkspaceId"): "uuid",
-    ("Contacts", "IsDeleted"): "boolean",
-    ("Contacts", "CreationTime"): "timestamp with time zone",
+    ("Buyers", "Id"): "uuid",
+    ("Buyers", "StoreId"): "uuid",
+    ("Buyers", "IsDeleted"): "boolean",
+    ("Buyers", "CreatedAt"): "timestamp with time zone",
 }
 
 
@@ -30,36 +30,36 @@ def no_params_left(sql: str) -> bool:
 
 
 def test_case_a_update():
-    sql = ('UPDATE "UserPresenceSessions" AS u SET "EndReason" = $1, "DisconnectedAt" = $2 '
+    sql = ('UPDATE "CheckoutSessions" AS u SET "EndReason" = $1, "DisconnectedAt" = $2 '
            'WHERE u."ConnectionId" = $3 AND u."DisconnectedAt" IS NULL')
     result = substitute_params(sql, PRESENCE)
     assert result.sql == (
-        'UPDATE "UserPresenceSessions" AS u SET "EndReason" = (SELECT NULL::text), '
+        'UPDATE "CheckoutSessions" AS u SET "EndReason" = (SELECT NULL::text), '
         '"DisconnectedAt" = (SELECT NULL::timestamp without time zone) '
         'WHERE u."ConnectionId" = (SELECT NULL::text) AND u."DisconnectedAt" IS NULL')
     assert result.untyped == []
 
 
 def test_case_b_count_with_join_limit_and_select_literal():
-    sql = ('SELECT count(*)::int FROM ( SELECT $6 FROM "ConversationEvents" AS c INNER JOIN "Conversations" AS c0 '
-           'ON c."ConversationId" = c0."Id" AND c."WorkspaceId" = c0."WorkspaceId" WHERE c."WorkspaceId" = $1 '
-           'AND $2 = c."SourceType" AND c."ChannelId" = $3 AND c0."Status" = $4 LIMIT $5 ) AS s')
+    sql = ('SELECT count(*)::int FROM ( SELECT $6 FROM "TicketEvents" AS c INNER JOIN "Tickets" AS c0 '
+           'ON c."TicketId" = c0."Id" AND c."StoreId" = c0."StoreId" WHERE c."StoreId" = $1 '
+           'AND $2 = c."SourceType" AND c."RegionId" = $3 AND c0."Status" = $4 LIMIT $5 ) AS s')
     result = substitute_params(sql, CONVERSATIONS)
     assert result.sql == (
-        'SELECT count(*)::int FROM ( SELECT 1 FROM "ConversationEvents" AS c INNER JOIN "Conversations" AS c0 '
-        'ON c."ConversationId" = c0."Id" AND c."WorkspaceId" = c0."WorkspaceId" '
-        'WHERE c."WorkspaceId" = (SELECT NULL::uuid) AND (SELECT NULL::text) = c."SourceType" '
-        'AND c."ChannelId" = (SELECT NULL::uuid) AND c0."Status" = (SELECT NULL::text) LIMIT 50 ) AS s')
+        'SELECT count(*)::int FROM ( SELECT 1 FROM "TicketEvents" AS c INNER JOIN "Tickets" AS c0 '
+        'ON c."TicketId" = c0."Id" AND c."StoreId" = c0."StoreId" '
+        'WHERE c."StoreId" = (SELECT NULL::uuid) AND (SELECT NULL::text) = c."SourceType" '
+        'AND c."RegionId" = (SELECT NULL::uuid) AND c0."Status" = (SELECT NULL::text) LIMIT 50 ) AS s')
     assert result.untyped == []
 
 
 def test_case_c_any_limit_offset():
-    sql = ('SELECT c."Id" FROM "Contacts" AS c WHERE NOT (c."IsDeleted") AND c."WorkspaceId" = $1 '
-           'AND c."Id" = ANY ($2) ORDER BY c."CreationTime" DESC LIMIT $3 OFFSET $4')
+    sql = ('SELECT c."Id" FROM "Buyers" AS c WHERE NOT (c."IsDeleted") AND c."StoreId" = $1 '
+           'AND c."Id" = ANY ($2) ORDER BY c."CreatedAt" DESC LIMIT $3 OFFSET $4')
     result = substitute_params(sql, CONTACTS, rows_per_call=12.4)
     assert result.sql == (
-        'SELECT c."Id" FROM "Contacts" AS c WHERE NOT (c."IsDeleted") AND c."WorkspaceId" = (SELECT NULL::uuid) '
-        'AND c."Id" = ANY ((SELECT NULL::uuid[])::uuid[]) ORDER BY c."CreationTime" DESC LIMIT 12 OFFSET 0')
+        'SELECT c."Id" FROM "Buyers" AS c WHERE NOT (c."IsDeleted") AND c."StoreId" = (SELECT NULL::uuid) '
+        'AND c."Id" = ANY ((SELECT NULL::uuid[])::uuid[]) ORDER BY c."CreatedAt" DESC LIMIT 12 OFFSET 0')
 
 
 def test_case_d_literals_comments_and_dollar_quotes_untouched():
@@ -122,9 +122,9 @@ def test_text_without_params_is_unchanged():
 
 
 def test_arithmetic_with_an_integer_makes_the_parameter_an_integer():
-    types = {**CONTACTS, ("Contacts", "PhoneNumber"): "text", ("Contacts", "AdditionalPhoneNumbers"): "text[]",
-             ("Contacts", "Score"): "bigint"}
-    sql = ('SELECT c."Id" FROM "Contacts" AS c WHERE NOT (c."IsDeleted") AND c."WorkspaceId" = $1 AND '
+    types = {**CONTACTS, ("Buyers", "PhoneNumber"): "text", ("Buyers", "AdditionalPhoneNumbers"): "text[]",
+             ("Buyers", "Score"): "bigint"}
+    sql = ('SELECT c."Id" FROM "Buyers" AS c WHERE NOT (c."IsDeleted") AND c."StoreId" = $1 AND '
            '((c."PhoneNumber" LIKE $2 AND strpos(c."PhoneNumber", $3) - $6 >= $7) OR '
            '(cardinality(c."AdditionalPhoneNumbers") > $8 AND array_to_string(c."AdditionalPhoneNumbers", $9, $10) '
            'LIKE $4)) AND c."Score" + $11 > 5 AND length(c."PhoneNumber") * $12 < 9')

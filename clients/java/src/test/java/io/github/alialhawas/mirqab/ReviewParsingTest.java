@@ -27,7 +27,7 @@ class ReviewParsingTest {
         Review review = review();
 
         assertEquals(1, review.schema());
-        assertEquals("0.9.2", review.mirqabVersion());
+        assertEquals("0.9.3", review.mirqabVersion());
         assertEquals("shop", review.database());
         assertEquals("fake://demo", review.source());
         assertEquals("17.2", review.serverVersion());
@@ -161,7 +161,7 @@ class ReviewParsingTest {
         assertEquals(1_168_916L, finding.calls());
         Trial trial = finding.trial();
         assertEquals(TrialStatus.ALREADY_PRESENT, trial.status());
-        assertEquals("IX_UserPresenceSessions_ConnectionId_Open", trial.existingIndex());
+        assertEquals("IX_CheckoutSessions_ConnectionId_Open", trial.existingIndex());
         assertEquals(Boolean.TRUE, trial.existingIndexUsed());
         assertNull(trial.buildMs());
         assertNull(trial.indexBytes());
@@ -211,12 +211,12 @@ class ReviewParsingTest {
         Instant previous = Instant.parse("2026-11-07T06:00:00Z");
 
         Followup worse = followups.get(0);
-        assertEquals("UPDATE on UserPresenceSessions", worse.label());
+        assertEquals("UPDATE on CheckoutSessions", worse.label());
         assertEquals("101", worse.queryid());
         assertEquals(1, worse.previousRank());
         assertEquals(previous, worse.previousReviewAt());
         assertEquals(FollowupStatus.APPLIED, worse.status());
-        assertEquals("IX_UserPresenceSessions_ConnectionId", worse.index());
+        assertEquals("IX_CheckoutSessions_ConnectionId", worse.index());
         assertEquals(new Followup.Decision(Followup.DecisionKind.PR, null, "https://github.com/example/shop/pull/41"),
                 worse.decision());
         assertEquals(Followup.Result.WORSE, worse.result());
@@ -227,7 +227,7 @@ class ReviewParsingTest {
         assertEquals(4150.0, worse.writeMsAddedPerDay());
         assertEquals(List.of(), worse.notes());
         assertTrue(worse.revertSuggested());
-        assertEquals("DROP INDEX CONCURRENTLY IF EXISTS \"public\".\"IX_UserPresenceSessions_ConnectionId\";",
+        assertEquals("DROP INDEX CONCURRENTLY IF EXISTS \"public\".\"IX_CheckoutSessions_ConnectionId\";",
                 worse.revertSql());
 
         Followup improved = followups.get(1);
@@ -288,10 +288,10 @@ class ReviewParsingTest {
                 2_400_000L, new HideCheck(HideCheckStatus.NOT_USED, "not used by the busiest statements on orders",
                         List.of())), hygiene.unused().get(0));
         assertEquals(Instant.parse("2026-08-24T08:00:00Z"), hygiene.unused().get(1).lastScan());
-        assertEquals(new Hygiene.DuplicateIndex("IX_UserPresenceSessions_UserId", "UserPresenceSessions", "public",
-                83_886_080L, 100, "IX_UserPresenceSessions_UserId_ConnectedAt",
+        assertEquals(new Hygiene.DuplicateIndex("IX_CheckoutSessions_UserId", "CheckoutSessions", "public",
+                83_886_080L, 100, "IX_CheckoutSessions_UserId_ConnectedAt",
                 new HideCheck(HideCheckStatus.SAFE_TO_DROP, null, List.of(new HideCheck.Statement("108", "app",
-                        "SELECT on UserPresenceSessions", "switches", "IX_UserPresenceSessions_UserId_ConnectedAt",
+                        "SELECT on CheckoutSessions", "switches", "IX_CheckoutSessions_UserId_ConnectedAt",
                         "Index Scan", 12.46, 12.88, null)))), hygiene.duplicates().get(0));
         assertEquals(new Hygiene.InvalidIndex("orders_created_at_idx", "orders", "public", 52_428_800L),
                 hygiene.invalid().get(0));
@@ -549,10 +549,10 @@ class ReviewParsingTest {
         Review review = MirqabClient.parse(Fixtures.text("review-statistics.json"));
         Statistics statistics = review.findings().get(0).statistics();
 
-        assertEquals("CREATE STATISTICS \"Calls_WorkspaceId_ChannelId_UserId_stats\" (dependencies) ON \"WorkspaceId\", "
-                + "\"ChannelId\", \"UserId\" FROM \"public\".\"Calls\";", statistics.sql());
-        assertEquals("Calls", statistics.table());
-        assertEquals(List.of("WorkspaceId", "ChannelId", "UserId"), statistics.columns());
+        assertEquals("CREATE STATISTICS \"Sales_StoreId_RegionId_UserId_stats\" (dependencies) ON \"StoreId\", "
+                + "\"RegionId\", \"UserId\" FROM \"public\".\"Sales\";", statistics.sql());
+        assertEquals("Sales", statistics.table());
+        assertEquals(List.of("StoreId", "RegionId", "UserId"), statistics.columns());
         assertEquals(2.0, statistics.estimatedRows());
         assertEquals(0, statistics.otherStatements());
         StatisticsTrial trial = statistics.trial();
@@ -567,7 +567,7 @@ class ReviewParsingTest {
         assertEquals(900_000L, trial.trialRows());
         assertEquals(List.of(), trial.missingSamples());
         assertEquals(StatisticsTrialStatus.PLAN_UNCHANGED, review.findings().get(1).statistics().trial().status());
-        assertTrue(review.findings().get(1).candidateIndex().contains(" INCLUDE (\"ContactId\", \"ProviderId\") WHERE "));
+        assertTrue(review.findings().get(1).candidateIndex().contains(" INCLUDE (\"BuyerId\", \"CarrierId\") WHERE "));
         assertEquals(2, review.trial().statistics());
         assertEquals(2, review.trial().statisticsTested());
     }
@@ -614,7 +614,7 @@ class ReviewParsingTest {
         assertEquals(18.75, projected.rowsEstimateAfter());
         assertEquals("staging dependencies + production statistics", projected.basis());
         List<Dependency> dependencies = statistics.findings().get(1).statistics().trial().dependencies();
-        assertEquals(List.of(new Dependency(List.of("ChannelId"), "WorkspaceId", 1.0)), dependencies);
+        assertEquals(List.of(new Dependency(List.of("RegionId"), "StoreId", 1.0)), dependencies);
         assertEquals(ProjectionConfidence.LOW, statistics.findings().get(1).indexProjection().confidence());
         assertFalse(statistics.findings().get(1).indexProjection().counted());
         assertTrue(statistics.findings().get(1).indexProjection().sentence()
@@ -637,7 +637,7 @@ class ReviewParsingTest {
         assertEquals(List.of(), orders.stagingOnly());
         assertEquals(2, orders.productionOnly().size());
         assertEquals("Indexes on orders: 0 only on staging, 2 only on production.", orders.sentence());
-        assertEquals(List.of("IX_UserPresenceSessions_ConnectionId_Open"),
+        assertEquals(List.of("IX_CheckoutSessions_ConnectionId_Open"),
                 review.findings().get(0).trial().schemaDifference().planUses());
 
         Review statistics = MirqabClient.parse(Fixtures.text("review-statistics.json"));
@@ -645,7 +645,7 @@ class ReviewParsingTest {
         assertEquals(java.util.Map.of("staging_not_used", 1), statistics.projection().notCounted());
         StatisticsTrial statisticsTrial = statistics.findings().get(0).statistics().trial();
         assertEquals(List.of(), statisticsTrial.unanalyzedTables());
-        assertEquals(List.of("CallContactSuggestions", "Calls"), statisticsTrial.schemaDifference().tables());
+        assertEquals(List.of("SaleItems", "Sales"), statisticsTrial.schemaDifference().tables());
         assertEquals(2, statistics.trial().statisticsDistinct());
 
         for (NotCountedReason reason : NotCountedReason.values()) {

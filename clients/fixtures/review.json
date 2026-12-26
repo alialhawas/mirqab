@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "mirqab_version": "0.9.2",
+  "mirqab_version": "0.9.3",
   "database": "shop",
   "source": "fake://demo",
   "server_version": "17.2",
@@ -52,17 +52,17 @@
     {
       "rank": 1,
       "new": false,
-      "label": "UPDATE on UserPresenceSessions",
+      "label": "UPDATE on CheckoutSessions",
       "kind": "UPDATE",
       "tables": [
-        "UserPresenceSessions"
+        "CheckoutSessions"
       ],
       "role": "app",
       "queryid": "101",
       "rule": "index_then_filter",
       "headline": "reads many rows through an index to return few",
       "reason": "Index scan reads 507 blocks per call to return 1 row.",
-      "explanation": "The index IX_UserPresenceSessions_ConnectionId finds rows by \"ConnectionId\" = $3, then the filter \"DisconnectedAt\" IS NULL is checked on each of them. Each call reads 507 blocks to return 1 row. A partial index that already applies the filter helps only if the filter is what removes the rows; Mirqab does not measure how many it removes. The other common cause is the index's column order: a column placed after a range column, or after a column the query does not constrain, cannot narrow the scan.",
+      "explanation": "The index IX_CheckoutSessions_ConnectionId finds rows by \"ConnectionId\" = $3, then the filter \"DisconnectedAt\" IS NULL is checked on each of them. Each call reads 507 blocks to return 1 row. A partial index that already applies the filter helps only if the filter is what removes the rows; Mirqab does not measure how many it removes. The other common cause is the index's column order: a column placed after a range column, or after a column the query does not constrain, cannot narrow the scan.",
       "share_pct": 46.434,
       "calls": 1168916,
       "calls_per_day": 82999.953,
@@ -73,12 +73,12 @@
       "flags": [
         "called very often (83,000 calls/day)"
       ],
-      "candidate_index": "CREATE INDEX CONCURRENTLY \"UserPresenceSessions_ConnectionId_partial\" ON \"UserPresenceSessions\" (\"ConnectionId\") WHERE \"DisconnectedAt\" IS NULL;",
+      "candidate_index": "CREATE INDEX CONCURRENTLY \"CheckoutSessions_ConnectionId_partial\" ON \"CheckoutSessions\" (\"ConnectionId\") WHERE \"DisconnectedAt\" IS NULL;",
       "statistics": null,
       "plan_note": "generic plan",
-      "statement": "UPDATE \"UserPresenceSessions\" AS u SET \"EndReason\" = $1, \"DisconnectedAt\" = $2 WHERE u.\"ConnectionId\" = $3 AND u.\"DisconnectedAt\" IS NULL",
+      "statement": "UPDATE \"CheckoutSessions\" AS u SET \"EndReason\" = $1, \"DisconnectedAt\" = $2 WHERE u.\"ConnectionId\" = $3 AND u.\"DisconnectedAt\" IS NULL",
       "explained": {
-        "what_it_does": "Statement 1 reads UserPresenceSessions.",
+        "what_it_does": "Statement 1 reads CheckoutSessions.",
         "why_slow": "It reads 507 blocks per call.",
         "what_to_try": "Test the candidate on a copy first.",
         "watch_out": "Every write to the table maintains one more index."
@@ -93,7 +93,7 @@
       },
       "trial": {
         "status": "already_present",
-        "sentence": "The trial database already has this index under the name IX_UserPresenceSessions_ConnectionId_Open, so Mirqab did not build another. The planner uses that index for this statement.",
+        "sentence": "The trial database already has this index under the name IX_CheckoutSessions_ConnectionId_Open, so Mirqab did not build another. The planner uses that index for this statement.",
         "reason": null,
         "trial_rows": 3000000,
         "production_rows": 3100000,
@@ -108,27 +108,27 @@
         "cost_after": 8.4,
         "timed_out_before": false,
         "timed_out_after": false,
-        "existing_index": "IX_UserPresenceSessions_ConnectionId_Open",
+        "existing_index": "IX_CheckoutSessions_ConnectionId_Open",
         "existing_index_used": true,
         "missing_samples": [],
         "unanalyzed_tables": [],
         "schema_difference": {
           "tables": [
-            "UserPresenceSessions"
+            "CheckoutSessions"
           ],
           "staging_only": [
-            "IX_UserPresenceSessions_ConnectionId_Open"
+            "IX_CheckoutSessions_ConnectionId_Open"
           ],
           "production_only": [
-            "PK_UserPresenceSessions",
-            "IX_UserPresenceSessions_ConnectionId",
-            "IX_UserPresenceSessions_UserId",
-            "IX_UserPresenceSessions_UserId_ConnectedAt"
+            "PK_CheckoutSessions",
+            "IX_CheckoutSessions_ConnectionId",
+            "IX_CheckoutSessions_UserId",
+            "IX_CheckoutSessions_UserId_ConnectedAt"
           ],
           "plan_uses": [
-            "IX_UserPresenceSessions_ConnectionId_Open"
+            "IX_CheckoutSessions_ConnectionId_Open"
           ],
-          "sentence": "Staging's plan uses IX_UserPresenceSessions_ConnectionId_Open, which production does not have, so staging plans this statement differently. Indexes on UserPresenceSessions: 1 only on staging, 4 only on production."
+          "sentence": "Staging's plan uses IX_CheckoutSessions_ConnectionId_Open, which production does not have, so staging plans this statement differently. Indexes on CheckoutSessions: 1 only on staging, 4 only on production."
         }
       },
       "index_projection": {
@@ -650,13 +650,13 @@
   "previous_reading": "2026-11-22T06:00:00Z",
   "followups": [
     {
-      "label": "UPDATE on UserPresenceSessions",
+      "label": "UPDATE on CheckoutSessions",
       "queryid": "101",
       "previous_rank": 1,
       "previous_review_at": "2026-11-07T06:00:00Z",
       "current_rank": 1,
       "status": "applied",
-      "index": "IX_UserPresenceSessions_ConnectionId",
+      "index": "IX_CheckoutSessions_ConnectionId",
       "decision": {
         "kind": "pr",
         "reason": null,
@@ -676,7 +676,7 @@
       "writes_slower": false,
       "read_ms_saved_per_day": -1991998.9,
       "write_ms_added_per_day": 4150.0,
-      "revert_sql": "DROP INDEX CONCURRENTLY IF EXISTS \"public\".\"IX_UserPresenceSessions_ConnectionId\";",
+      "revert_sql": "DROP INDEX CONCURRENTLY IF EXISTS \"public\".\"IX_CheckoutSessions_ConnectionId\";",
       "notes": []
     },
     {
@@ -851,12 +851,12 @@
     ],
     "duplicates": [
       {
-        "index": "IX_UserPresenceSessions_UserId",
-        "table": "UserPresenceSessions",
+        "index": "IX_CheckoutSessions_UserId",
+        "table": "CheckoutSessions",
         "schema": "public",
         "bytes": 83886080,
         "scans": 100,
-        "covered_by": "IX_UserPresenceSessions_UserId_ConnectedAt",
+        "covered_by": "IX_CheckoutSessions_UserId_ConnectedAt",
         "hide_check": {
           "status": "safe_to_drop",
           "reason": null,
@@ -864,9 +864,9 @@
             {
               "queryid": "108",
               "rolname": "app",
-              "label": "SELECT on UserPresenceSessions",
+              "label": "SELECT on CheckoutSessions",
               "outcome": "switches",
-              "uses_after": "IX_UserPresenceSessions_UserId_ConnectedAt",
+              "uses_after": "IX_CheckoutSessions_UserId_ConnectedAt",
               "node_after": "Index Scan",
               "cost_before": 12.46,
               "cost_after": 12.88,

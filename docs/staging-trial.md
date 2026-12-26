@@ -101,8 +101,8 @@ key columns, included columns and partial-index condition (normalised as below);
 without the name. When they differ, the trial block says so, and names an index only staging has that a staging plan
 of the statement used:
 
-"Staging's plan uses IX_Calls_WorkspaceId_ChannelId, which production does not have, so staging plans this
-statement differently. Indexes on Calls: 1 only on staging, 0 only on production."
+"Staging's plan uses IX_Sales_StoreId_RegionId, which production does not have, so staging plans this
+statement differently. Indexes on Sales: 1 only on staging, 0 only on production."
 
 The JSON gives it as `schema_difference`. Mirqab's own trial index is not counted.
 

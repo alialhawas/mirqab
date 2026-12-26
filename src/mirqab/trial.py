@@ -123,8 +123,8 @@ JOINT_SAMPLE_SQL = """/* mirqab:trial_joint_sample */
 SELECT {values}, count(*) AS n
   FROM (SELECT {columns} FROM {table} WHERE {conditions} LIMIT {limit}) s
  GROUP BY {groups}
- ORDER BY n DESC
- LIMIT 1"""
+ ORDER BY n DESC, {groups}
+ LIMIT {choices}"""
 JOINT_SAMPLE_ROWS = 5000
 
 EXISTING_SQL = """/* mirqab:trial_existing */
@@ -995,10 +995,11 @@ def _joint_samples(db: TrialDatabase, select_sql: str, types: dict, stats: dict,
         fixed = [(c, n, u) for c, (n, u) in columns.items() if n in samples.values]
         row = stats.get((table, next(iter(columns))))
         row_schema = str(row["schema"]) if row is not None else schema
-        found = _joint_row(db, row_schema, table, free, fixed, samples)
-        if found is None:
+        rows = _joint_rows(db, row_schema, table, free, fixed, samples)
+        if not rows:
             samples.unjoined.append((table, list(columns)))
             continue
+        found = rows[0]
         for i, (_, n, use) in enumerate(free):
             samples.values[n] = db.render(sql.SQL("CAST({} AS {})").format(sql.Literal(str(found[f"v{i}"])),
                                                                           sql.SQL(use.column_type)))
@@ -1007,7 +1008,8 @@ def _joint_samples(db: TrialDatabase, select_sql: str, types: dict, stats: dict,
         samples.joint.append((table, list(columns)))
 
 
-def _joint_row(db: TrialDatabase, schema: str, table: str, free: list, fixed: list, samples: Samples) -> dict | None:
+def _joint_rows(db: TrialDatabase, schema: str, table: str, free: list, fixed: list, samples: Samples,
+                choices: int = 1) -> list[dict]:
     conditions = [sql.SQL("{} IS NOT NULL").format(sql.Identifier(c)) for c, _, _ in free]
     conditions += [sql.SQL("{} = {}").format(sql.Identifier(c), sql.SQL(samples.values[n])) for c, n, _ in fixed]
     statement = sql.SQL(JOINT_SAMPLE_SQL).format(
@@ -1016,15 +1018,52 @@ def _joint_row(db: TrialDatabase, schema: str, table: str, free: list, fixed: li
         columns=sql.SQL(", ").join(sql.Identifier(c) for c, _, _ in free),
         table=sql.Identifier(schema, table),
         conditions=sql.SQL(" AND ").join(conditions),
-        limit=sql.Literal(JOINT_SAMPLE_ROWS),
+        limit=sql.Literal(JOINT_SAMPLE_ROWS), choices=sql.Literal(choices),
         groups=sql.SQL(", ").join(sql.Literal(i + 1) for i in range(len(free))))
     try:
         rows = db.sample(statement)
     except (TrialError, SourceError):
-        return None
-    if not rows or any(rows[0].get(f"v{i}") is None for i in range(len(free))):
-        return None
-    return rows[0]
+        return []
+    return [r for r in rows if all(r.get(f"v{i}") is not None for i in range(len(free)))]
+
+
+def comparison_samples(db: TrialDatabase, statement: str, types: dict, base: Samples) -> list[Samples]:
+    """Recover sparse or empty comparisons using observed tuples from the original staging query's tables."""
+    if any("." in name and not name.startswith("public.") for name in analyze_sql(statement).tables):
+        return []
+    groups: dict[str, dict[str, tuple[int, ParamUse]]] = {}
+    assigned: set[int] = set()
+    for n, use in equality_uses(statement, types):
+        if n in assigned or not use.column_type or not _TYPE.fullmatch(use.column_type):
+            continue
+        columns = groups.setdefault(use.table, {})
+        if use.column not in columns:
+            columns[use.column] = (n, use)
+            assigned.add(n)
+    if not set(base.missing) <= assigned:
+        return []
+    # Bound the extra work to three staging reads and three complete inputs, with no Cartesian product.
+    candidates = [dict(base.values) for _ in range(3)]
+    needed = set(base.missing)
+    eligible = [(t, cols) for t, cols in groups.items()
+                if not needed or any(n in needed for n, _ in cols.values())]
+    for table, columns in sorted(eligible, key=lambda item: -len(item[1]))[:3]:
+        free = [(c, n, u) for c, (n, u) in columns.items()]
+        rows = _joint_rows(db, "public", table, free, [], base, choices=3)
+        if not rows and needed:
+            return []
+        if rows:
+            for rank, values in enumerate(candidates):
+                row = rows[rank % len(rows)]
+                for i, (_, n, use) in enumerate(free):
+                    value = sql.Literal(str(row[f"v{i}"]))
+                    values[n] = db.render(sql.SQL("CAST({} AS {})").format(value, sql.SQL(use.column_type)))
+    out: list[Samples] = []
+    for values in candidates:
+        if not needed.issubset(values) or values == base.values or any(s.values == values for s in out):
+            continue
+        out.append(Samples(values=values))
+    return out
 
 
 def _never_analyzed(db: TrialDatabase, tables: list[str]) -> list[str]:

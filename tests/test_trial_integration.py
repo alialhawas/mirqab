@@ -553,3 +553,44 @@ def test_native_index_evidence_uses_one_trial_build_and_exports_only_aggregates(
     result = check_index(item, benchmark=True)
     assert result.ready, result.reason
     assert "Indexed-key update" in result.markdown
+
+
+def test_sparse_staging_filters_catch_a_rewrite_that_exposes_blocked_contacts(server):
+    from mirqab.compare import compare
+
+    before = """SELECT o.id FROM orders o WHERE o.customer_id = $1
+                 AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.workspace_id = $2 AND b.order_id = o.id)"""
+    after = "SELECT o.id FROM orders o WHERE o.customer_id = $1"
+    cfg = Config(source_type="postgres", postgres_dsn=server.reader, trial_dsn=server.staging,
+                 trial=TrialSettings(confirmed_not_production=True))
+    with server.admin("staging") as conn:
+        conn.execute("CREATE TABLE blocked (workspace_id bigint, order_id bigint) WITH (autovacuum_enabled = off)")
+        conn.execute("ALTER TABLE blocked OWNER TO staging_owner")
+        try:
+            with PostgresSource(server.reader) as source:
+                empty = compare(cfg, source, "1", after, before)
+                assert empty.equivalence.equivalent is None and not empty.staging.measured
+                conn.execute("INSERT INTO blocked SELECT 791238, id FROM orders WHERE id <= 4000")
+                bad = compare(cfg, source, "1", after, before)
+                assert bad.equivalence.equivalent is False, bad.sentence
+                assert bad.equivalence.sets[0].rows_after == bad.equivalence.sets[0].rows_before + 1
+                good = compare(cfg, source, "1", before.replace("SELECT 1", "SELECT b.order_id"), before)
+                assert good.equivalence.equivalent is True and good.staging.measured, good.sentence
+                assert good.equivalence.sets[0].rows_before > 0
+                assert "791238" not in good.staging.sample_values
+        finally:
+            conn.execute("DROP TABLE blocked")
+
+
+def test_a_zero_count_row_cannot_establish_equivalence(server):
+    from mirqab.compare import compare
+
+    cfg = Config(source_type="postgres", postgres_dsn=server.reader, trial_dsn=server.staging,
+                 trial=TrialSettings(confirmed_not_production=True))
+    with PostgresSource(server.reader) as source:
+        query = "SELECT count(*)::int AS total FROM orders WHERE customer_id = $1 AND id < 0"
+        result = compare(cfg, source, "1", query.replace("count(*)", "count(id)"), query)
+        assert result.equivalence.equivalent is None, result.sentence
+        assert "every sampled count was zero" in result.equivalence.reason
+        assert result.equivalence.sets[0].rows_before == 1
+        assert result.production_run.status == "skipped"

@@ -10,9 +10,11 @@ Running a standard Mirqab review does not deploy changes.
 
 | Start | What changed | Before | After | Result |
 |---|---|---:|---:|---|
-| 0:02 | A search ran twice to show a list and its total. Both now reuse one lookup per request. | 2,619,563 | 1,257,890 | 52% fewer lookups per week |
-| 0:11 | A report checked the same sender for every message. Grouping messages by sender removed repeated checks. | 124,997 | 20,102 | 83.9% fewer database blocks read per report |
+| 0:02 | The database answered the same question twice. Caching lets the list and its total share one search per request. | 2,619,563 | 1,257,890 | 52% fewer lookups per week |
+| 0:11 | The report checked the same people for every message. The rewritten query checks each sender once. | 124,997 | 20,102 | 83.9% fewer database blocks read per report |
 | 0:19 | A count excluded deleted records. A test index left them out from the start. | 35 | 2 | 94.3% fewer database block accesses per count |
+
+The six messages in the animation illustrate how the rewrite works. When two people send three messages each through the same channel, six checks become two.
 
 The search comparison covers one week before and one week after deployment. The report returned
 the same totals for the same 30 days of data. The index comparison measured a staging test.

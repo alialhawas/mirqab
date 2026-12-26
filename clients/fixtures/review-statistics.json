@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "mirqab_version": "0.9.2",
+  "mirqab_version": "0.9.3",
   "database": "shop",
   "source": "fake://demo",
   "server_version": "17.2",
@@ -200,7 +200,7 @@
       "flags": [
         "reads 4,200 blocks per call"
       ],
-      "candidate_index": "CREATE INDEX CONCURRENTLY \"ShipmentEvents_StoreId_RegionId_CreatedAt_partial\" ON \"ShipmentEvents\" (\"StoreId\", \"RegionId\", \"CreatedAt\") INCLUDE (\"BuyerId\", \"CarrierId\") WHERE NOT \"IsLocal\" AND NOT \"IsBatch\" AND NOT \"IsTest\";",
+      "candidate_index": "CREATE INDEX CONCURRENTLY \"ShipmentEvents_StoreId_RegionId_CreatedAt_partial\" ON \"ShipmentEvents\" (\"StoreId\", \"RegionId\", \"CreatedAt\") INCLUDE (\"BuyerId\", \"CarrierId\") WHERE NOT \"IsBatch\" AND NOT \"IsLocal\" AND NOT \"IsTest\";",
       "statistics": {
         "sql": "CREATE STATISTICS \"ShipmentEvents_StoreId_RegionId_stats\" (dependencies) ON \"StoreId\", \"RegionId\" FROM \"public\".\"ShipmentEvents\";",
         "schema": "public",

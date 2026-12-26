@@ -236,7 +236,7 @@ IX_ShipmentEvents_InboundLookup, and the statement has no condition on BuyerId."
 ### Statistics candidates
 
 The planner multiplies the selectivity of each `=` condition as if the columns were independent. When one column
-determines another (a channel belongs to one workspace), its row estimate is far too low and it picks a plan meant
+determines another (a store belongs to one region), its row estimate is far too low and it picks a plan meant
 for a few rows. For an `index_then_filter` finding, or the outer scan of a `join_then_filter` finding, whose scan
 compares two or more columns of one table with `=`, Mirqab reads `pg_statistic_ext` and, when no extended statistics
 with `dependencies` or `ndistinct` cover those columns, suggests:
@@ -397,7 +397,7 @@ product, at most 1):
 The saving is a ceiling: up to the statement's share, confirmed by the first review after the statistics are
 deployed. When N is less than twice M, the plan is not expected to change and the projection is 0. Confidence is low
 when the staging table has fewer than 1,000 rows, or when a column of a dependency used has one distinct value on
-staging; the reason says which. Structural dependencies (a channel belongs to one workspace) hold at any table size;
+staging; the reason says which. Structural dependencies (a store belongs to one region) hold at any table size;
 behavioural ones (most users call from one channel) can differ between staging and production. Without measured
 degrees the projection is the statement's share, with basis `statement share`.
 

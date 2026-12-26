@@ -3,8 +3,9 @@
 ## How the two-week window works
 
 `pg_stat_statements` counters only ever grow until someone resets them, so a review needs two
-points in time. Each `mirqab run` and `mirqab snapshot` stores a snapshot of the counters in
-SQLite (`~/.local/state/mirqab/state.db`). A review compares the newest snapshot with the stored
+points in time. Each `mirqab run` (including a dry run) and `mirqab snapshot` saves the counters and
+statement text from `pg_stat_statements` in SQLite (`~/.local/state/mirqab/state.db`).
+A review compares the newest snapshot with the stored
 one closest to `period_days` ago (anything from half to twice the period is accepted).
 
 - **First run** (no usable snapshot): the figures are totals since the statistics were last reset,
@@ -77,11 +78,11 @@ The finding then says one of:
 - "… would not use it." The planner kept its plan. Summary: "Planner: would not use it."
 - "… could not ask: <reason>", for example when the statement could not be planned or hypopg refused the index.
 
-What it shows: the production planner, with production statistics, picks the index for this statement, and how
-much cheaper it estimates the statement to be. What it cannot show: cost is the planner's estimate in its own
-units, not time; nothing is executed, so there is no timing and no block count; and it says nothing about the
-cost of maintaining the index on every write. The [staging trial](staging-trial.md) measures those, and runs
-independently: one does not skip or change the other.
+HypoPG shows whether the production planner would pick the index and how its estimated cost changes.
+It does not execute the statement. A [staging trial](staging-trial.md) can measure execution time and
+shared blocks with or without HypoPG. The optional [four-group comparison](staging-trial.md#collect-the-evidence)
+requires the planner to choose the hypothetical index. The separate [write benchmark](json-and-library.md#check-an-index-candidate)
+uses synthetic data in a local Docker container. Check actual write latency after deployment.
 
 Mirqab never installs or updates hypopg. Each review checks `pg_extension` and `pg_available_extensions`. When
 hypopg is missing, or older than 1.4.0 (which cannot [hide an index](#drop-candidates-with-the-index-hidden)), the
@@ -438,11 +439,14 @@ Each review also reports what happened in production to the findings of the prev
 - the reviewed database's valid indexes: schema, table, name, access method, key columns, operator classes, whether
   it has expressions, and its partial-index condition in normalised form.
 
+After the trial step, Mirqab also saves available [index comparisons](setup.md#index-comparisons-in-slack)
+for later PR announcements.
+
 The write statements are kept because the index applied later is not known yet. They let the next review measure
 what that index costs the writes. The index list tells the next review which indexes are new. Statement text and table
-rows are not stored. A dry run stores nothing, so it never
-becomes the "previous review". A review that stops early (for example, `pg_stat_statements` is missing) is not
-stored either.
+rows are excluded from the follow-up record. A dry run saves a [counter snapshot](#how-the-two-week-window-works)
+but skips the follow-up record, so it never becomes the "previous review". A review that stops early
+(for example, when `pg_stat_statements` is missing) also stays out of the follow-up history.
 
 **The previous review** is the latest stored review of the same database made no later than one day after the
 current period starts. A review made inside the current period is skipped, so its numbers do not overlap this one's.

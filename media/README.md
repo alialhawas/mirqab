@@ -1,13 +1,45 @@
 # Mirqab videos
 
-[From a slow query to a Slack thread](walkthrough.mp4) is a narrated walkthrough with captions.
-[The preview](walkthrough.gif) links to it in the main README.
+## Trailer
 
-The terminal and Slack screens are simulations. The workload, plan measurements, index trials and
-follow-ups come from the [shop fixture](../clients/fixtures/review.json). The Slack mockup uses
-the short summary from `render_slack` and the listener’s response to `sql 2` with the LLM off.
-The example uses a separate measured run and staging trial to illustrate optional checks.
-A fresh install with the README’s preview settings skips those checks.
+[Watch Mirqab · مرقاب (33 seconds)](mirqab.mp4?raw=true) · [Animated preview](mirqab.webp)
+
+This silent trailer follows three PostgreSQL findings. Mirqab tells the story in the first person.
+In this setup, a separate workflow turned findings into code changes for review.
+Running a standard Mirqab review does not deploy changes.
+
+| Start | What changed | Before | After | Result |
+|---|---|---:|---:|---|
+| 0:02 | A search ran twice to show a list and its total. Both now reuse one lookup per request. | 2,619,563 | 1,257,890 | 52% fewer lookups per week |
+| 0:11 | A report checked the same sender for every message. Grouping messages by sender removed repeated checks. | 124,997 | 20,102 | 83.9% fewer database blocks read per report |
+| 0:19 | A count excluded deleted records. A test index left them out from the start. | 35 | 2 | 94.3% fewer database block accesses per count |
+
+The search comparison covers one week before and one week after deployment. The report returned
+the same totals for the same 30 days of data. The index comparison measured a staging test.
+The percentages describe database work. They do not measure endpoint response time.
+
+## Walkthrough
+
+[Watch the narrated demo](walkthrough.mp4) · [English captions (WebVTT)](walkthrough.vtt) · [Walkthrough preview](walkthrough.gif)
+
+Why did a query scan 2,000,001 rows to return 12 orders? Follow finding 2 in the
+[sample shop review](../clients/fixtures/review.json). The video includes on-screen captions.
+
+| Start | Chapter |
+|---|---|
+| 0:00 | See the scan and run a local review |
+| 0:14 | Find the query by its share of database time |
+| 0:22 | Inspect the SQL and rows removed by the filter |
+| 0:31 | Check a partial index with HypoPG |
+| 0:39 | Compare shared blocks before and after a staging build |
+| 0:48 | Share the result in Slack and ask for `sql 2` |
+| 1:04 | Check production time per call while the PR is open |
+| 1:13 | [Run the shop demo without a database](../README.md#try-the-sample-without-a-database) |
+
+The terminal and Slack scenes are simulations. The Slack example condenses the 0.9.1 summary.
+The [measured scan](../docs/read-only.md#measured-runs-in-a-review) and
+[staging trial](../docs/staging-trial.md) are optional. The README's first dry run skips both
+with the default settings.
 
 ## Terminal setup
 

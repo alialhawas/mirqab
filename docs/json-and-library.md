@@ -72,6 +72,59 @@ The full HTML report carries this document, with secrets masked, in an inert
 The Java and .NET clients read this document: see [`clients/java`](../clients/java/README.md) and
 [`clients/dotnet`](../clients/dotnet/README.md).
 
+## Index evidence in JSON
+
+With [`[trial] index_evidence = true`](staging-trial.md#collect-the-evidence), a finding can include
+`findings[].index_evidence`. The field is absent when the extra probe is disabled or skipped.
+A failed probe can return just `reason`. Check for `pairs` before displaying results, since the probe
+can collect catalog information without completing the comparison.
+
+| Field | Meaning |
+|---|---|
+| `role`, `queryid`, `table`, `candidate` | Identify the statement and proposed index. |
+| `overlaps`, `all_visible`, `writes` | Valid indexes sharing the first key, the fraction of all-visible pages (0–1 when known), and inserts plus non-HOT updates and deletes on the reviewed table. |
+| `runs`, `pairs[]` | Five measured runs per side for each staging group in order of frequency (`small`, `median`, `p95`, `large`). |
+| `pairs[].before`, `pairs[].after` | Matching scan rows (`rows`), median and maximum execution time (`ms`, `max_ms`), and median counts of shared hits plus reads (`blocks`), shared reads alone (`reads`), filtered rows (`removed`) and heap fetches (`heap`). |
+
+The probe exports measurements and catalog facts. The sampled key values stay out of the document.
+
+## Check an index candidate
+
+Pass one **exported finding dictionary** to `mirqab.check_index`. For a Python `Review`, get the
+dictionaries from `mirqab.review_to_dict(review)["findings"]`. To preview a saved review without Docker,
+run this with the Python environment that has Mirqab installed.
+
+```python
+import json
+from pathlib import Path
+
+import mirqab
+
+document = json.loads(Path("review.json").read_text(encoding="utf-8"))
+for finding in document["findings"]:
+    if finding.get("candidate_index"):
+        check = mirqab.check_index(finding)
+        print(finding["rank"], check.reason or "Ready for the write benchmark")
+```
+
+Preview always returns `ready=False`. A `reason` of `None` means the saved evidence passed the
+[read checks](staging-trial.md#what-the-pr-check-requires). To benchmark one candidate, choose its
+rank from the preview and continue in the same script.
+
+```python
+rank = 2  # Replace with a candidate rank from the preview.
+finding = next(f for f in document["findings"] if f["rank"] == rank)
+check = mirqab.check_index(finding, benchmark=True)
+if check.ready:
+    print(check.markdown)
+else:
+    print(check.reason)
+```
+
+Only a qualifying finding starts the disposable PostgreSQL 17 Docker container. If Docker fails,
+`ready` stays false and `reason` explains the failure. Review the synthetic write timings yourself.
+Mirqab applies no write-overhead threshold and makes no changes on GitHub.
+
 ## Use as a library
 
 ```python
@@ -112,9 +165,13 @@ detail (full). With `state_path`, `post_to_slack` stores the summary's thread fo
 so `mirqab decide --announce` can post in it. `render_html(review, secrets)` and `write_html(review, path, secrets)`
 mask those values in the embedded review. `load_review` and `review_from_html` raise
 `mirqab.ReviewDocumentError` for a file that is not a saved review (an error document, another schema version, or a
-page without the embedded review). `run_review` stores the review for the next
-one's "Since the last review", as `mirqab run` does; pass `remember=False` to leave the state untouched, as
-`--dry-run` does. The package ships type hints (`py.typed`). `mirqab run` calls the same functions.
+page without the embedded review).
+
+`run_review` saves findings for the next review's "Since the last review" section. Pass `remember=False`
+to skip that history. Mirqab still saves a local counter snapshot and runs any configured staging trial.
+Use `remember=False, trial=False, llm=False` to match `mirqab run --dry-run --no-llm` with respect to
+history, staging and LLM calls. Both paths respect `[review] measure_findings`.
+The package ships type hints (`py.typed`).
 
 `mirqab.run_compare(config, queryid, after_sql)` checks a rewrite as `mirqab compare` does and returns a
 `mirqab.Comparison`; `mirqab.comparison_to_dict` and `mirqab.render_comparison` give its JSON document and Markdown

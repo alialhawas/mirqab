@@ -147,9 +147,9 @@ These screenshots come from the bundled shop example. Select a slide to see it a
 
 ![Guide to findings, indexes and next steps](docs/images/slides/03.png)
 
-**04 · Session updates read many rows through an existing index**
+**04 · Checkout session updates read many rows through an existing index**
 
-![Session updates read many rows through an existing index](docs/images/slides/04.png)
+![Checkout session updates read many rows through an existing index](docs/images/slides/04.png)
 
 **05 · Open orders scan and partial index test**
 

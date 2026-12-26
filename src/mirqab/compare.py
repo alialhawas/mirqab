@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 
 import sqlglot
 from psycopg import sql as psql
+from sqlglot import exp
 
 from mirqab import collect, fmt
 from mirqab import trial as T
@@ -60,15 +61,15 @@ SELECT * FROM (
  WHERE queryid = '{queryid}'
  ORDER BY total_exec_time DESC"""
 
-FINGERPRINT_SQL = """SELECT count(*) AS n,
+FINGERPRINT_SQL = """SELECT count(*) AS n, bool_and(f.zero_count) AS zero_count,
        md5(string_agg(f.h, '' ORDER BY f.h)) AS unordered,
        md5(string_agg(f.h, '' ORDER BY f.i)) AS ordered
-  FROM (SELECT md5(mirqab_row::text) AS h, row_number() OVER () AS i FROM (
+  FROM (SELECT md5(mirqab_row::text) AS h, {zero_count} AS zero_count, row_number() OVER () AS i FROM (
 {statement}
 ) AS mirqab_row) AS f"""
 
 ANSWER_SQL = """/* mirqab:compare_answer */
-SELECT b.n AS rows_before, b.unordered AS unordered_before, b.ordered AS ordered_before,
+SELECT b.zero_count, b.n AS rows_before, b.unordered AS unordered_before, b.ordered AS ordered_before,
        a.n AS rows_after, a.unordered AS unordered_after, a.ordered AS ordered_after
   FROM ({before}) AS b
  CROSS JOIN ({after}) AS a"""
@@ -244,9 +245,24 @@ def outline(plan: dict) -> PlanOutline:
 # --- the staging trial database ---------------------------------------------------------------------------------
 
 
+def _single_count(statement: str) -> bool:
+    try:
+        tree = sqlglot.parse_one(_PARAM.sub(lambda m: f" :p{m.group(1)} ", statement), read="postgres")
+    except Exception:
+        return False
+    if not isinstance(tree, exp.Select) or len(tree.expressions) != 1 or tree.args.get("group"):
+        return False
+    value = tree.expressions[0]
+    while isinstance(value, exp.Alias | exp.Cast | exp.Paren):
+        value = value.this
+    return isinstance(value, exp.Count)
+
+
 def _answer(db: T.TrialDatabase, before: str, after: str) -> dict:
-    text = ANSWER_SQL.format(before=FINGERPRINT_SQL.format(statement=before),
-                             after=FINGERPRINT_SQL.format(statement=after))
+    # A scalar count returns one row even when no underlying rows matched.
+    zero = "mirqab_row::text = '(0)'" if _single_count(before) else "false"
+    text = ANSWER_SQL.format(before=FINGERPRINT_SQL.format(statement=before, zero_count=zero),
+                             after=FINGERPRINT_SQL.format(statement=after, zero_count="false"))
     rows = db.sample(text)
     if not rows:
         raise T.TrialError("the comparison returned no row")
@@ -268,6 +284,7 @@ def compare_answers(db: T.TrialDatabase, before: str, after: str, ordered: bool,
         answer_set.reason = f"failed on the trial database with the sample values ({condition or 'error'})"
         return
     answer_set.rows_before, answer_set.rows_after = int(row["rows_before"] or 0), int(row["rows_after"] or 0)
+    answer_set.zero_count = bool(row.get("zero_count"))
     same = answer_set.rows_before == answer_set.rows_after and row["unordered_before"] == row["unordered_after"]
     answer_set.order_checked = ordered
     if ordered and same:
@@ -295,6 +312,10 @@ def overall_equivalence(sets: list[AnswerSet]) -> tuple[bool | None, str]:
     if any(s.equivalent is False for s in tested):
         failed = next(s for s in tested if s.equivalent is False)
         return False, f"with {failed.description}: {failed.reason}"
+    if len(tested) != len(sets):
+        return None, next(s.reason for s in sets if s.equivalent is None)
+    if all(not s.has_matches for s in tested) and any(s.zero_count for s in tested):
+        return None, "every sampled count was zero, so the comparison covered no matching rows"
     if all(s.rows_before == 0 for s in tested):
         return None, "every set of sample values returned no rows from either statement, so the results cannot be " \
                      "told apart"
@@ -338,6 +359,8 @@ def _fill_from(db, samples: T.Samples, after: str, types: dict, rows_per_call: f
 
 
 def _describe(kind: str, samples: T.Samples) -> str:
+    if kind == "observed":
+        return "a bounded sample of matching column values from staging rows"
     if kind == "histogram":
         return "the middle histogram bounds on the trial database"
     return samples.describe() or "no sample values (the statements have no parameters)"
@@ -393,14 +416,15 @@ def _staging(c: Comparison, db: T.TrialDatabase, source: Source, before_body: st
     tables = analyze_sql(before_select).tables + analyze_sql(after_select).tables
     types = collect.columns(db, tables)
     sets = _staging_samples(db, before_select, after_select, types, rows_per_call)
-    first = sets[0][1]
-    staging.sample_values = _describe("most_common", first)
-    if first.missing:
-        staging.reason = eq.reason = fmt.missing_samples(first.missing, first.missing_columns, first.unanalyzed)
-        return
-    if len(sets) == 1:
-        c.not_tested.append("A second set of sample values: the trial database's statistics give no other values "
-                            "for these parameters.")
+    original = sets[0][1]
+    sets = [(k, s) for k, s in sets if not s.missing]
+    if not sets:
+        sets = [("observed", s) for s in T.comparison_samples(db, before_select, types, original)]
+        if not sets:
+            staging.reason = eq.reason = fmt.missing_samples(original.missing, original.missing_columns,
+                                                            original.unanalyzed)
+            return
+    timed_kind, timed = sets[0]
     before_answer, after_answer = answer_form(before_body, kind), answer_form(after_body, kind)
     write_note = write_parts_differ(before_body, after_body, kind) if kind != "SELECT" else ""
     if kind != "SELECT":
@@ -413,21 +437,42 @@ def _staging(c: Comparison, db: T.TrialDatabase, source: Source, before_body: st
     elif eq.equivalent is None:
         eq.ordered = kind == "SELECT" and has_order_by(before_body)
         say("Comparing the results on the trial database…")
-        for set_kind, samples in sets:
+
+        def check(set_kind: str, samples: T.Samples) -> None:
             answer_set = AnswerSet(set_kind, _describe(set_kind, samples))
             compare_answers(db, apply_values(before_answer, samples.values), apply_values(after_answer, samples.values),
                             eq.ordered, answer_set)
             eq.sets.append(answer_set)
+
+        for set_kind, samples in sets:
+            check(set_kind, samples)
+        if not original.missing and all(s.equivalent and not s.has_matches for s in eq.sets):
+            for sample in T.comparison_samples(db, before_select, types, original):
+                if any(sample.values == s.values for _, s in sets):
+                    continue
+                sets.append(("observed", sample))
+                check("observed", sample)
+        for pair, answer in zip(sets, eq.sets, strict=True):
+            if answer.equivalent and answer.has_matches:
+                timed_kind, timed = pair
+                break
         eq.equivalent, eq.reason = overall_equivalence(eq.sets)
         if eq.equivalent and write_note:
             eq.equivalent, eq.reason = None, f"the same rows change, but {write_note}"
+    if eq.equivalent is not True:
+        staging.reason = eq.reason
+        return
+    staging.sample_values = _describe(timed_kind, timed)
+    if len(sets) == 1:
+        c.not_tested.append("A second set of sample values: the trial database's statistics give no other values "
+                            "for these parameters.")
     say(f"Measuring both statements on {staging.database}, {db.settings.runs} runs each after one warm-up…")
     measured = []
     for text in (before_select, after_select):
         try:
-            measurement, outputs = T.measure_plans(db, apply_values(text, first.values), db.settings.runs)
+            measurement, outputs = T.measure_plans(db, apply_values(text, timed.values), db.settings.runs)
         except T.TrialError as exc:
-            staging.reason = str(exc)
+            staging.reason = f"staging measurement failed ({exc.condition or 'error'})"
             return
         measured.append(_side(measurement, outputs))
     staging.before, staging.after = measured
@@ -506,6 +551,8 @@ def production_run_reason(c: Comparison, settings: CompareSettings, kinds: tuple
         return f"only a plain SELECT runs on production, and this is {'an' if kind[0] in 'AEIOU' else 'a'} {kind}"
     if c.equivalence.equivalent is False:
         return "the statements do not give the same answer on staging"
+    if c.staging.host and c.equivalence.equivalent is None:
+        return "the staging comparison could not establish matching results"
     if c.production_mean_ms is None:
         return f"the original's production mean time is not known (queryid {c.queryid} is not in pg_stat_statements)"
     if c.production_mean_ms > settings.max_production_mean_ms:

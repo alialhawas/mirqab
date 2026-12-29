@@ -14,6 +14,7 @@ A search runs once for both the list and its total, a report checks each sender 
 [Walkthrough (81s)](media/walkthrough.mp4) ·
 [Terminal setup](media/setup.mp4) ·
 [Sample slides](#did-the-change-help) ·
+[Slack preview](#connect-to-slack) ·
 [Setup guide](docs/setup.md)
 
 ## Try the sample without a database
@@ -54,15 +55,19 @@ for a first look (the default). To save the findings for follow-up, run `mirqab 
 
 </details>
 
-### Share a review in Slack
+## Connect to Slack
 
-Run `mirqab init --slack-method bot` and install the app. Invite it with `/invite @Mirqab`,
-then give the wizard the channel ID. Run `mirqab run --no-llm` to post the summary and attach
-the slides and full report in the thread.
+Mirqab posts a summary in your channel and attaches the slides and full report in the thread.
+In this fictional shop, the orders query got faster and the checkout query got slower.
 
-Start [`mirqab listen`](https://github.com/alialhawas/mirqab/blob/dev/docs/setup.md#answering-in-slack-mirqab-listen)
-in another terminal. Reply `sql 2` in the thread to see the second query. The bot reads the attached
-report, so this command needs neither a database connection nor an LLM.
+<img src="docs/images/slack-review.png" width="558" alt="Sample Slack review. CheckoutSessions rose from 12 to 36 ms per call. Orders fell from 600 to 40 ms per call.">
+
+1. Run `mirqab init --slack-method bot` and follow the wizard to [install the Slack app](docs/setup.md#mirqab-init).
+2. In your channel, type `/invite @Mirqab`, then give the wizard the channel ID.
+3. Run `mirqab run --no-llm` to post a review.
+
+With [`mirqab listen`](docs/setup.md#answering-in-slack-mirqab-listen) running, reply `prs` in the thread
+to list tracked pull requests. The bot reads the attached report without querying the database or using an LLM.
 
 ## How Mirqab finds slow queries
 

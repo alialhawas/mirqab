@@ -376,7 +376,7 @@ def run_staging(c: Comparison, cfg: Config, source: Source, before_body: str, af
     eq, staging = c.equivalence, c.staging
     eq.compares = "rows" if kind == "SELECT" else "target_rows"
     if not cfg.trial_configured():
-        staging.reason = eq.reason = "the staging trial is not configured"
+        staging.reason = eq.reason = cfg.trial_refusal() or "the staging trial is not configured"
         return
     staging.host = T.describe_host(cfg.trial_dsn)
     hidden = cfg.secrets()

@@ -4,6 +4,7 @@ import re
 import httpx
 
 from mirqab import fmt
+from mirqab.analyze.sqltext import _PREFERRED_KEYS, PLANNABLE_KINDS, WRITE_KINDS
 from mirqab.config import Config
 from mirqab.models import (
     DECISION_DECLINED,
@@ -20,6 +21,7 @@ from mirqab.models import (
     TrialResult,
 )
 from mirqab.report_markdown import reset_note, result_text, usage_window_text
+from mirqab.sqllex import mask_sql
 
 DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
@@ -31,6 +33,9 @@ MAX_RETRIES = 2
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 FIELDS = ("what_it_does", "why_slow", "what_to_try", "watch_out")
 INDEX_DDL = re.compile(r"\b(CREATE|DROP)\s+(UNIQUE\s+)?INDEX\b", re.IGNORECASE)
+_TAG = rf"(?:{'|'.join(_PREFERRED_KEYS)})=\S+"
+_KIND = "|".join(sorted(PLANNABLE_KINDS | WRITE_KINDS | {"OTHER"}))
+_SENDABLE_LABEL = re.compile(rf"{_TAG}(?: {_TAG})*|(?:{_KIND})(?: on [\w$.]+(?:, [\w$.]+)*)?")
 
 SYSTEM_PROMPT = """You explain a PostgreSQL performance review to backend engineers who are not database specialists.
 
@@ -90,18 +95,32 @@ def _round(value: float, digits: int = 1) -> float:
     return round(float(value), digits)
 
 
-def _ref(ref: StatementRef) -> dict:
-    return {"statement": ref.label, "kind": ref.kind, "calls_per_day": _round(ref.calls_per_day, 0),
-            "share_of_database_time_pct": _round(ref.share_pct)}
+def _without_comments(sql: str) -> str:
+    masked, comments_kept = mask_sql(sql), mask_sql(sql, comments=False)
+    return "".join(ch if a == b else " " for ch, a, b in zip(sql, masked, comments_kept, strict=True))
+
+
+def _label(label: str, fallback: str) -> str:
+    """A label can be the text of a comment in the statement. Only allowlisted tags and "KIND on tables" are sent."""
+    return label if _SENDABLE_LABEL.fullmatch(label) else fallback
+
+
+def sendable_label(f: Finding) -> str:
+    return _label(f.label, f"{f.kind} on {', '.join(f.tables)}" if f.tables else f.kind)
+
+
+def _ref(ref: StatementRef, table: str) -> dict:
+    return {"statement": _label(ref.label, f"{ref.kind} on {table}"), "kind": ref.kind,
+            "calls_per_day": _round(ref.calls_per_day, 0), "share_of_database_time_pct": _round(ref.share_pct)}
 
 
 def finding_evidence(f: Finding) -> dict:
     s = f.statement
-    query = " ".join(s.query.split())
+    query = " ".join(_without_comments(s.query).split())
     disk = s.disk_share
     item = {
         "id": f.rank,
-        "label": f.label,
+        "label": sendable_label(f),
         "statement": query[:MAX_STATEMENT_CHARS] + ("…" if len(query) > MAX_STATEMENT_CHARS else ""),
         "statement_kind": f.kind,
         "role": s.rolname,
@@ -142,8 +161,8 @@ def finding_evidence(f: Finding) -> dict:
         item["candidate_consequences"] = {
             "table": c.table, "rows": round(c.reltuples), "size": fmt.size(c.total_bytes),
             "existing_index_count": c.index_count,
-            "other_statements_writing_the_table": [_ref(w) for w in c.writers[:10]],
-            "other_statements_reading_the_table": [_ref(r) for r in c.readers[:10]],
+            "other_statements_writing_the_table": [_ref(w, c.table) for w in c.writers[:10]],
+            "other_statements_reading_the_table": [_ref(r, c.table) for r in c.readers[:10]],
             "low_volume_statements_using_the_table": c.low_volume_statements,
             "benefit_upper_bound_pct": _round(c.benefit_upper_bound_pct),
         }
@@ -218,7 +237,7 @@ def followup_evidence(fu: Followup) -> dict:
 
     d = fu.decision
     return {
-        "statement": fu.label,
+        "statement": _label(fu.label, f"statement on {', '.join(fu.tables)}" if fu.tables else "statement"),
         "previous_finding": fu.previous_rank,
         "status": fu.status,
         "existing_index": fu.index,

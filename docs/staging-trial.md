@@ -151,7 +151,11 @@ One finding at a time, never two trial indexes at once:
 5. The trial index is built with `CREATE INDEX CONCURRENTLY` under `build_timeout_s`.
 6. After: the same plan and measurement. The rows the index's node read (`Actual Rows` × `Actual Loops` of the last
    run) calibrate the [production projection](how-it-works.md#production-projection).
-7. The index is dropped, whatever happened.
+7. The index is dropped, whatever happened, also when `mirqab run` receives SIGTERM or Ctrl-C.
+
+When an index or statistics object cannot be dropped (an old transaction outlasts `build_timeout_s`, or the connection is
+lost), Mirqab tests no further candidate in that session, tries once more before it disconnects, and otherwise adds a
+note to the report with the object's name and the statement that removes it. The next session drops it too.
 
 A trial failure never fails the review; the finding then says "could not test" and why.
 
@@ -165,6 +169,14 @@ reviewed database, and on how many user tables the role can create an index (it 
 database [y/N]". Without that confirmation the trial is not saved; the rest of the set-up still is.
 `mirqab check` shows a "Staging trial" row: not configured, ready (database, role, tables it can index), or the
 problem.
+
+The confirmation covers one database: `init` stores its `host:port/dbname` as `[trial] confirmed_target`. For a
+connection string with `service=` (or with `PGSERVICE` set) it stores the service name and what the string itself says,
+because Mirqab does not read the service file; `PGHOST` and the other variables do not count then. When the
+connection string in use (`MIRQAB_TRIAL_DSN` wins over the config file) points anywhere else, no trial runs, and `run`,
+`check`, `status` and the report say so. Correct it, or run `mirqab init --trial` with it (`init --yes --trial` without
+prompts) to check and confirm that database. A config from an earlier version has no `confirmed_target`: a `dsn` stored
+in the file keeps working, one that comes only from the environment has to be confirmed once more.
 
 The trial needs a direct PostgreSQL connection (Metabase cannot create indexes); the reviewed database can still be
 read through Metabase.
@@ -262,9 +274,26 @@ SELECT current_database() AS db,
 
 When `db` and `started` are equal, the two connections reach the same database on the same running server, and
 the trial is refused: "the trial database is the database being reviewed". The address and port are not needed for
-that decision, because one server can be reached through several addresses. Mirqab does not use the system
-identifier: a staging database restored from a production backup shares it.
+that decision, because one server can be reached through several addresses. The system identifier alone does not
+decide either: a staging database restored from a production backup shares it.
 
-Two cases the guard cannot refuse, so it warns instead: a different database on the same server as the reviewed one
-(the index build then uses that server's disk and CPU), and a reviewed database that is a standby (Mirqab cannot
-tell whether the trial database is its primary).
+A different database on the same server as the reviewed one is allowed with a warning: the index build then uses that
+server's disk and CPU.
+
+### When the reviewed database is a standby
+
+A standby and its primary have different start times, so the check above cannot tell them apart. Mirqab then also reads
+the system identifier, the timeline and the WAL position, first on the standby and then on the trial database, and runs
+the trial only when one of these shows that the trial database is not the standby's primary:
+
+| Trial database | Decision |
+|---|---|
+| another system identifier | another cluster: the trial runs |
+| same identifier, older timeline than the standby's | a primary is never on an older timeline than its standby: the trial runs, with a note |
+| same identifier, same or newer timeline, WAL position behind the standby's replay position | a primary is never behind its standby: the trial runs, with a note |
+| anything else, or a value that cannot be read | refused: "the trial database may be its primary" |
+
+A newer timeline alone proves nothing: a restored and promoted copy has one, and so has the real primary after a failover
+that the standby has not followed yet. A promoted copy is accepted once the standby has replayed past its position.
+
+When it is refused, review the primary directly, or use a trial database that is not that cluster's primary.

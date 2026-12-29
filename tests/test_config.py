@@ -6,6 +6,7 @@ from mirqab.config import (
     Config,
     ConfigError,
     ReviewSettings,
+    TrialSettings,
     load_config,
     mask,
     mask_dsn,
@@ -95,3 +96,98 @@ def test_build_dsn_encodes_every_part():
 
     assert build_dsn("db", 5432, "my db", "reader", "p@ss:w/rd") == "postgresql://reader:p%40ss%3Aw%2Frd@db:5432/my%20db"
     assert build_dsn("::1", 5432, "app", "u", "") == "postgresql://u@[::1]:5432/app"
+
+
+STAGING = "postgresql://trial:pw@Staging.internal/app"
+STAGING_TARGET = "staging.internal:5432/app"
+PRODUCTION = "postgresql://trial:pw@prod.internal:5432/app"
+
+
+@pytest.mark.parametrize("stored, target, env_dsn, allowed", [
+    pytest.param(STAGING, STAGING_TARGET, None, True, id="stored and confirmed"),
+    pytest.param("", STAGING_TARGET, STAGING, True, id="confirmed, supplied by the environment"),
+    pytest.param("", STAGING_TARGET, "host=STAGING.internal port=5432 dbname=app user=other password=x", True,
+                 id="same target, other role and spelling"),
+    pytest.param(STAGING, STAGING_TARGET, PRODUCTION, False, id="environment points elsewhere"),
+    pytest.param(STAGING, STAGING_TARGET, STAGING.replace("/app", "/other"), False, id="other database"),
+    pytest.param(STAGING, STAGING_TARGET, STAGING.replace("internal", "internal:5433"), False, id="other port"),
+    pytest.param("", STAGING_TARGET, STAGING + "?hostaddr=10.0.0.9", False, id="host name kept, address overridden"),
+    pytest.param("", STAGING_TARGET, "not a dsn", False, id="unreadable connection string"),
+    pytest.param(STAGING, "", None, True, id="legacy, stored in the file"),
+    pytest.param(STAGING, "", STAGING, True, id="legacy, environment repeats the file"),
+    pytest.param(STAGING, "", PRODUCTION, False, id="legacy, environment override"),
+    pytest.param("", "", STAGING, False, id="legacy, only in the environment"),
+])
+def test_the_trial_runs_only_on_the_database_that_was_confirmed(tmp_path, monkeypatch, stored, target, env_dsn,
+                                                                allowed):
+    for var in ("PGHOST", "PGPORT", "PGDATABASE", "PGHOSTADDR", "PGSERVICE"):
+        monkeypatch.delenv(var, raising=False)
+    path = tmp_path / "c.toml"
+    dsn = f'dsn = "{stored}"\n' if stored else ""
+    confirmed = f'confirmed_target = "{target}"\n' if target else ""
+    path.write_text(f"[trial]\n{dsn}confirmed_not_production = true\n{confirmed}")
+    cfg = load_config(path, env={"MIRQAB_TRIAL_DSN": env_dsn} if env_dsn else {})
+    assert cfg.trial_configured() is allowed
+    assert bool(cfg.trial_refusal()) is not allowed
+    assert "pw" not in cfg.trial_refusal()
+
+
+@pytest.mark.parametrize("confirmed, used, environment, same", [
+    pytest.param("service=staging dbname=app", "service=prod dbname=app", {"PGHOST": "bastion"}, False,
+                 id="two services behind one PGHOST"),
+    pytest.param("service=staging", "service=Staging", {}, False, id="service names are case-sensitive"),
+    pytest.param("service=staging host=db", "service=prod host=db", {}, False, id="the service can set hostaddr"),
+    pytest.param("service=staging dbname=app", "host=bastion dbname=app", {"PGHOST": "bastion"}, False,
+                 id="a service and the host PGHOST names"),
+    pytest.param("service=staging host=a", "service=staging host=b", {}, False, id="one service, other host"),
+    pytest.param("service=staging port=1", "service=staging port=2", {}, False, id="one service, other port"),
+    pytest.param("service=staging dbname=a", "service=staging dbname=b", {}, False, id="one service, other database"),
+    pytest.param("service=staging dbname=app", "service=staging dbname=app user=x password=y", {}, True,
+                 id="one service, other role"),
+    pytest.param("dbname=app", "host=bastion port=6432 dbname=app", {"PGHOST": "bastion", "PGPORT": "6432"}, True,
+                 id="no service: PG* variables still count"),
+])
+def test_a_service_is_part_of_the_confirmed_target(monkeypatch, confirmed, used, environment, same):
+    for var in ("PGHOST", "PGPORT", "PGDATABASE", "PGHOSTADDR", "PGSERVICE", "PGUSER"):
+        monkeypatch.delenv(var, raising=False)
+    for var, value in environment.items():
+        monkeypatch.setenv(var, value)
+    cfg = Config(source_type="postgres")
+    cfg.confirm_trial(confirmed)
+    cfg.trial_dsn = used
+    assert cfg.trial_configured() is same
+
+
+@pytest.mark.parametrize("dsn", ["service=staging", "service=staging dbname=app", "dbname=app"])
+def test_variables_do_not_replace_what_a_service_supplies(monkeypatch, dsn):
+    for var in ("PGHOSTADDR", "PGHOST", "PGPORT", "PGDATABASE", "PGUSER"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("PGSERVICE", "staging")
+    cfg = Config(source_type="postgres")
+    cfg.confirm_trial(dsn)
+    for var, value in (("PGHOST", "bastion"), ("PGPORT", "6432"), ("PGDATABASE", "other"), ("PGUSER", "bob")):
+        monkeypatch.setenv(var, value)
+    assert cfg.trial_configured()
+    if "service" not in dsn:
+        monkeypatch.setenv("PGSERVICE", "prod")
+        assert not cfg.trial_configured()
+
+
+def test_confirming_a_trial_database_stores_its_target_without_credentials(tmp_path):
+    cfg = Config(source_type="postgres")
+    cfg.confirm_trial("postgresql://trial_role:s3cr3t@staging.internal:6432/app")
+    assert cfg.trial.confirmed_target == "staging.internal:6432/app" and cfg.trial_configured()
+    text = to_toml(cfg, include_secrets=False)
+    assert 'confirmed_target = "staging.internal:6432/app"' in text and "trial_role" not in text
+    cfg.trial_dsn = PRODUCTION
+    assert not cfg.trial_configured()
+    path = save_config(Config(trial_dsn=STAGING, trial=TrialSettings(confirmed_not_production=True)),
+                       tmp_path / "c.toml")
+    assert "confirmed_target" not in path.read_text()
+
+
+def test_confirmed_target_must_be_text(tmp_path):
+    path = tmp_path / "c.toml"
+    path.write_text("[trial]\nconfirmed_target = 5\n")
+    with pytest.raises(ConfigError, match="confirmed_target"):
+        load_config(path, env={})

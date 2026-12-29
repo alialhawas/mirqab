@@ -15,7 +15,6 @@ from mirqab.analyze.sqltext import (
     bare_name,
     extract_caller,
     first_keyword,
-    is_utility,
 )
 from mirqab.config import ReviewSettings
 from mirqab.models import (
@@ -38,7 +37,7 @@ from mirqab.models import (
     StatisticsCandidate,
     TableInfo,
 )
-from mirqab.sqllex import split_comments
+from mirqab.sqllex import IDENT_CHAR, mask_sql, split_comments
 
 MONITORING_MARKERS = ("pg_sleep", "rds internal", "rdsadmin", "cloudsqladmin", "azure_maintenance")
 
@@ -63,7 +62,8 @@ def role_overview(statements: list[StatementStat] | list[PeriodStatement], min_c
     out = []
     for role, items in by_role.items():
         total = sum(s.total_exec_time for s in items)
-        heaviest = max(items, key=lambda s: s.total_exec_time)
+        items.sort(key=lambda s: s.total_exec_time, reverse=True)
+        heaviest = items[0].query.lower()
         out.append(RoleSummary(
             rolname=role,
             entries=len(items),
@@ -71,7 +71,8 @@ def role_overview(statements: list[StatementStat] | list[PeriodStatement], min_c
             hours=total / 3_600_000,
             share_pct=100 * total / grand,
             low_volume_hours=sum(s.total_exec_time for s in items if s.calls < min_calls) / 3_600_000,
-            heaviest_query=heaviest.query,
+            heaviest_query=next((s.query for s in items if is_normalized(s.query)), ""),
+            monitoring=any(marker in heaviest for marker in MONITORING_MARKERS),
         ))
     out.sort(key=lambda r: r.hours, reverse=True)
     return out
@@ -79,7 +80,7 @@ def role_overview(statements: list[StatementStat] | list[PeriodStatement], min_c
 
 def preselect_roles(roles: list[RoleSummary]) -> list[RoleSummary]:
     for r in roles:
-        if is_monitoring(r):
+        if r.monitoring:
             r.preselected, r.reason = False, "managed-service monitoring"
         elif r.hours > 0 and r.low_volume_hours > r.hours / 2:
             r.preselected, r.reason = False, "mostly ad-hoc queries by people or BI tools"
@@ -93,13 +94,20 @@ def preselect_roles(roles: list[RoleSummary]) -> list[RoleSummary]:
 SLOW_STATEMENT_MS = 30_000
 OTHER_USER_MIN_SHARE_PCT = 1.0
 OTHER_STATEMENT_MIN_ROLE_SHARE = 0.01
-SESSION_KEYWORDS = {"BEGIN", "START", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE", "SET", "RESET", "SHOW",
-                    "DISCARD", "DEALLOCATE", "PREPARE", "LISTEN", "UNLISTEN"}
+NORMALIZED_KEYWORDS = PLANNABLE_KINDS | WRITE_KINDS | {"WITH", "VALUES", "TABLE"}
+# INTO is a reserved word: elsewhere it only follows INSERT or MERGE, or is a label after AS or a dot.
+_INTO = re.compile(rf"(?:(?<![{IDENT_CHAR}])(?P<other>INSERT|MERGE|AS)\s+|(?P<dot>\.)\s*)?"
+                   rf"(?<![{IDENT_CHAR}])INTO(?![{IDENT_CHAR}])", re.IGNORECASE)
 
 
-def is_monitoring(role: RoleSummary) -> bool:
-    heaviest = (role.heaviest_query or "").lower()
-    return any(marker in heaviest for marker in MONITORING_MARKERS)
+def is_normalized(sql: str) -> bool:
+    """Whether pg_stat_statements replaces the statement's literals with $n. It does not do so reliably for utility
+    statements (CREATE ROLE … PASSWORD, COPY, CALL …), so their text is never shown. SELECT … INTO
+    is one of them: it runs as CREATE TABLE AS."""
+    keyword = first_keyword(sql)
+    if keyword in ("SELECT", "WITH") and any(not m["other"] and not m["dot"] for m in _INTO.finditer(mask_sql(sql))):
+        return False
+    return keyword in NORMALIZED_KEYWORDS
 
 
 def other_users(period: list[PeriodStatement], roles: list[RoleSummary], app_roles: list[str],
@@ -110,7 +118,7 @@ def other_users(period: list[PeriodStatement], roles: list[RoleSummary], app_rol
         return []
     out = []
     for role in roles:
-        if role.rolname in app_roles or role.rolname == reader or is_monitoring(role):
+        if role.rolname in app_roles or role.rolname == reader or role.monitoring:
             continue
         stmts = [s for s in period if s.rolname == role.rolname and s.calls > 0]
         role_ms = sum(s.total_exec_time for s in stmts)
@@ -119,7 +127,7 @@ def other_users(period: list[PeriodStatement], roles: list[RoleSummary], app_rol
             continue
         stmts.sort(key=lambda s: s.total_exec_time, reverse=True)
         heaviest = [s for s in stmts if s.total_exec_time >= OTHER_STATEMENT_MIN_ROLE_SHARE * role_ms
-                    and first_keyword(split_comments(s.query)[1]) not in SESSION_KEYWORDS]
+                    and is_normalized(s.query)]
         out.append(OtherUser(role.rolname, share, role_ms / 3_600_000, heaviest[:3],
                              sum(1 for s in stmts if s.mean_ms >= SLOW_STATEMENT_MS)))
     out.sort(key=lambda u: u.share_pct, reverse=True)
@@ -141,7 +149,7 @@ def select_scope(period: list[PeriodStatement], settings: ReviewSettings, app_ro
     in_roles = [s for s in period if s.rolname in roles and s.calls > 0 and s.total_exec_time > 0]
     total = sum(s.total_exec_time for s in in_roles)
     scoped = [s for s in in_roles if s.calls >= settings.min_calls]
-    eligible = [s for s in scoped if not is_utility(s.query)
+    eligible = [s for s in scoped if is_normalized(s.query)
                 and total > 0 and 100 * s.total_exec_time / total >= settings.min_time_share_pct]
     eligible.sort(key=lambda s: s.total_exec_time, reverse=True)
     candidates = [s for s in eligible if (s.rolname, s.queryid) not in inactive]

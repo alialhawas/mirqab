@@ -1,7 +1,11 @@
 import os
 import re
 import shutil
+import signal
+import threading
 import webbrowser
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
@@ -32,6 +36,7 @@ from mirqab.config import (
     load_config,
     mask,
     redact,
+    redact_document,
     save_config,
     to_toml,
 )
@@ -86,6 +91,25 @@ def _fail(message: str, cfg: Config | None = None, code: int = 1) -> None:
     text = redact(message, cfg.secrets()) if cfg else message
     err.print(f"[red]error:[/red] {escape(text)}", soft_wrap=True)
     raise _Failure(code, text)
+
+
+@contextmanager
+def exit_on_sigterm() -> Iterator[None]:
+    """Turn SIGTERM into SystemExit(143), so `finally` blocks drop a trial index before the process ends. Further
+    SIGTERMs are ignored while that happens."""
+    if not hasattr(signal, "SIGTERM") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def stop(signum, frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise SystemExit(143)
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
 
 
 def _load(config: Path | None) -> Config:
@@ -273,6 +297,8 @@ def _inspect_trial(dsn: str, cfg: Config, source: Source) -> trial_mod.TrialChec
 
 
 def _trial_status(cfg: Config, source: Source) -> tuple[str, list[str]]:
+    if refusal := cfg.trial_refusal():
+        return f"[yellow]not run[/yellow]: {escape(redact(refusal, cfg.secrets()))}", []
     if not cfg.trial_configured():
         if cfg.trial.confirmed_not_production:
             return "[yellow]confirmed, but no DSN: set MIRQAB_TRIAL_DSN[/yellow]", []
@@ -337,7 +363,9 @@ def snapshot(config: ConfigOpt = None, state: StateOpt = None) -> None:
 
 @app.command()
 def run(
-    dry_run: Annotated[bool, typer.Option("--dry-run", help="Print the Slack messages; send nothing.")] = False,
+    dry_run: Annotated[bool, typer.Option(
+        "--dry-run", help="Print the Slack messages and post nothing to Slack. A configured LLM is still used; add "
+                          "--no-llm to turn it off.")] = False,
     period_days: Annotated[int | None, typer.Option("--period-days", min=1, help="Review window in days.")] = None,
     output: Annotated[Path | None, typer.Option(
         "--output", help="Report path. Its name, without a .md, .html or .htm extension, names three files side "
@@ -358,8 +386,9 @@ def run(
 ) -> None:
     """Collect statistics, analyse them, write the Markdown and HTML reports and post to Slack."""
     try:
-        _run(dry_run, period_days, output, no_slack, no_llm, trial, json_out, config, state,
-             False if no_hypothetical else None)
+        with exit_on_sigterm():
+            _run(dry_run, period_days, output, no_slack, no_llm, trial, json_out, config, state,
+                 False if no_hypothetical else None)
     except _Failure as exc:
         if json_out:
             typer.echo(export.dumps(export.error_to_dict(exc.message)))
@@ -389,7 +418,7 @@ def _run(dry_run: bool, period_days: int | None, output: Path | None, no_slack: 
     elif trial is None and dry_run and cfg.trial_configured():
         say("Staging trial skipped in a dry run; add --trial to include it.")
         requested, trial_reason = False, DRY_RUN_TRIAL
-    elif trial and not cfg.trial_configured():
+    elif trial and not cfg.trial_configured() and not cfg.trial_refusal():
         err.print("Staging trial skipped: it is not configured. Run `mirqab init` to set it up.")
     if dry_run and cfg.review.measure_findings != MEASURE_OFF:
         say(f"Measured runs on production run in a dry run too: {onboarding.measure_text(cfg.review)}.")
@@ -456,7 +485,7 @@ def attached_text(names: list[str]) -> str:
 
 
 def _emit(review: Review, cfg: Config) -> None:
-    typer.echo(redact(export.dumps(api.review_to_dict(review)), cfg.secrets()))
+    typer.echo(export.dumps(redact_document(api.review_to_dict(review), cfg.secrets())))
 
 
 def _print_dry_run(review: Review, cfg: Config, path: Path, say) -> None:
@@ -505,7 +534,8 @@ def _print_dry_run(review: Review, cfg: Config, path: Path, say) -> None:
             label = "summary" if i == 0 else f"thread reply {i}, detail"
             say(f"----- Slack message {i + 1} of {len(fallback)} ({label}, {len(text)} chars) -----")
             say(text)
-    say(f"----- end of dry run; nothing was sent. Report: {path} -----")
+    llm = f"; the findings were sent to the configured LLM ({cfg.llm_provider})" if review.llm is not None else ""
+    say(f"----- end of dry run; nothing was posted to Slack{llm}. Report: {path} -----")
 
 
 @app.command()
@@ -557,7 +587,8 @@ def compare(
     """Check a rewritten statement: same answer and fewer blocks on staging, production plan and one production run.
     Exit status 0 when improved, 2 when not improved, not equivalent or untested, 1 on error."""
     try:
-        comparison, cfg = _compare(queryid, after, before, production_analyze, config, json_out)
+        with exit_on_sigterm():
+            comparison, cfg = _compare(queryid, after, before, production_analyze, config, json_out)
     except _Failure as exc:
         if json_out:
             typer.echo(export.dumps(export.error_to_dict(exc.message)))
@@ -567,7 +598,7 @@ def compare(
         write_comparison(comparison, output)
     hidden = cfg.secrets()
     if json_out:
-        typer.echo(redact(export.dumps(api.comparison_to_dict(comparison)), hidden))
+        typer.echo(export.dumps(redact_document(api.comparison_to_dict(comparison), hidden)))
     elif output is None:
         typer.echo(redact(api.render_comparison(comparison), hidden))
     else:
@@ -595,6 +626,8 @@ def _compare(queryid: str, after: str, before: Path | None, production_analyze: 
     def progress(text: str) -> None:
         err.print(escape(redact(text, cfg.secrets())), soft_wrap=True)
 
+    if refusal := cfg.trial_refusal():
+        progress(f"Staging trial did not run: {refusal}")
     with _source(cfg) as source:
         try:
             comparison = api.run_compare(cfg, queryid, after_sql, before_sql=before_sql,
@@ -1141,22 +1174,29 @@ def _trial_step(cfg: Config, yes: bool, requested: bool | None) -> str:
         return ""
     if yes:
         if not requested:
-            console.print("Staging trial: " + ("kept as configured." if cfg.trial_configured() else "not configured."))
+            if refusal := cfg.trial_refusal():
+                console.print(escape(redact(f"Staging trial: kept, but it does not run: {refusal}.", cfg.secrets())))
+            else:
+                console.print("Staging trial: " + ("kept as configured." if cfg.trial_configured()
+                                                   else "not configured."))
             return ""
         dsn = os.environ[ENV_SECRETS["trial_dsn"]]
         check = _print_trial_check(dsn, cfg)
         if not check.ok:
             cfg.clear_trial()
             return check.problem
-        cfg.trial_dsn, cfg.trial.confirmed_not_production = dsn, True
+        cfg.confirm_trial(dsn)
         console.print(escape(f"Staging trial on: database {check.database} at {check.host} "
                              "(confirmed by --trial)."))
         return ""
     console.print(escape(TRIAL_EXPLAINER), soft_wrap=True)
     console.print(escape(TRIAL_ROLE_SQL), soft_wrap=True, style="cyan")
-    if not requested and not typer.confirm("Test suggested indexes on a staging database?",
-                                           default=cfg.trial_configured()):
-        if cfg.trial_configured():
+    refusal = cfg.trial_refusal()
+    if refusal:
+        console.print(escape(redact(f"The configured staging trial does not run: {refusal}.", cfg.secrets())))
+    configured = cfg.trial_configured() or bool(refusal)
+    if not requested and not typer.confirm("Test suggested indexes on a staging database?", default=configured):
+        if configured:
             console.print("The staging trial is turned off.")
         cfg.clear_trial()
         return ""
@@ -1177,7 +1217,7 @@ def _trial_step(cfg: Config, yes: bool, requested: bool | None) -> str:
         console.print("The staging trial was not saved.")
         cfg.clear_trial()
         return ""
-    cfg.trial_dsn, cfg.trial.confirmed_not_production = dsn, True
+    cfg.confirm_trial(dsn)
     console.print("Staging trial on.")
     return ""
 
@@ -1262,7 +1302,7 @@ def _roles_table(roles, min_calls: int) -> Table:
 def _print_roles(roles, min_calls: int) -> None:
     console.print(_roles_table(roles, min_calls))
     for r in roles:
-        console.print(f"  {escape(r.rolname)}: {escape(short_query(r.heaviest_query, 70))}")
+        console.print(f"  {escape(r.rolname)}: {escape(short_query(r.heaviest_query, 70) or 'no statement to show')}")
 
 
 def _send_test(cfg: Config) -> None:

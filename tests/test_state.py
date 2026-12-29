@@ -1,6 +1,7 @@
+import json
 from datetime import UTC, datetime, timedelta
 
-from mirqab.models import Snapshot, StatementStat
+from mirqab.models import Snapshot, StatementStat, StoredIndex, StoredReview
 from mirqab.state import SnapshotMeta, StateStore, compute_period, pick_baseline, pick_previous
 
 T0 = datetime(2026, 11, 1, tzinfo=UTC)
@@ -98,3 +99,16 @@ def test_pick_previous_takes_the_latest_reading_old_enough_and_after_the_reset()
     assert pick_previous(metas[3:], now, gap) is None
     assert pick_previous(metas[:2], now, gap, stats_reset=now - timedelta(hours=2)).id == 1
     assert pick_previous(metas[:1], now, gap, stats_reset=now - timedelta(hours=2)) is None
+
+
+def test_index_lists_round_trip_and_ones_stored_before_uniqueness_was_kept_still_load():
+    store = StateStore(":memory:")
+    unique = StoredIndex("public", "orders", "uq", "btree", ["ref"], "", False, ["text_ops"], [], True, True)
+    listed, unlisted = store.save(snap(T0, []), [unique]), store.save(snap(T0, []))
+    assert store.snapshot_indexes(listed) == [unique] and store.snapshot_indexes(unlisted) is None
+    review_id = store.add_review(StoredReview(0, "k", T0, T0 - timedelta(days=14), T0, indexes=[unique]))
+    assert store.load_review(review_id).indexes == [unique]
+    old = {k: v for k, v in vars(unique).items() if k not in ("is_unique", "backs_constraint")}
+    store.conn.execute("UPDATE review_indexes SET indexes = ?", (json.dumps([old]),))
+    (loaded,) = store.load_review(review_id).indexes
+    assert loaded.name == "uq" and (loaded.is_unique, loaded.backs_constraint) == (False, False)

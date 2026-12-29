@@ -9,6 +9,7 @@ from mirqab.analyze.plans import SCAN_TYPES, build_tree, index_conditions, parse
 from mirqab.analyze.sqltext import analyze_sql
 from mirqab.config import Config, ReviewSettings
 from mirqab.models import (
+    Followup,
     InactiveStatement,
     IndexInfo,
     ProductionFacts,
@@ -16,10 +17,12 @@ from mirqab.models import (
     ServerInfo,
     Snapshot,
     StatementStat,
+    StoredIndex,
+    StoredReview,
     TableFact,
 )
 from mirqab.sources.base import Source, SourceError
-from mirqab.state import StateStore, compute_period, pick_baseline, pick_previous, pick_previous_review
+from mirqab.state import SnapshotMeta, StateStore, compute_period, pick_baseline, pick_previous, pick_previous_review
 
 SNAPSHOT_MATCH_S = 60
 
@@ -29,11 +32,17 @@ PSS_HELP = ("pg_stat_statements is not installed in this database. Enable it: ad
 
 
 def take_snapshot(source: Source, info: ServerInfo, store: StateStore,
-                  now: datetime | None = None) -> tuple[Snapshot, int]:
+                  now: datetime | None = None, indexes: list[IndexInfo] | None = None) -> tuple[Snapshot, int]:
+    """The index list is read before the counters, so everything counted after the snapshot ran with those indexes."""
+    if indexes is None:
+        try:
+            indexes = collect.indexes(source, info)
+        except SourceError:
+            indexes = None
     stmts, hidden = collect.statements(source, info)
     snap = Snapshot(taken_at=now or info.now or datetime.now(UTC), stats_reset=info.stats_reset,
                     statements=stmts, source_key=source_key(source, info), server_version=info.version_num)
-    store.save(snap)
+    store.save(snap, None if indexes is None else F.stored_indexes(indexes))
     return snap, hidden
 
 
@@ -54,8 +63,9 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
     if not info.has_pss:
         review.stopped = PSS_HELP
         return review
+    index_list = collect.indexes(source, info)
     try:
-        snap, hidden = take_snapshot(source, info, store, now=review.generated_at)
+        snap, hidden = take_snapshot(source, info, store, now=review.generated_at, indexes=index_list)
     except SourceError as exc:
         if "shared_preload_libraries" in str(exc):
             review.stopped = f"{exc}. {PSS_HELP}"
@@ -112,7 +122,6 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
     review.scope_total_ms = scope.total_ms
 
     table_list = collect.tables(source)
-    index_list = collect.indexes(source, info)
     fk_list = collect.foreign_keys(source)
     tindex = S.TableIndex(table_list)
     index_by_name = {ix.name: ix for ix in index_list}
@@ -216,8 +225,21 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
             if at is not None:
                 statements, since = compute_period(snap, at).statements, at.taken_at
                 review.followup_since = at.taken_at
-        review.followups = F.follow_up(review.previous_review, decisions, statements,
-                                       frozenset(expected), indexes, writes, review.reset_since_previous, since)
+        window_of = _index_window_finder(store, snap, info, candidates,
+                                         {(s.rolname, s.queryid) for s in scope.statements}, scope.inactive)
+
+        def follow(earlier: StoredReview) -> list[Followup]:
+            return F.follow_up(earlier, decisions, statements, frozenset(expected), indexes, writes,
+                               review.reset_since_previous, since, window_of)
+
+        awaiting = store.awaiting(previous.id)
+        origins = {key: origin_id for key, (origin_id, _) in awaiting.items()}
+        carried = []
+        for origin_id in dict.fromkeys(origins.values()):
+            origin = store.load_review(origin_id)
+            origin.findings = [f for f in origin.findings if origins.get((f.rolname, f.queryid)) == origin_id]
+            carried += follow(origin)
+        review.followups = F.with_carried(follow(review.previous_review), carried)
         ranks = {(f.statement.rolname, f.statement.queryid): f.rank for f in review.findings}
         for fu in review.followups:
             fu.current_rank = ranks.get((fu.rolname, fu.queryid))
@@ -226,7 +248,40 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
             f.new = (f.statement.rolname, f.statement.queryid) not in earlier
     if remember:
         review.stored_id = store.save_review(snap.source_key, review, writes, indexes)
+        if previous is not None:
+            carried_over = {key: awaiting[key] for fu in review.followups
+                            if fu.previous_review_at != previous.generated_at
+                            and (key := (fu.rolname, fu.queryid)) in awaiting}
+            idle = F.awaiting_verdict(review.followups, {key: n for key, (_, n) in carried_over.items()})
+            store.save_awaiting(review.stored_id, {key: (carried_over.get(key, (previous.id, 0))[0], n)
+                                                   for key, n in idle.items()})
     return review
+
+
+def _index_window_finder(store: StateStore, snap: Snapshot, info: ServerInfo, candidates: list[SnapshotMeta],
+                         reviewed: set[tuple[str, str]], inactive: frozenset[tuple[str, str]]) -> F.IndexWindowFinder:
+    """Finds the longest period up to `snap` in which every stored snapshot lists an index equivalent to a candidate.
+    A period cannot reach back past a statistics reset; when the index was there before the reset, it starts at it."""
+    lists: dict[int, list[StoredIndex] | None] = {}
+
+    def find(candidate) -> F.IndexWindow | None:
+        first, at_reset = None, False
+        for meta in reversed(candidates):
+            if meta.id not in lists:
+                lists[meta.id] = store.snapshot_indexes(meta.id)
+            if F.equivalent_index(lists[meta.id] or [], candidate) is None:
+                break
+            if snap.stats_reset and meta.taken_at < snap.stats_reset:
+                at_reset = info.stats_reset_source == "pg_stat_statements_info.stats_reset"
+                break
+            first = meta
+        if first is None and not at_reset:
+            return None
+        period = compute_period(snap, None if at_reset else store.load(first.id))
+        writes = F.write_statements([s for s in period.statements if (s.rolname, s.queryid) in reviewed], inactive)
+        return F.IndexWindow(period.start, period.statements, writes)
+
+    return find
 
 
 def _snapshot_at(store: StateStore, candidates: list, at: datetime, stats_reset: datetime | None) -> Snapshot | None:

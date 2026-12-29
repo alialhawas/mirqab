@@ -208,6 +208,7 @@ See [Staging trial](staging-trial.md) for what the trial does and the role it ne
 |---|---|---|
 | `dsn` | empty | stored only if you chose to store secrets; `MIRQAB_TRIAL_DSN` wins |
 | `confirmed_not_production` | false | set by `init` after you confirm; without it no trial runs |
+| `confirmed_target` | empty | set by `init`: the `host:port/dbname` you confirmed, without role or password (with a service, `service=<name>/dbname`). A trial runs only when the connection string in use points there. Without it (a config from an earlier version), only the `dsn` stored in this file is accepted, not a different `MIRQAB_TRIAL_DSN`; run `mirqab init --trial` to confirm that one |
 | `runs` | 3 | measured runs per statement, after one warm-up; the median is reported |
 | `statement_timeout_ms` | 30000 | limit for each read on the trial database |
 | `build_timeout_s` | 600 | limit for building (and dropping) one trial index |

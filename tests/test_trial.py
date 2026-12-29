@@ -1,12 +1,14 @@
 import json
+import os
 import re
+import signal
 
 import psycopg
 import pytest
 from fakes import TRIAL_STATS, TRIAL_TABLES, FakeTrialDatabase, demo_source, existing_index_row, instance_row
 from typer.testing import CliRunner
 
-from mirqab import cli, fmt, llm
+from mirqab import cli, export, fmt, llm
 from mirqab import trial as T
 from mirqab.analyze.params import param_uses
 from mirqab.analyze.plans import candidate_index_sql
@@ -83,8 +85,9 @@ def test_trial_config_round_trip_env_secret_and_redaction(tmp_path):
     text = path.read_text()
     assert "[trial]" in text and "confirmed_not_production = true" in text and "runs = 5" in text
     assert load_config(path, env={}) == cfg
-    env_dsn = "postgresql://other:envSECRET123@stage2/app"
-    loaded = load_config(path, env={"MIRQAB_TRIAL_DSN": env_dsn})
+    env_dsn = "postgresql://other:envSECRET123@staging.internal/staging"
+    cfg.trial.confirmed_target = "staging.internal:5432/staging"
+    loaded = load_config(save_config(cfg, path), env={"MIRQAB_TRIAL_DSN": env_dsn})
     assert loaded.trial_dsn == env_dsn and loaded.trial_configured()
     assert env_dsn in loaded.secrets() and "envSECRET123" in loaded.secrets()
     assert "stagingSECRET99" not in cli.to_toml(cfg, include_secrets=False)
@@ -135,7 +138,76 @@ def test_reviewed_source_error_refuses_the_trial():
     assert T.compare_instances(source, FakeTrialDatabase()).problem.startswith("could not compare it")
 
 
+SYSTEM = "7300000000000000001"
+
+
+def cluster(system: str | None = SYSTEM, timeline: int | None = 3, lsn: str | None = "16/B374D848") -> dict:
+    return {"system_identifier": system, "timeline": timeline, "lsn": lsn}
+
+
+@pytest.mark.parametrize("standby, trial, allowed", [
+    pytest.param(cluster(), cluster(system="7300000000000000002"), True, id="another cluster"),
+    pytest.param(cluster(), cluster(system="7300000000000000002", timeline=None, lsn=None), True,
+                 id="another cluster, nothing else known"),
+    pytest.param(cluster(), cluster(timeline=4, lsn="16/A0000000"), True,
+                 id="a promoted copy the standby has replayed past"),
+    pytest.param(cluster(), cluster(timeline=4), False, id="newer timeline, at the same position"),
+    pytest.param(cluster(), cluster(timeline=4, lsn="17/0"), False,
+                 id="newer timeline and ahead: its primary after a failover"),
+    pytest.param(cluster(), cluster(timeline=4, lsn=None), False, id="newer timeline, position unknown"),
+    pytest.param(cluster(timeline=10), cluster(timeline=9, lsn="17/0"), True, id="older timeline than the standby"),
+    pytest.param(cluster(), cluster(lsn="16/B374D847"), True, id="one byte behind the standby"),
+    pytest.param(cluster(lsn="100/0"), cluster(lsn="FF/FFFFFFFF"), True, id="behind, where text order is not"),
+    pytest.param(cluster(), cluster(), False, id="at the same position"),
+    pytest.param(cluster(), cluster(lsn="16/C0000000"), False, id="ahead: its primary"),
+    pytest.param(cluster(lsn="FF/0"), cluster(lsn="100/0"), False, id="ahead, where text order is not"),
+    pytest.param(cluster(system=None), cluster(), False, id="reviewed identifier unknown"),
+    pytest.param(cluster(), cluster(system=None), False, id="trial identifier unknown"),
+    pytest.param(cluster(timeline=None), cluster(lsn="1/0"), False, id="timeline unknown"),
+    pytest.param(cluster(lsn=None), cluster(), False, id="replay position unknown"),
+    pytest.param(cluster(), cluster(lsn="garbage"), False, id="unreadable position"),
+    pytest.param(cli.SourceError("permission denied"), cluster(), False, id="reviewed side refuses the query"),
+    pytest.param(cluster(), T.TrialError("permission denied"), False, id="trial side refuses the query"),
+])
+def test_a_reviewed_standby_needs_proof_that_the_trial_is_not_its_primary(fake_trial, standby, trial, allowed):
+    made, options = fake_trial
+    order = []
+    source = demo_source()
+
+    def rows(side, value):
+        def answer():
+            order.append(side)
+            if isinstance(value, Exception):
+                raise value
+            return [value]
+        return answer
+
+    source.responses["instance"] = [instance_row(in_recovery=True)]
+    source.responses["standby_position"] = rows("reviewed", standby)
+    options["responses"] = {"trial_position": rows("trial", trial)}
+    review = review_with(finding())
+    summary = T.run_trials(review, trial_cfg(), source)
+    assert order in (["reviewed", "trial"], ["reviewed"])
+    if allowed:
+        assert summary.reason == "" and summary.tested == 1 and len(made[0].created) == 1
+    else:
+        assert made[0].created == [] and summary.tested == 0
+        assert "primary" in summary.reason and review.findings[0].trial.reason == summary.reason
+
+
+def test_a_reviewed_primary_is_not_asked_for_its_position():
+    source, db = demo_source(), FakeTrialDatabase()
+    assert T.compare_instances(source, db).problem == ""
+    assert not any("position" in q for q in source.queries + db.statements)
+
+
 # --- what the trial connection accepts -------------------------------------------------------------------
+
+
+def test_the_trial_session_reads_string_literals_as_the_statement_guard_does():
+    db = FakeTrialDatabase()
+    db._prepare()
+    assert "SET standard_conforming_strings = on" in db.statements
 
 
 def test_candidate_is_accepted_and_renamed():
@@ -604,7 +676,8 @@ def test_llm_evidence_has_only_status_and_numbers():
 def run_env(tmp_path, monkeypatch, fake_trial):
     config = tmp_path / "config.toml"
     save_config(Config(source_type="postgres", slack_method="bot", slack_channel="C0123", slack_style="full",
-                       trial=TrialSettings(confirmed_not_production=True)), config)
+                       trial=TrialSettings(confirmed_not_production=True,
+                                           confirmed_target="staging.internal:5432/staging")), config)
     monkeypatch.setenv("MIRQAB_POSTGRES_DSN", "postgresql://reader:hunter2hunter2@db.internal:5432/shop")
     monkeypatch.setenv("MIRQAB_SLACK_TOKEN", "xoxb-9999-8888-TOPSECRETTOKEN")
     monkeypatch.setenv("MIRQAB_TRIAL_DSN", TRIAL_DSN)
@@ -1176,3 +1249,174 @@ def test_derived_filters_reuse_statistics_only_for_direct_projected_columns(rela
     assert samples(statement).values == {1: "CAST('4711' AS bigint)"}
     computed = statement.replace("o.customer_id", "o.customer_id + 1 AS customer_id")
     assert samples(computed).missing == [1]
+
+
+# --- the confirmation belongs to one database -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("confirmed_target", ["staging.internal:5432/staging", ""])
+def test_an_environment_dsn_that_was_not_confirmed_is_refused_and_explained(run_env, monkeypatch, confirmed_target):
+    tmp, config, made = run_env
+    save_config(Config(source_type="postgres", trial_dsn=TRIAL_DSN,
+                       trial=TrialSettings(confirmed_not_production=True, confirmed_target=confirmed_target)), config)
+    monkeypatch.setenv("MIRQAB_TRIAL_DSN", "postgresql://mirqab_trial:prodSECRET77@prod.internal:5432/shop")
+    result = CliRunner().invoke(cli.app, run_args(tmp, config, "--no-slack", "--json"))
+    assert result.exit_code == 0, result.output
+    assert made == []
+    doc = json.loads(result.stdout)
+    outputs = [doc["trial"]["reason"], flat(result.stderr), (tmp / "r.md").read_text()]
+    assert all(f["trial"]["status"] == "untested" for f in doc["findings"] if f["candidate_index"])
+    for command in ("check", "status"):
+        shown = CliRunner(env={"COLUMNS": "400"}).invoke(cli.app, [command, "--config", str(config), "--state",
+                                                                   str(tmp / "s.db")])
+        outputs.append(flat(shown.output))
+    for text in outputs:
+        assert "prod.internal:5432/shop" in text and "mirqab init --trial" in text
+        assert "prodSECRET77" not in text
+    assert made == []
+    result = CliRunner().invoke(cli.app, run_args(tmp, config, "--no-slack", "--no-trial"))
+    assert result.exit_code == 0 and "prod.internal" not in result.output
+
+
+def test_init_confirms_the_database_it_checked(init_env, monkeypatch):
+    path, _, _ = init_env
+    answers = BASE_ANSWERS + ["y", TRIAL_DSN, "y", "14", "n"]
+    result = CliRunner().invoke(cli.app, ["init", "--config", str(path)], input="\n".join(answers) + "\n")
+    assert result.exit_code == 0, result.output
+    assert load_config(path, env={}).trial_dsn == ""
+    assert load_config(path, env={"MIRQAB_TRIAL_DSN": TRIAL_DSN}).trial_configured()
+    assert not load_config(path, env={"MIRQAB_TRIAL_DSN": TRIAL_DSN.replace("staging.", "prod.")}).trial_configured()
+
+
+# --- a clean-up that fails ------------------------------------------------------------------------------------
+
+
+class StuckTrial(FakeTrialDatabase):
+    """DROP fails `failures` times, as when an old transaction outlasts the timeout."""
+
+    failures = 1000
+
+    def _execute(self, text):
+        if text.startswith("DROP ") and self.failures:
+            self.failures -= 1
+            self.statements.append(text)
+            raise T.TrialTimeout("canceling statement due to statement timeout", "QueryCanceled")
+        return super()._execute(text)
+
+
+def stuck(monkeypatch, failures: int = 1000, **options) -> StuckTrial:
+    db = StuckTrial(**options)
+    db.failures = failures
+    monkeypatch.setattr(T, "open_trial", lambda dsn, settings: db)
+    return db
+
+
+@pytest.mark.parametrize("fail", [None, "create"])
+def test_an_index_that_cannot_be_dropped_is_reported_and_stops_the_session(monkeypatch, fail):
+    db = stuck(monkeypatch, fail={fail: T.TrialTimeout("canceling statement")} if fail else None)
+    review = review_with(finding(), finding(rank=2), finding(PRESENCE, PRESENCE_INDEX, rank=3,
+                                                             table="CheckoutSessions"))
+    summary = T.run_trials(review, trial_cfg(), demo_source())
+    [name] = db.existing
+    assert len(db.created) == 1 and db.closed
+    statement = f'DROP INDEX CONCURRENTLY IF EXISTS "public"."{name}";'
+    [warning] = summary.warnings
+    assert name in warning and statement in warning
+    for f in review.findings[1:]:
+        assert f.trial.status == TRIAL_UNTESTED and name in f.trial.reason
+    assert statement in render_markdown(review) and statement in render_report_details(review)
+    assert statement in export.review_to_dict(review)["trial"]["warnings"][0]
+
+
+def test_a_drop_that_works_the_second_time_leaves_no_warning_but_ends_the_session(monkeypatch):
+    db = stuck(monkeypatch, failures=1)
+    review = review_with(finding(), finding(rank=2))
+    summary = T.run_trials(review, trial_cfg(), demo_source())
+    assert db.existing == set() and len(db.created) == 1 and summary.warnings == []
+    assert review.findings[1].trial.status == TRIAL_UNTESTED and "not tested" in review.findings[1].trial.reason
+
+
+def test_a_leftover_that_cannot_be_dropped_is_named_and_nothing_is_built(monkeypatch):
+    db = stuck(monkeypatch, leftovers=["mirqab_trial_deadbeef"])
+    summary = T.run_trials(review_with(finding()), trial_cfg(), demo_source())
+    assert db.created == [] and db.existing == {"mirqab_trial_deadbeef"}
+    assert any('"public"."mirqab_trial_deadbeef";' in w for w in summary.warnings)
+
+
+def test_statistics_that_cannot_be_dropped_are_reported_and_stop_the_session(monkeypatch):
+    from fakes import statistics_plan
+
+    from mirqab.analyze.plans import candidate_statistics_sql
+    from mirqab.models import StatisticsCandidate
+
+    db = stuck(monkeypatch, statistics_plans=(statistics_plan("Index Scan", 1, 9_000, 5_200, 210.0),
+                                              statistics_plan("Seq Scan", 8_500, 9_000, 1_100, 40.0)))
+    first, second = finding(candidate=None), finding(rank=2)
+    first.statistics = StatisticsCandidate("public", "orders", ["customer_id", "status"],
+                                           candidate_statistics_sql("public", "orders", ["customer_id", "status"]), 1.0)
+    summary = T.run_trials(review_with(first, second), trial_cfg(), demo_source())
+    [(schema, name)] = db.statistics
+    assert db.created == [] and second.trial.status == TRIAL_UNTESTED and name in second.trial.reason
+    [warning] = summary.warnings
+    assert f'DROP STATISTICS IF EXISTS "{schema}"."{name}";' in warning
+
+
+# --- termination ----------------------------------------------------------------------------------------------
+
+
+class TerminatedTrial(FakeTrialDatabase):
+    """Sends this process SIGTERM when the first statement that starts with `at` arrives, once an index exists."""
+
+    at = ""
+
+    def _execute(self, text):
+        self._terminate(text)
+        return super()._execute(text)
+
+    def _execute_read_only(self, text, timeout_ms):
+        self._terminate(text)
+        return super()._execute_read_only(text, timeout_ms)
+
+    def _terminate(self, text):
+        if self.at and self.existing and text.startswith(self.at):
+            self.at = ""
+            os.kill(os.getpid(), signal.SIGTERM)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs POSIX signals")
+@pytest.mark.parametrize("at", ["EXPLAIN (ANALYZE", "DROP INDEX"])
+def test_sigterm_during_a_trial_drops_the_index(run_env, monkeypatch, at):
+    tmp, config, _ = run_env
+    db = TerminatedTrial()
+    db.at = at
+    monkeypatch.setattr(T, "open_trial", lambda dsn, settings: db)
+    before = signal.getsignal(signal.SIGTERM)
+    result = CliRunner().invoke(cli.app, run_args(tmp, config, "--no-slack"))
+    assert result.exit_code == 143
+    assert len(db.created) == 1 and len(db.dropped) == 1 and db.existing == set() and db.closed
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs POSIX signals")
+def test_sigterm_while_the_connection_closes_still_drops_the_index():
+    db = TerminatedTrial()
+    db.create_trial_index(ORDERS_INDEX)
+    db.at = "DROP INDEX"
+    with pytest.raises(SystemExit) as stopped, cli.exit_on_sigterm():
+        db.close()
+    assert stopped.value.code == 143 and db.existing == set()
+
+
+def test_exit_on_sigterm_does_nothing_outside_the_main_thread():
+    import threading
+
+    before, ran = signal.getsignal(signal.SIGTERM), []
+
+    def work():
+        with cli.exit_on_sigterm():
+            ran.append(signal.getsignal(signal.SIGTERM))
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    thread.join()
+    assert ran == [before]

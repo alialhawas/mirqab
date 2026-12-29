@@ -14,6 +14,9 @@ Exit codes do not change. When the run fails before a review exists (configurati
 stdout carries `{"schema": 1, "error": "<message>"}` and the exit code is not 0. When the review exists but the Slack
 post fails, stdout carries the full review with `slack.error` set, and the exit code is 1.
 
+Configured secrets are masked as `****` inside text values. Keys, timestamps, `mirqab_version` and values from a fixed
+set (such as `status` and `rule`) are never masked, so the document always follows its schema.
+
 The document never holds secrets, the sample values used on the trial database, or those of a measured run on
 production. Numbers are JSON numbers (percentages as 0–100, `disk_share` as 0–1, times in milliseconds), timestamps
 are ISO 8601 UTC (`2026-11-22T06:00:00Z`), and absent values are `null`. The schema is

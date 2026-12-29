@@ -10,9 +10,6 @@ from mirqab.sqllex import mask_sql, split_comments
 
 WRITE_KINDS = {"INSERT", "UPDATE", "DELETE", "MERGE"}
 PLANNABLE_KINDS = {"SELECT", "INSERT", "UPDATE", "DELETE"}
-UTILITY_KEYWORDS = {"BEGIN", "COMMIT", "ROLLBACK", "START", "END", "SET", "RESET", "SHOW", "SAVEPOINT",
-                    "RELEASE", "DISCARD", "DEALLOCATE", "PREPARE", "EXECUTE", "LISTEN", "UNLISTEN",
-                    "NOTIFY", "FETCH", "CLOSE", "DECLARE", "VACUUM", "ANALYZE", "COPY", "LOCK"}
 
 _IDENT = r'(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z_0-9$]*)'
 _TABLE_REF = re.compile(rf"\b(FROM|JOIN|UPDATE|INTO)\s+(?:ONLY\s+)?({_IDENT}(?:\s*\.\s*{_IDENT})?)", re.I)
@@ -30,7 +27,7 @@ class SqlInfo:
 
 
 def first_keyword(sql: str) -> str:
-    masked = mask_sql(sql).lstrip(" \n\t(")
+    masked = mask_sql(sql).lstrip(" \r\n\t(")
     m = re.match(r"[A-Za-z]+", masked)
     return m.group(0).upper() if m else ""
 
@@ -123,11 +120,6 @@ def _regex_info(body: str, keyword: str) -> SqlInfo:
     else:
         kind = keyword if keyword in PLANNABLE_KINDS | {"MERGE"} else "OTHER"
     return SqlInfo(kind, tables, target, parsed=False)
-
-
-def is_utility(sql: str) -> bool:
-    _, body, _ = split_comments(sql)
-    return first_keyword(body) in UTILITY_KEYWORDS
 
 
 _SQLCOMMENTER = re.compile(r"(\w+)\s*=\s*'((?:[^'\\]|\\.)*)'")

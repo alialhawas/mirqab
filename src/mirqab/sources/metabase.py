@@ -3,9 +3,9 @@ import re
 import httpx
 
 from mirqab.sources.base import Source, SourceError
-from mirqab.sqllex import mask_sql
+from mirqab.sqllex import IDENT_CHAR, mask_sql
 
-_BIND_MARKER = re.compile(r"(?<![\w$])\$\d")
+_BIND_MARKER = re.compile(rf"(?<![{IDENT_CHAR}])\$\d")
 
 METABASE_MAX_ROWS = 2000
 

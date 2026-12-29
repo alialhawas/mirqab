@@ -1,3 +1,4 @@
+import copy
 import json
 
 import httpx
@@ -6,8 +7,9 @@ import pytest
 from fakes import demo_source
 
 from mirqab import llm
+from mirqab.analyze.sqltext import extract_caller
 from mirqab.config import Config
-from mirqab.models import Explanation, LlmExplanations
+from mirqab.models import Explanation, Followup, LlmExplanations, StatementRef
 from mirqab.pipeline import build_review
 from mirqab.report_markdown import render_markdown
 from mirqab.report_slack import SLACK_LIMIT, render_slack
@@ -58,6 +60,61 @@ def test_evidence_has_the_facts_the_report_shows(review):
     assert "IX_CheckoutSessions_ConnectionId (ConnectionId)" in table["existing_indexes"]
     assert first["candidate_consequences"]["other_statements_writing_the_table"]
     assert data["index_hygiene"]["unused_indexes"] == len(review.hygiene.unused)
+
+
+COMMENTED = {
+    "leading": "/* user_email='jane@corp.com',session='abc' */ SELECT a FROM t WHERE b = $1",
+    "leading line": "-- jane@corp.com\nSELECT a FROM t WHERE b = $1",
+    "trailing": "SELECT a FROM t WHERE b = $1 /* user_email='jane@corp.com' */",
+    "trailing line": "SELECT a FROM t WHERE b = $1 -- jane@corp.com",
+    "inline": "SELECT a /* jane@corp.com */ FROM t -- jane@corp.com\nWHERE b = $1",
+    "nested": "SELECT a /* x /* y */ jane@corp.com */ FROM t WHERE b = $1",
+}
+
+
+def with_statement(review, query):
+    changed = copy.deepcopy(review)
+    f = changed.findings[0]
+    f.statement.query, f.caller, f.kind, f.tables = query, extract_caller(query), "SELECT", ["t"]
+    return changed
+
+
+@pytest.mark.parametrize("query", COMMENTED.values(), ids=COMMENTED)
+def test_comments_of_a_statement_are_not_sent(review, query):
+    changed = with_statement(review, query)
+    assert "jane@corp.com" not in llm.user_message(changed)
+    assert "jane@corp.com" not in llm.answer_system(changed)
+    first = llm.evidence(changed)["findings"][0]
+    assert first["statement"] == "SELECT a FROM t WHERE b = $1"
+    assert first["label"] == "SELECT on t"
+
+
+def test_comment_markers_inside_literals_are_kept(review):
+    query = """SELECT '--a', '/* b */', E'it\\'s -- c', "d--e", $$ /* f */ $$ FROM t"""
+    assert llm.evidence(with_statement(review, query))["findings"][0]["statement"] == query
+
+
+@pytest.mark.parametrize("label, sent", [
+    ("jane@corp.com", False),
+    ("user_email=jane@corp.com session=abc", False),
+    ("route=/orders jane@corp.com", False),
+    ("SELECT on orders; jane@corp.com", False),
+    ("route=/api/orders controller=orders action=index", True),
+    ("SELECT on orders, public.order_items", True),
+])
+def test_labels_of_other_statements_carry_no_comment_text(review, label, sent):
+    changed = copy.deepcopy(review)
+    changed.findings[0].consequences.readers = [StatementRef(label, "SELECT", 10.0, 1.0)]
+    changed.followups = [Followup(label=label, queryid="1", rolname="app", previous_rank=1,
+                                  previous_review_at=changed.generated_at, status="open", tables=["orders"])]
+    data = llm.evidence(changed)
+    labels = [data["findings"][0]["candidate_consequences"]["other_statements_reading_the_table"][0]["statement"],
+              data["since_last_review"][0]["statement"]]
+    if sent:
+        assert labels == [label, label]
+    else:
+        assert "jane@corp.com" not in json.dumps(data)
+        assert all(labels)
 
 
 def test_anthropic_request_is_exactly_as_documented(review):

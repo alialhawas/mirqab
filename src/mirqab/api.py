@@ -116,11 +116,12 @@ def _run_trials(review: Review, cfg: Config, source: Source, requested: bool | N
         if cfg.trial_configured():
             review.trial = TrialSummary(host=trial_mod.describe_host(cfg.trial_dsn), reason="turned off")
         return
-    if not cfg.trial_configured():
+    if not cfg.trial_configured() and not cfg.trial_refusal():
         if requested:
             review.trial = TrialSummary(reason="not configured")
         return
-    say(TRIAL_TESTING)
+    if cfg.trial_configured():
+        say(TRIAL_TESTING)
     summary = trial_mod.run_trials(review, cfg, source)
     if summary.reason:
         say(redact(f"Staging trial did not run: {summary.reason}", cfg.secrets()))

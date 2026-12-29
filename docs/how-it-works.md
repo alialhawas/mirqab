@@ -4,7 +4,7 @@
 
 `pg_stat_statements` counters only ever grow until someone resets them, so a review needs two
 points in time. Each `mirqab run` (including a dry run) and `mirqab snapshot` saves the counters and
-statement text from `pg_stat_statements` in SQLite (`~/.local/state/mirqab/state.db`).
+statement text from `pg_stat_statements`, and the list of valid indexes, in SQLite (`~/.local/state/mirqab/state.db`).
 A review compares the newest snapshot with the stored
 one closest to `period_days` ago (anything from half to twice the period is accepted).
 
@@ -437,7 +437,8 @@ Each review also reports what happened in production to the findings of the prev
   calls per day, and mean time, blocks and rows per call;
 - the reviewed statements that write to a table: role, `queryid`, target table, calls, total time and days;
 - the reviewed database's valid indexes: schema, table, name, access method, key columns, operator classes, whether
-  it has expressions, and its partial-index condition in normalised form.
+  it has expressions, whether it is unique or backs a constraint, and its partial-index condition in normalised form;
+- the previous findings whose new index this review could not judge yet, so that the next review can.
 
 After the trial step, Mirqab also saves available [index comparisons](setup.md#index-comparisons-in-slack)
 for later PR announcements.
@@ -458,6 +459,17 @@ a minute, and counting from the same `pg_stat_statements` reset) to the newest o
 that review. The report says so: "that review's period (A to B), then since that review (C to D)". Without such a
 snapshot, the numbers after are this whole period, and the report says it includes the previous review's end: "then
 this period (C to D), which includes it". The JSON gives the start as `after_since`.
+
+**The window for a new index.** For an `applied` index, the numbers after must come only from calls made with the index.
+Every snapshot stores the index list, so Mirqab starts the window at the first snapshot that has the index (or at the
+statistics reset, when a snapshot from before the reset already has it) and adds a note with that time. The write cost
+uses the same window. Daily snapshots therefore let an index be judged a few days after it is created. When no earlier
+snapshot has the index, the numbers since the previous review are still shown, with a note that they include calls from
+before the index existed, and the result is `too_early`.
+
+An index that could not be judged on its own window (no such snapshot, too few days or too few calls) is carried over:
+the next review compares it again with the numbers from before the index, and so on until it is judged, the index is
+gone or the statement has not run in 6 reviews in a row. A carried follow-up has a note naming the review it comes from.
 
 **Decisions.** `mirqab decide` records what was decided about a finding of the configured database, and the record
 applies to every later review until it is cleared. A rank refers to the latest stored review of the database in the
@@ -519,7 +531,7 @@ at least 25% and by at least 1 ms.
 
 | Result | When |
 |---|---|
-| `too_early` | the window after has less than 3 days of data for the statement (since the previous review, or since the statistics were reset a day ago). The numbers are shown, but not judged |
+| `too_early` | the window after has less than 3 days of data for the statement (since the previous review, since a new index appeared, or since the statistics were reset a day ago), or fewer than 30 calls of it, or includes calls from before the new index existed. The numbers are shown, but not judged |
 | `mixed` | one metric is worse and the other falls by at least 25% |
 | `worse` | at least one metric is worse and the other does not fall by 25% |
 | `improved` | blocks per call or mean time falls by at least 50%, and neither rises by 25% or more |
@@ -531,6 +543,8 @@ Each result sentence names the metric that decided it first, with the change in 
 - `mixed: time per call fell 44 → 19 ms (−57%) but blocks per call rose 6,254 → 8,201 (+31%)`
 - `too early to judge: 22 hours of data since the statistics were reset on 2026-11-24 22:43 UTC; …`
 - `too early to judge: 2.7 days of data since the previous review, less than the 3 days needed; …`
+- `too early to judge: 7 days of data since the previous review, fewer than the 30 calls needed; …`
+- `too early to judge: the numbers after include calls from before the index existed; …`
 - `no clear change: blocks per call 5,000 → 2,900 (−42%); time per call 80 → 60 ms (−25%); improved needs a fall of at least 50%`
 
 **Title.** Each follow-up's title is its status. An `open` one that still runs but is not among this review's
@@ -559,8 +573,10 @@ rise in the writes' time per day above. The report shows both and the difference
 
 **Revert.** Mirqab suggests a revert for an `applied` index when the result is `worse`, or when the writes are slower
 and the write time added per day is greater than the read time saved per day. A `mixed` result alone never suggests a
-revert, and a `too_early` one never does. Writes that are slower but cost less
-than the reads saved are reported with the net figure and no revert. When a revert is suggested, the report prints:
+revert, and a `too_early` one never does. Neither does an index that may have existed at the previous review (stored
+without an index list). An index that is unique or
+backs a constraint is never suggested for a drop, because that would remove an integrity check; a note says so. Writes
+that are slower but cost less than the reads saved are reported with the net figure and no revert. When a revert is suggested, the report prints:
 
 ```sql
 DROP INDEX CONCURRENTLY IF EXISTS "public"."orders_customer_id_idx";

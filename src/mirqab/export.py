@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from mirqab import __version__
-from mirqab.config import redact
+from mirqab.config import redact_document
 from mirqab.models import (
     CONFIDENCE_NORMAL,
     Attempt,
@@ -672,8 +672,8 @@ EMBEDDED = re.compile(r'<script type="application/json" id="' + REVIEW_ELEMENT_I
 def embedded_review(review: Review, secrets: list[str] | None = None) -> str:
     """The review document as an inert data element for the full HTML report. Every `<` is written as \\u003c, so
     no text in the review can close the element."""
-    text = redact(json.dumps(review_to_dict(review), ensure_ascii=False, allow_nan=False, separators=(",", ":")),
-                  list(secrets or []))
+    text = json.dumps(redact_document(review_to_dict(review), list(secrets or [])), ensure_ascii=False,
+                      allow_nan=False, separators=(",", ":"))
     return (f'<script type="application/json" id="{REVIEW_ELEMENT_ID}">' + text.replace("<", "\\u003c")
             + "</script>")
 

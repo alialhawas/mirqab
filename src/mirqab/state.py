@@ -44,6 +44,10 @@ CREATE TABLE IF NOT EXISTS snapshot_statements (
     query TEXT,
     PRIMARY KEY (snapshot_id, rolname, queryid)
 );
+CREATE TABLE IF NOT EXISTS snapshot_indexes (
+    snapshot_id INTEGER PRIMARY KEY REFERENCES snapshots (id) ON DELETE CASCADE,
+    indexes TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS reviews (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     source_key TEXT NOT NULL,
@@ -81,6 +85,14 @@ CREATE TABLE IF NOT EXISTS review_writes (
 CREATE TABLE IF NOT EXISTS review_indexes (
     review_id INTEGER PRIMARY KEY REFERENCES reviews (id) ON DELETE CASCADE,
     indexes TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS review_awaiting (
+    review_id INTEGER NOT NULL REFERENCES reviews (id) ON DELETE CASCADE,
+    rolname TEXT NOT NULL,
+    queryid TEXT NOT NULL,
+    origin_id INTEGER NOT NULL REFERENCES reviews (id) ON DELETE CASCADE,
+    idle_reviews INTEGER NOT NULL,
+    PRIMARY KEY (review_id, rolname, queryid)
 );
 CREATE TABLE IF NOT EXISTS decisions (
     source_key TEXT NOT NULL,
@@ -136,6 +148,14 @@ def _dt(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value) if value else None
 
 
+def _dump_indexes(indexes: list[StoredIndex]) -> str:
+    return json.dumps([vars(ix) for ix in indexes])
+
+
+def _load_indexes(row: tuple | None) -> list[StoredIndex] | None:
+    return None if row is None else [StoredIndex(**ix) for ix in json.loads(row[0])]
+
+
 class StateStore:
     def __init__(self, path: Path | str):
         if str(path) != ":memory:":
@@ -147,7 +167,7 @@ class StateStore:
     def close(self) -> None:
         self.conn.close()
 
-    def save(self, snapshot: Snapshot) -> int:
+    def save(self, snapshot: Snapshot, indexes: list[StoredIndex] | None = None) -> int:
         with self.conn:
             cur = self.conn.execute(
                 "INSERT INTO snapshots (source_key, taken_at, stats_reset, server_version) VALUES (?, ?, ?, ?)",
@@ -160,6 +180,9 @@ class StateStore:
                 [(snapshot.id, s.rolname, s.queryid, s.calls, s.total_exec_time, s.rows, s.shared_blks_hit,
                   s.shared_blks_read, s.read_time, _iso(s.stats_since), s.query) for s in snapshot.statements],
             )
+            if indexes is not None:
+                self.conn.execute("INSERT INTO snapshot_indexes VALUES (?, ?)",
+                                  (snapshot.id, _dump_indexes(indexes)))
         return snapshot.id
 
     def list(self, source_key: str) -> list[SnapshotMeta]:
@@ -168,6 +191,11 @@ class StateStore:
             (source_key,),
         ).fetchall()
         return [SnapshotMeta(r[0], _dt(r[1]), _dt(r[2])) for r in rows]
+
+    def snapshot_indexes(self, snapshot_id: int) -> list[StoredIndex] | None:
+        """The valid indexes when the snapshot was taken; None for a snapshot stored without its index list."""
+        return _load_indexes(self.conn.execute("SELECT indexes FROM snapshot_indexes WHERE snapshot_id = ?",
+                                               (snapshot_id,)).fetchone())
 
     def source_keys(self) -> list[str]:
         rows = self.conn.execute(
@@ -217,7 +245,7 @@ class StateStore:
             )
             if review.indexes is not None:
                 self.conn.execute("INSERT INTO review_indexes VALUES (?, ?)",
-                                  (review.id, json.dumps([vars(ix) for ix in review.indexes])))
+                                  (review.id, _dump_indexes(review.indexes)))
         return review.id
 
     def reviews(self, source_key: str | None = None) -> list[StoredReview]:
@@ -246,12 +274,24 @@ class StateStore:
         ).fetchall()
         review.writes = [StoredWrite(*r) for r in rows]
         row = self.conn.execute("SELECT indexes FROM review_indexes WHERE review_id = ?", (review_id,)).fetchone()
-        review.indexes = None if row is None else [StoredIndex(**ix) for ix in json.loads(row[0])]
+        review.indexes = _load_indexes(row)
         return review
 
     def latest_review(self, source_key: str | None = None) -> StoredReview | None:
         stored = self.reviews(source_key)
         return self.load_review(stored[-1].id) if stored else None
+
+    def save_awaiting(self, review_id: int, awaiting: dict[tuple[str, str], tuple[int, int]]) -> None:
+        """The (rolname, queryid) whose applied index this review could not judge yet, each with the review that
+        suggested the index and the number of latest consecutive reviews in which the statement did not run."""
+        with self.conn:
+            self.conn.executemany("INSERT OR REPLACE INTO review_awaiting VALUES (?, ?, ?, ?, ?)",
+                                  [(review_id, *key, *value) for key, value in awaiting.items()])
+
+    def awaiting(self, review_id: int) -> dict[tuple[str, str], tuple[int, int]]:
+        rows = self.conn.execute("SELECT rolname, queryid, origin_id, idle_reviews FROM review_awaiting "
+                                 "WHERE review_id = ? ORDER BY origin_id, rolname, queryid", (review_id,)).fetchall()
+        return {(r[0], r[1]): (r[2], r[3]) for r in rows}
 
     def find_finding(self, source_name: str, finding: str) -> tuple[StoredReview, StoredFinding] | None:
         """A finding of the reviews of one source (`source_key` is `<source name>#<database>`): a rank in its latest

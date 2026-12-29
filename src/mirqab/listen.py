@@ -20,6 +20,7 @@ from mirqab.models import Finding, Review
 from mirqab.report_slack import (
     FENCE,
     esc,
+    label_subject,
     pr_link,
     pull_requests,
     render_finding,
@@ -42,7 +43,9 @@ BACKOFF_S = 60
 START_RETRY_S = 60
 DETAIL_CHARS = 1500
 DETAIL_HEADS = ("*Finding ", "*Report details*", "*Index clean-up*", "*Since the last review*",
-                "*Other database users*")
+                "*Other database users*", "*Pull requests*")
+DETAIL_GAP_S = 60
+ANNOUNCED_SUBJECT = re.compile(rf"^({ANNOUNCEMENT}\d+) \((.*)\)(?=: <?https?://)", re.DOTALL)
 
 NO_DATA = ("I cannot read this review's data: its thread has no full report that carries the review (the report was "
            "not attached, or an older Mirqab wrote it). Attaching the report needs the files:write bot scope and "
@@ -356,25 +359,46 @@ class Listener:
         if self.answer is None:
             return [p for parts, _ in known for p in parts] + [help_text(False)], "help (no LLM)"
         try:
-            text = self.answer(review, self.turns(messages, ts))
+            text = self.answer(review, self.turns(review, messages, ts))
         except llm_mod.LlmError as exc:
             return [f"{help_text(True)}\n_The LLM could not answer: {esc(str(exc))}._"], "help (LLM failed)"
         return split_message(esc(text)), "llm"
 
-    def turns(self, messages: list[dict], root_ts: str = "") -> list[tuple[str, str]]:
+    def turns(self, review: Review, messages: list[dict], root_ts: str = "") -> list[tuple[str, str]]:
         """The thread for the LLM: people as user turns, the bot's short messages as assistant turns. The review
-        summary (the review data covers it) and the long detail replies are left out."""
+        summary (the review data covers it) and the detail replies are left out, with every message that continues
+        one: they can hold the text of a comment in a statement."""
         out = []
+        in_detail, asked, last = True, False, 0.0
         for m in messages:
             text = m.get("text") or ""
             if self.is_self(m):
-                if m.get("ts") == root_ts:
+                if text.startswith(ANNOUNCEMENT):
+                    if announced := _announced(review, text):
+                        out.append(("assistant", announced))
                     continue
-                if text and len(text) <= DETAIL_CHARS and not text.startswith(DETAIL_HEADS):
+                if asked and _ts(m) - last > DETAIL_GAP_S:
+                    in_detail = False
+                in_detail = in_detail or m.get("ts") == root_ts or text.startswith(DETAIL_HEADS)
+                asked, last = False, _ts(m)
+                if text and len(text) <= DETAIL_CHARS and not in_detail:
                     out.append(("assistant", _unescape(text)))
-            elif self.is_human(m) and self.addressed(m):
-                out.append(("user", self.question(m)))
+            elif self.is_human(m):
+                asked = True
+                if self.addressed(m):
+                    out.append(("user", self.question(m)))
         return out
+
+
+def _announced(review: Review, text: str) -> str:
+    """An announcement for the LLM, without its subject unless that is one the LLM may see."""
+    match = ANNOUNCED_SUBJECT.match(text)
+    if match is None:
+        return ""
+    subjects = {label_subject(llm_mod.sendable_label(f), f.tables) for f in review.findings}
+    if _unescape(match.group(2)) in subjects:
+        return _unescape(text)
+    return _unescape(match.group(1) + text[match.end():])
 
 
 def _finding(review: Review, rank: int) -> Finding | None:

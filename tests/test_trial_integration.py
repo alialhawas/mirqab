@@ -10,11 +10,11 @@ from typer.testing import CliRunner
 
 from mirqab import cli
 from mirqab.analyze.plans import candidate_index_sql
-from mirqab.config import Config, ReviewSettings, TrialSettings, save_config
+from mirqab.config import Config, ReviewSettings, TrialSettings, dsn_target, save_config
 from mirqab.models import TRIAL_ALREADY_PRESENT, TRIAL_CONFIRMED, TRIAL_UNTESTED, Finding, PeriodStatement, Review
 from mirqab.report_slack import render_finding, render_summary
 from mirqab.sources.postgres import PostgresSource
-from mirqab.trial import SAME_DATABASE, TrialDatabase, run_trials
+from mirqab.trial import MAYBE_PRIMARY, SAME_DATABASE, TrialDatabase, run_trials
 
 pytestmark = pytest.mark.integration
 
@@ -238,7 +238,8 @@ def test_trial_connection_refuses_arbitrary_sql(server):
 def test_run_dry_run_with_trial_end_to_end(server, tmp_path, monkeypatch):
     config = tmp_path / "config.toml"
     save_config(Config(source_type="postgres", review=ReviewSettings(app_roles=["app"]),
-                       trial=TrialSettings(confirmed_not_production=True)), config)
+                       trial=TrialSettings(confirmed_not_production=True,
+                                           confirmed_target=dsn_target(server.staging))), config)
     monkeypatch.setenv("MIRQAB_POSTGRES_DSN", server.reader)
     monkeypatch.setenv("MIRQAB_TRIAL_DSN", server.staging)
     args = ["run", "--dry-run", "--no-llm", "--config", str(config), "--state", str(tmp_path / "s.db"),
@@ -322,7 +323,8 @@ def test_run_json_with_trial_end_to_end(server, tmp_path, monkeypatch):
     schema = json.loads((Path(__file__).resolve().parent.parent / "docs" / "review.schema.json").read_text())
     config = tmp_path / "config.toml"
     save_config(Config(source_type="postgres", review=ReviewSettings(app_roles=["app"]),
-                       trial=TrialSettings(confirmed_not_production=True)), config)
+                       trial=TrialSettings(confirmed_not_production=True,
+                                           confirmed_target=dsn_target(server.staging))), config)
     monkeypatch.setenv("MIRQAB_POSTGRES_DSN", server.reader)
     monkeypatch.setenv("MIRQAB_TRIAL_DSN", server.staging)
     result = CliRunner().invoke(cli.app, ["run", "--json", "--dry-run", "--trial", "--no-llm", "--config", str(config),
@@ -455,7 +457,8 @@ def test_compare_end_to_end_runs_reads_only_and_judges(server, tmp_path, monkeyp
     queryid = compare_queryid(server)
     before = checksums(server)
     config = tmp_path / "config.toml"
-    save_config(Config(source_type="postgres", trial=TrialSettings(confirmed_not_production=True)), config)
+    save_config(Config(source_type="postgres", trial=TrialSettings(confirmed_not_production=True,
+                                           confirmed_target=dsn_target(server.staging))), config)
     monkeypatch.setenv("MIRQAB_POSTGRES_DSN", server.reader)
     monkeypatch.setenv("MIRQAB_TRIAL_DSN", server.staging)
     (tmp_path / "after.sql").write_text(COMPARE_AFTER + ";\n")
@@ -594,3 +597,73 @@ def test_a_zero_count_row_cannot_establish_equivalence(server):
         assert "every sampled count was zero" in result.equivalence.reason
         assert result.equivalence.sets[0].rows_before == 1
         assert result.production_run.status == "skipped"
+
+
+@pytest.fixture(scope="module")
+def replicated():
+    """In one container, {role: DSN}: a primary, a streaming standby of it, a promoted copy the standby has replayed
+    past, and a promoted copy that wrote more than the standby has replayed."""
+    if not docker_available():
+        pytest.skip("Docker is not available")
+    import psycopg
+
+    name = f"mirqab-standby-{uuid.uuid4().hex[:8]}"
+    roles = ("primary", "standby", "old_copy", "ahead_copy")
+    ports = {role: (free_port(), 5432 + i) for i, role in enumerate(roles)}
+    dsns = {role: f"postgresql://postgres:pw@127.0.0.1:{outer}/postgres" for role, (outer, _) in ports.items()}
+
+    def in_container(*command: str) -> None:
+        subprocess.run(["docker", "exec", "-u", "postgres", name, *command], check=True, capture_output=True,
+                       timeout=120)
+
+    try:
+        publish = [arg for outer, inner in ports.values() for arg in ("-p", f"127.0.0.1:{outer}:{inner}")]
+        subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "-e", "POSTGRES_PASSWORD=pw", *publish, IMAGE],
+                       check=True, capture_output=True, timeout=300)
+        deadline = time.time() + 90
+        while True:
+            try:
+                conn = psycopg.connect(dsns["primary"], autocommit=True)
+                break
+            except psycopg.OperationalError:
+                if time.time() > deadline:
+                    raise
+                time.sleep(1)
+        with conn:
+            conn.execute("CREATE TABLE orders AS SELECT i AS id, i % 4000 AS customer_id, "
+                         "CASE WHEN i % 10 = 0 THEN 'open' ELSE 'closed' END AS status "
+                         "FROM generate_series(1, 200000) AS i")
+            conn.execute("VACUUM ANALYZE orders")
+        for role in roles[1:]:
+            data, port = f"/tmp/{role}", str(ports[role][1])
+            in_container("pg_basebackup", "-D", data, "-R", "-X", "stream", "-c", "fast")
+            in_container("pg_ctl", "-D", data, "-o", f"-p {port}", "-l", f"/tmp/{role}.log", "-w", "start")
+        for role in roles[2:]:
+            in_container("pg_ctl", "-D", f"/tmp/{role}", "-w", "promote")
+        write = "CREATE TABLE activity AS SELECT i, repeat('x', 200) AS filler FROM generate_series(1, {}) AS i"
+        with psycopg.connect(dsns["primary"], autocommit=True) as conn:
+            conn.execute(write.format(200_000))
+            written = conn.execute("SELECT pg_current_wal_lsn()::text").fetchone()[0]
+        with psycopg.connect(dsns["ahead_copy"], autocommit=True) as conn:
+            conn.execute(write.format(600_000))
+        deadline = time.time() + 60
+        with psycopg.connect(dsns["standby"], autocommit=True) as conn:
+            while not conn.execute("SELECT pg_last_wal_replay_lsn() >= %s::pg_lsn", (written,)).fetchone()[0]:
+                assert time.time() < deadline, "the standby did not catch up"
+                time.sleep(0.2)
+        yield dsns
+    finally:
+        subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True, timeout=60)
+
+
+@pytest.mark.parametrize("trial, allowed", [("primary", False), ("ahead_copy", False), ("old_copy", True)])
+def test_a_reviewed_standby_refuses_its_primary_and_accepts_a_promoted_copy(replicated, trial, allowed):
+    cfg = Config(source_type="postgres", postgres_dsn=replicated["standby"], trial_dsn=replicated[trial],
+                 trial=TrialSettings(confirmed_not_production=True))
+    review = Review(database="postgres", source_name="it", server_version="17", generated_at=datetime.now(UTC),
+                    period=None, findings=[finding(1, "SELECT * FROM orders WHERE customer_id = $1 AND status = 'open'",
+                                                   "orders", ["customer_id", "status"])])
+    with PostgresSource(replicated["standby"]) as source:
+        summary = run_trials(review, cfg, source)
+    assert summary.reason == ("" if allowed else MAYBE_PRIMARY)
+    assert summary.tested == (1 if allowed else 0)

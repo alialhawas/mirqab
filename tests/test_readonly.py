@@ -47,6 +47,32 @@ def test_every_problem_is_one_plain_sentence():
     assert 'Role app_owner owns 1 table (for example "Orders").' in text
 
 
+@pytest.mark.parametrize("columns, words", [
+    (dict(admin_role_count=7, admin_roles='["boss (SUPERUSER)", "ops (CREATEDB, CREATEROLE)"]'),
+     ["member of 7 roles", '"boss (SUPERUSER)"', '"ops (CREATEDB, CREATEROLE)"']),
+    (dict(writable_view_count=1, writable_views='["open_orders"]'), ["1 view", '"open_orders"']),
+    (dict(writable_foreign_count=2, writable_foreign='["f1", "f2"]'), ["2 foreign tables", '"f1", "f2"']),
+    (dict(column_writable_count=1, column_writable='["Orders"]'), ["columns of 1 table", '"Orders"']),
+    (dict(sequence_count=12, sequences='["a_seq", "b_seq"]'), ["12 sequences", '"a_seq", "b_seq"']),
+    (dict(owned_other_count=1, owned_other='["totals"]'), ["owns 1 ", '"totals"']),
+], ids=["administrator role", "view", "foreign table", "column grant", "sequence", "owned materialized view"])
+def test_other_ways_to_write_are_refused_and_named(columns, words):
+    report = assess(source(**columns))
+    assert not report.ok and not report.role_ok
+    (problem,) = report.problems
+    assert all(w in problem for w in words), problem
+
+
+@pytest.mark.parametrize("value, refused", [("off", True), ("on", False)])
+def test_backslash_escapes_in_ordinary_strings_are_refused(value, refused):
+    report = assess(source(standard_conforming_strings=value))
+    assert report.ok is not refused
+    if refused:
+        text = guidance(report, "metabase")
+        assert "SET standard_conforming_strings = on" in text
+        assert "CREATE ROLE" not in text
+
+
 def test_public_schema_hint_on_postgres_14():
     report = assess(source(version_num=140010, create_schema_count=1, create_schemas='["public"]'))
     assert report.problems == ['Role mirqab can create objects in 1 schema (for example "public"). PostgreSQL 14 and '

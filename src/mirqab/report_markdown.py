@@ -5,7 +5,15 @@ from mirqab import hypothetical as H
 from mirqab import projection as P
 from mirqab.analyze.indexes import UNUSED_CAUTION
 from mirqab.analyze.statements import SLOW_STATEMENT_MS
-from mirqab.followups import FOLLOWUP_MIN_DAYS, IMPROVED_FALL, MIXED_FALL, REVERT_PR_NOTE, judge
+from mirqab.followups import (
+    FOLLOWUP_MIN_CALLS,
+    FOLLOWUP_MIN_DAYS,
+    IMPROVED_FALL,
+    MIXED_FALL,
+    MIXED_WINDOW_NOTE,
+    REVERT_PR_NOTE,
+    judge,
+)
 from mirqab.models import (
     DECISION_DECLINED,
     FOLLOWUP_APPLIED,
@@ -833,12 +841,22 @@ def result_text(fu: Followup) -> str:
         return f"{word}: {metric_change(fu, fell, 'fell')} but {metric_change(fu, rose, 'rose')}"
     parts = [" and ".join(metric_change(fu, m) for m in deciding)] if deciding else []
     parts += [metric_change(fu, m) for m in METRIC_ORDER if m not in deciding]
-    if fu.result == RESULT_TOO_EARLY and fu.after_days is not None:
-        parts.insert(0, f"{fmt.duration(fu.after_days)} of data{_since_text(fu)}, less than the "
-                        f"{fmt.count(FOLLOWUP_MIN_DAYS, 'day')} needed")
+    if fu.result == RESULT_TOO_EARLY and (reason := _too_early_reason(fu)):
+        parts.insert(0, reason)
     if fu.result == RESULT_NO_CLEAR_CHANGE and _fell_by(fu, MIXED_FALL):
         parts.append(f"improved needs a fall of at least {IMPROVED_FALL:.0%}")
     return f"{word}: " + "; ".join(parts)
+
+
+def _too_early_reason(fu: Followup) -> str:
+    days = fu.after_days
+    if MIXED_WINDOW_NOTE in fu.notes and (days is None or days >= FOLLOWUP_MIN_DAYS):
+        return "the numbers after include calls from before the index existed"
+    if days is None:
+        return ""
+    needed = (f"less than the {fmt.count(FOLLOWUP_MIN_DAYS, 'day')}" if days < FOLLOWUP_MIN_DAYS
+              else f"fewer than the {FOLLOWUP_MIN_CALLS} calls")
+    return f"{fmt.duration(days)} of data{_since_text(fu)}, {needed} needed"
 
 
 def _since_text(fu: Followup) -> str:
@@ -955,7 +973,8 @@ def followup_bullets(fu: Followup) -> list[tuple[str, str]]:
     if fu.writes is not None:
         w = fu.writes
         statements = fmt.plural(w.statements, "other write statement")
-        verdict = "slower" if fu.writes_slower else "no clear change"
+        verdict = ("slower" if fu.writes_slower else RESULT_WORDS[RESULT_TOO_EARLY] if MIXED_WINDOW_NOTE in fu.notes
+                   else "no clear change")
         text = (f"{verdict}: {statements}, {ms_change(w.before_mean_ms, w.after_mean_ms)} per call, "
                 f"{fmt.hours(w.before_ms_per_day / 3_600_000)} → {fmt.hours(w.after_ms_per_day / 3_600_000)} per day "
                 "at the earlier call rates")

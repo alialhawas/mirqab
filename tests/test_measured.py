@@ -11,12 +11,12 @@ from mirqab.analyze.plans import build_tree
 from mirqab.config import Config, ConfigError, ReviewSettings, load_config, save_config
 from mirqab.models import RUN_FAILED, RUN_MEASURED, RUN_SKIPPED, Finding
 from mirqab.pipeline import build_review
-from mirqab.production_run import MEASURED_PREFIX
+from mirqab.production_run import MEASURED_PREFIX, called_functions, check_production_select
 from mirqab.report_deck import render_deck
 from mirqab.report_html import render_html
 from mirqab.report_markdown import render_markdown
 from mirqab.report_slack import MANUAL_EXPLAIN, render_slack
-from mirqab.sources.base import SourceError
+from mirqab.sources.base import SourceError, UnsafeQueryError
 from mirqab.sources.metabase import MEASURED_RUN_REFUSAL
 from mirqab.state import StateStore
 
@@ -449,3 +449,24 @@ def test_check_and_init_show_the_measured_runs_setting():
                                                review=ReviewSettings(measure_findings="all"))))
     assert rows["Measured runs"] == ("on for every finding: one EXPLAIN (ANALYZE, BUFFERS) of each SELECT, timeout "
                                      "10,000 ms, skipped above 2.0 s per call")
+
+
+# --- function calls in the production guard ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sql, found", [
+    ("SELECT écrire(id) FROM t", [(None, "écrire")]),
+    ("SELECT public.écrire(id) FROM t", [("public", "écrire")]),
+    ("SELECT données.écrire(id) FROM t", [("données", "écrire")]),
+    ("SELECT €(id), a€b(id) FROM t", [(None, "€"), (None, "a€b")]),
+    ("SELECT ran\u212a(id), li\u212ae(id) FROM t", [(None, "ran\u212a"), (None, "li\u212ae")]),
+    ("SELECT LOWER(a), x::é(3) FROM t AS é(a)", [(None, "lower")]),
+], ids=["unqualified", "qualified", "non-ASCII schema", "symbols", "letters that only fold to ASCII", "not calls"])
+def test_function_names_follow_postgresql_identifiers(sql, found):
+    assert called_functions(sql) == found
+
+
+@pytest.mark.parametrize("name", ["écrire", "public.écrire", "ran\u212a", "li\u212ae"])
+def test_a_function_with_a_non_ascii_name_never_runs_on_production(name):
+    with pytest.raises(UnsafeQueryError):
+        check_production_select(f"SELECT {name}(id) FROM t")

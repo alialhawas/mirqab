@@ -1,4 +1,6 @@
-from mirqab.analyze.statements import preselect_roles, role_overview, select_scope
+import pytest
+
+from mirqab.analyze.statements import is_normalized, preselect_roles, role_overview, select_scope
 from mirqab.config import ReviewSettings
 from mirqab.models import PeriodStatement, StatementStat
 
@@ -27,6 +29,40 @@ def test_role_preselection():
     assert not roles["metabase"].preselected and "ad-hoc" in roles["metabase"].reason
     assert roles["app"].entries == 2
     assert round(roles["metabase"].low_volume_hours * 3_600_000) == 3_000_000
+
+
+def test_a_role_shows_only_statements_whose_literals_are_normalized():
+    stats = [
+        st("app", "1", 10, 9_000.0, "CREATE ROLE bob PASSWORD 'hunter2'"),
+        st("app", "2", 10, 500.0, "SELECT * FROM orders WHERE id = $1"),
+        st("app", "3", 10, 100.0, "SELECT 1"),
+        st("loader", "4", 10, 100.0, "/* RDS internal */ COPY t FROM PROGRAM 'curl -u me:hunter2'"),
+    ]
+    roles = {r.rolname: r for r in preselect_roles(role_overview(stats, min_calls=1))}
+    assert roles["app"].heaviest_query == "SELECT * FROM orders WHERE id = $1"
+    assert roles["loader"].heaviest_query == ""
+    assert roles["loader"].reason == "managed-service monitoring"
+
+
+@pytest.mark.parametrize("sql, normalized", [
+    ("SELECT id, 'hunter2' AS secret INTO new_table FROM users", False),
+    ("select 1 into temp t", False),
+    ("SELECT INTO empty_table FROM users", False),
+    ("(SELECT 'hunter2' INTO new_table)", False),
+    ("WITH x AS (SELECT 'hunter2' AS s) SELECT s INTO\nnew_table FROM x", False),
+    ("WITH x AS (INSERT INTO t VALUES (1) RETURNING a) SELECT a, 'hunter2' INTO new_table FROM x", False),
+    ("SELECT a /* INSERT */ INTO new_table FROM t", False),
+    ('SELECT a "insert" INTO new_table FROM t', False),
+    ("INSERT INTO t SELECT $1", True),
+    ("WITH x AS (SELECT $1 AS a) INSERT INTO t SELECT a FROM x", True),
+    ("WITH x AS (SELECT $1 AS a) MERGE /* into */ INTO t USING x ON t.a = x.a WHEN MATCHED THEN DELETE", True),
+    ("WITH x AS (INSERT INTO t VALUES ($1) RETURNING a) SELECT a FROM x", True),
+    ("SELECT ' into ' || $1 FROM t -- into", True),
+    ('SELECT "into" FROM t', True),
+    ("SELECT t.into, a AS into, into_date FROM t", True),
+])
+def test_a_select_that_creates_a_table_is_not_normalized(sql, normalized):
+    assert is_normalized(sql) is normalized
 
 
 def test_thresholds_and_ordering():
@@ -121,3 +157,39 @@ def test_other_users_skip_session_statements_and_tiny_ones():
     assert round(u.hours * 3_600_000) == role_ms
     assert round(u.share_pct, 6) == round(100 * role_ms / (role_ms + 1_000_000), 6)
     assert [s.queryid for s in u.heaviest] == ["h1", "m1"]
+
+
+UTILITY_WITH_VALUES = {
+    "create role": ("CREATE ROLE app PASSWORD 'RolePw99'", "RolePw99"),
+    "alter role": ("/* deploy */ ALTER ROLE app PASSWORD 'RolePw99'", "RolePw99"),
+    "create subscription": ("CREATE SUBSCRIPTION s CONNECTION 'host=db password=S3cretPw' PUBLICATION p", "S3cretPw"),
+    "copy": ("COPY (SELECT * FROM users WHERE email='jane@corp.com') TO STDOUT", "jane@corp.com"),
+}
+
+
+@pytest.mark.parametrize("query, value", UTILITY_WITH_VALUES.values(), ids=UTILITY_WITH_VALUES)
+def test_utility_statements_and_their_values_are_never_listed(query, value):
+    from mirqab.analyze.statements import other_users
+
+    ordinary = "SELECT * FROM orders WHERE id = $1"
+    period = [ps(role, f"{role}-{qid}", 5000, total, text) for role in ("app", "analyst")
+              for qid, total, text in (("utility", 900_000.0, query), ("select", 100_000.0, ordinary))]
+    roles = preselect_roles(role_overview(period, min_calls=1000))
+    [user] = other_users(period, roles, ["app"], reader="mirqab")
+    assert [s.query for s in user.heaviest] == [ordinary]
+    assert value not in repr(user)
+    assert round(user.hours * 3_600_000) == 1_000_000
+
+    scope = select_scope(period, ReviewSettings(min_calls=1, min_time_share_pct=0), ["app"])
+    assert [s.query for s in scope.candidates] == [ordinary]
+    assert scope.total_ms == 1_000_000
+
+
+@pytest.mark.parametrize("query", [
+    "SELECT 1", "(SELECT 1) UNION (SELECT 2)", "WITH a AS (SELECT $1) SELECT * FROM a", "VALUES ($1)", "TABLE t",
+    "INSERT INTO t VALUES ($1)", "UPDATE t SET a = $1", "DELETE FROM t", "MERGE INTO t USING s ON true",
+    "/* tag */ select 1", "-- tag\nSELECT 1",
+])
+def test_ordinary_statements_stay_candidates(query):
+    scope = select_scope([ps("app", "a", 10, 1.0, query)], ReviewSettings(min_calls=1, min_time_share_pct=0), ["app"])
+    assert [s.query for s in scope.candidates] == [query]

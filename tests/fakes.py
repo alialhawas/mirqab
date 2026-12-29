@@ -14,6 +14,7 @@ from mirqab.models import (
     DECISION_DECLINED,
     DECISION_PR,
     Decision,
+    Snapshot,
     StoredFinding,
     StoredIndex,
     StoredReview,
@@ -328,6 +329,7 @@ def remember_previous(store, review: StoredReview | None = None, decisions: dict
     store.add_review(review)
     for queryid, decision in (previous_decisions() if decisions is None else decisions).items():
         store.set_decision(review.source_key, queryid, decision)
+    store.save(Snapshot(PREVIOUS_AT + timedelta(hours=12), None, [], SOURCE_KEY), demo_indexes())
     return review
 
 

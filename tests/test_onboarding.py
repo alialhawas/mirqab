@@ -210,6 +210,7 @@ def test_bare_command_in_a_tty_welcomes_a_new_user(fresh, monkeypatch):
     assert "Read-only: it never changes the database it reviews." in out
     for step in ("mirqab init", "mirqab check", "mirqab run --dry-run", "mirqab snapshot", "first full review"):
         assert step in out
+    assert "nothing is sent" not in out and "--no-llm" in out
     assert "Start set-up now? [Y/n]" in out
     assert "Run `mirqab init` when you are ready." in out
     assert not fresh.exists()
@@ -258,6 +259,7 @@ def test_init_ends_with_a_summary_and_the_checklist_without_secrets(init_ready):
     assert "0 of 7 days collected" in where
     for command in ("mirqab run --dry-run", "mirqab snapshot", "mirqab schedule", "mirqab status"):
         assert command in where
+    assert "nothing is sent" not in where and "--no-llm" in where
     for secret in ("hunter2", TOKEN, "SECRETSECRET", "xoxb", "sk-a"):
         assert secret not in tail
     assert "hunter2" not in out and TOKEN not in out and "SECRETSECRET" not in out

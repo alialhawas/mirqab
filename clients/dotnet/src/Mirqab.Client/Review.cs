@@ -246,4 +246,38 @@ public sealed record SlackDelivery
 
     /// <summary>Why posting failed, or <c>null</c>.</summary>
     public required string? Error { get; init; }
+
+    /// <summary>
+    /// The channel id the bot posted the summary to; <c>null</c> for a webhook, when nothing was posted, and in
+    /// documents of older engines.
+    /// </summary>
+    public string? ChannelId { get; init; }
+
+    /// <summary>
+    /// The Slack timestamp of the bot's summary, the thread later replies go into; <c>null</c> for a webhook, when
+    /// nothing was posted, and in documents of older engines.
+    /// </summary>
+    public string? ThreadTs { get; init; }
+
+    /// <summary>The file names attached in the summary's thread, in order (empty in documents of older engines).</summary>
+    public IReadOnlyList<string> Attached { get => _attached; init => _attached = value ?? []; }
+
+    // The source generator assigns null to an absent init-only property, overwriting an initializer.
+    private readonly IReadOnlyList<string> _attached = [];
+
+    /// <summary>
+    /// Why the files were not attached, or <c>null</c> when they were, when nothing was posted, and in documents of
+    /// older engines.
+    /// </summary>
+    public string? NotAttached { get; init; }
+
+    /// <inheritdoc />
+    public bool Equals(SlackDelivery? other) =>
+        other is not null && Posted == other.Posted && Messages == other.Messages && Error == other.Error
+        && ChannelId == other.ChannelId && ThreadTs == other.ThreadTs && NotAttached == other.NotAttached
+        && Attached.SequenceEqual(other.Attached);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        HashCode.Combine(Posted, Messages, Error, ChannelId, ThreadTs, NotAttached, Attached.Count);
 }

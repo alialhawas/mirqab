@@ -13,22 +13,29 @@ import java.util.Objects;
  * {@link #builder()}.
  *
  * <p>By default the client runs {@code mirqab run --json --dry-run}: nothing is posted to Slack, the
- * engine's own configuration decides the rest, and the run may take up to 15 minutes.
+ * engine's own configuration decides the rest, and the run may take up to 15 minutes. A dry run
+ * stores no review; see {@link #storeReview()}.
  */
 public final class MirqabOptions {
 
     /** The default limit on one run. */
     public static final Duration DEFAULT_TIMEOUT = Duration.ofMinutes(15);
 
+    /** The default time the engine gets to clean up after the timeout. */
+    public static final Duration DEFAULT_STOP_GRACE_PERIOD = Duration.ofSeconds(60);
+
     private final List<String> command;
     private final Path configPath;
     private final Path statePath;
     private final Integer periodDays;
     private final boolean postToSlack;
+    private final boolean storeReview;
     private final Boolean trial;
     private final boolean llm;
+    private final boolean hypothetical;
     private final Path reportPath;
     private final Duration timeout;
+    private final Duration stopGracePeriod;
     private final Map<String, String> environment;
     private final Path workingDirectory;
 
@@ -38,10 +45,13 @@ public final class MirqabOptions {
         statePath = b.statePath;
         periodDays = b.periodDays;
         postToSlack = b.postToSlack;
+        storeReview = b.storeReview;
         trial = b.trial;
         llm = b.llm;
+        hypothetical = b.hypothetical;
         reportPath = b.reportPath;
         timeout = b.timeout;
+        stopGracePeriod = b.stopGracePeriod;
         environment = Map.copyOf(b.environment);
         workingDirectory = b.workingDirectory;
     }
@@ -101,7 +111,8 @@ public final class MirqabOptions {
     }
 
     /**
-     * Whether the engine posts to Slack; when {@code false} (the default) the client passes {@code --dry-run}.
+     * Whether the engine posts to Slack; it then also stores the review. When {@code false} (the default) the client
+     * passes {@code --dry-run}, or {@code --no-slack} with {@link #storeReview()}.
      *
      * @return {@code true} to post
      */
@@ -110,8 +121,19 @@ public final class MirqabOptions {
     }
 
     /**
+     * Whether the engine stores the review in the state database without posting it ({@code --no-slack}), so the next
+     * review can fill {@link Review#followups()}. {@code false} by default: a dry run stores no review. Makes no
+     * difference with {@link #postToSlack()}, which always stores the review.
+     *
+     * @return {@code true} to store the review
+     */
+    public boolean storeReview() {
+        return storeReview;
+    }
+
+    /**
      * The staging trial switch: {@code true} passes {@code --trial}, {@code false} passes {@code --no-trial},
-     * {@code null} (the default) lets the engine decide (it skips trials in a dry run).
+     * {@code null} (the default) lets the engine decide: it runs a configured trial, except in a dry run.
      *
      * @return the trial switch
      */
@@ -126,6 +148,16 @@ public final class MirqabOptions {
      */
     public boolean llm() {
         return llm;
+    }
+
+    /**
+     * Whether the engine may ask the reviewed database's planner about candidate indexes with hypopg, as configured;
+     * {@code false} passes {@code --no-hypothetical} (engine 0.5.0 or newer).
+     *
+     * @return {@code true} by default
+     */
+    public boolean hypothetical() {
+        return hypothetical;
     }
 
     /**
@@ -145,6 +177,17 @@ public final class MirqabOptions {
      */
     public Duration timeout() {
         return timeout;
+    }
+
+    /**
+     * How long the engine may take to clean up after the timeout or an interrupt, before its process tree is killed;
+     * 60 seconds by default. On Linux and macOS the engine gets SIGTERM first and drops the index of a running staging
+     * trial; on Windows it is killed without a grace period.
+     *
+     * @return the grace period
+     */
+    public Duration stopGracePeriod() {
+        return stopGracePeriod;
     }
 
     /**
@@ -177,7 +220,7 @@ public final class MirqabOptions {
         line.add("run");
         line.add("--json");
         if (!postToSlack) {
-            line.add("--dry-run");
+            line.add(storeReview ? "--no-slack" : "--dry-run");
         }
         if (configPath != null) {
             line.add("--config");
@@ -201,6 +244,9 @@ public final class MirqabOptions {
         if (!llm) {
             line.add("--no-llm");
         }
+        if (!hypothetical) {
+            line.add("--no-hypothetical");
+        }
         return List.copyOf(line);
     }
 
@@ -211,7 +257,7 @@ public final class MirqabOptions {
      */
     @Override
     public String toString() {
-        return "MirqabOptions{commandLine=" + commandLine() + ", timeout=" + timeout
+        return "MirqabOptions{commandLine=" + commandLine() + ", timeout=" + timeout + ", stopGracePeriod=" + stopGracePeriod
                 + ", workingDirectory=" + workingDirectory
                 + ", environment=" + environment.keySet().stream().sorted().toList() + " (values hidden)}";
     }
@@ -224,10 +270,13 @@ public final class MirqabOptions {
         private Path statePath;
         private Integer periodDays;
         private boolean postToSlack;
+        private boolean storeReview;
         private Boolean trial;
         private boolean llm = true;
+        private boolean hypothetical = true;
         private Path reportPath;
         private Duration timeout = DEFAULT_TIMEOUT;
+        private Duration stopGracePeriod = DEFAULT_STOP_GRACE_PERIOD;
         private final Map<String, String> environment = new LinkedHashMap<>();
         private Path workingDirectory;
 
@@ -295,13 +344,26 @@ public final class MirqabOptions {
         }
 
         /**
-         * Sets whether the engine posts to Slack; without it the client passes {@code --dry-run}.
+         * Sets whether the engine posts to Slack; without it the client passes {@code --dry-run}, or
+         * {@code --no-slack} with {@link #storeReview(boolean)}.
          *
          * @param postToSlack {@code true} to post
          * @return this builder
          */
         public Builder postToSlack(boolean postToSlack) {
             this.postToSlack = postToSlack;
+            return this;
+        }
+
+        /**
+         * Sets whether the engine stores the review for later follow-ups without posting it ({@code --no-slack}).
+         * Posting to Slack always stores it.
+         *
+         * @param storeReview {@code true} to store the review
+         * @return this builder
+         */
+        public Builder storeReview(boolean storeReview) {
+            this.storeReview = storeReview;
             return this;
         }
 
@@ -328,6 +390,18 @@ public final class MirqabOptions {
         }
 
         /**
+         * Sets whether the engine may ask the reviewed database's planner about candidate indexes with hypopg
+         * ({@code false} passes {@code --no-hypothetical}).
+         *
+         * @param hypothetical {@code false} to turn it off for this run
+         * @return this builder
+         */
+        public Builder hypothetical(boolean hypothetical) {
+            this.hypothetical = hypothetical;
+            return this;
+        }
+
+        /**
          * Sets where the Markdown report is written ({@code --output}).
          *
          * @param reportPath the path, or {@code null} for the engine's default
@@ -349,6 +423,20 @@ public final class MirqabOptions {
                 throw new IllegalArgumentException("timeout must be positive");
             }
             this.timeout = timeout;
+            return this;
+        }
+
+        /**
+         * Sets how long the engine may take to clean up after the timeout before it is killed.
+         *
+         * @param stopGracePeriod zero (kill at once) or a positive duration
+         * @return this builder
+         */
+        public Builder stopGracePeriod(Duration stopGracePeriod) {
+            if (stopGracePeriod.isNegative()) {
+                throw new IllegalArgumentException("stopGracePeriod must not be negative");
+            }
+            this.stopGracePeriod = stopGracePeriod;
             return this;
         }
 

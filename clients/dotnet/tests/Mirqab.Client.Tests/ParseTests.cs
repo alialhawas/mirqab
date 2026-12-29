@@ -5,6 +5,8 @@ namespace Mirqab.Client.Tests;
 
 public class ParseTests
 {
+    private static readonly DateTimeOffset Decided = new(2026, 11, 9, 6, 0, 0, TimeSpan.Zero);
+
     [Fact]
     public void Parses_review_header_period_roles_and_thresholds()
     {
@@ -200,7 +202,7 @@ public class ParseTests
         Assert.Equal(previous, worse.PreviousReviewAt);
         Assert.Equal(FollowupStatus.Applied, worse.Status);
         Assert.Equal("IX_CheckoutSessions_ConnectionId", worse.Index);
-        Assert.Equal(new Decision { Kind = DecisionKind.PullRequest, Reason = null, PrUrl = "https://github.com/example/shop/pull/41" }, worse.Decision);
+        Assert.Equal(new Decision { Kind = DecisionKind.PullRequest, Reason = null, PrUrl = "https://github.com/example/shop/pull/41", DecidedAt = Decided }, worse.Decision);
         Assert.Equal(FollowupResult.Worse, worse.Result);
         Assert.Equal(new PerCall { MeanMs = 12.0, BlocksPerCall = 480.0 }, worse.Before);
         Assert.Equal(new PerCall { MeanMs = 36.0, BlocksPerCall = 507.0 }, worse.After);
@@ -223,7 +225,7 @@ public class ParseTests
 
         var declined = followups[2];
         Assert.Equal(FollowupStatus.Declined, declined.Status);
-        Assert.Equal(new Decision { Kind = DecisionKind.Declined, Reason = "cached in app instead", PrUrl = null }, declined.Decision);
+        Assert.Equal(new Decision { Kind = DecisionKind.Declined, Reason = "cached in app instead", PrUrl = null, DecidedAt = Decided }, declined.Decision);
         Assert.Equal(FollowupResult.NoClearChange, declined.Result);
         Assert.Null(declined.ReadMsSavedPerDay);
 
@@ -559,11 +561,11 @@ public class ParseTests
     {
         var review = MirqabClient.Parse(Fixtures.Read(Fixtures.Review));
         var total = Assert.IsType<ProjectionTotal>(review.Projection);
-        Assert.Equal(19.544, total.ShareSavedPct);
+        Assert.Equal(19.49, total.ShareSavedPct);
         Assert.Equal(15.851, total.CeilingSharePct);
         Assert.Equal(2, total.FindingsEstimated);
         Assert.Equal(2, total.FindingsWithCeiling);
-        Assert.StartsWith("Expected if every suggestion is applied: ~20% of database time", total.Sentence);
+        Assert.StartsWith("Expected if every suggestion is applied: ~19% of database time", total.Sentence);
 
         var refused = Assert.IsType<Projection>(review.Findings[0].IndexProjection);
         Assert.Equal(ProjectionKind.Index, refused.Kind);
@@ -576,10 +578,10 @@ public class ParseTests
         Assert.Equal(ProjectionConfidence.Normal, index.Confidence);
         Assert.False(index.Ceiling);
         Assert.Equal(25000.0, index.BlocksPerCallBefore);
-        Assert.Equal(47.0, index.BlocksPerCallAfter);
+        Assert.Equal(115.385, index.BlocksPerCallAfter);
         Assert.Equal(1.1, index.BlocksPerRow);
         Assert.Equal(40.0, index.RowsEstimateAfter);
-        Assert.Null(index.Reason);
+        Assert.Equal("Capped at the 99.5% of the statement's blocks that staging measured the index to save.", index.Reason);
         Assert.True(index.Counted);
         Assert.Null(review.Findings[1].Option);
 
@@ -762,5 +764,207 @@ public class ParseTests
             root["findings"]![1]!["statistics"]!["trial"]!["status"] = "not_reproduced");
         Assert.Equal(StatisticsTrialStatus.NotReproduced, MirqabClient.Parse(notReproduced).Findings[1].Statistics?.Trial?.Status);
         Assert.Equal(UsageWindowKind.Unknown, review.Hygiene.UsageWindow?.Kind);
+    }
+
+    [Fact]
+    public void Parses_the_measured_run()
+    {
+        var findings = MirqabClient.Parse(Fixtures.Read(Fixtures.Review)).Findings;
+
+        var measured = Assert.IsType<MeasuredRun>(findings[1].Measured);
+        Assert.Equal(MeasuredRunStatus.Measured, measured.Status);
+        Assert.Null(measured.Reason);
+        Assert.Equal("most common values from production's pg_stats", measured.SampleValues);
+        Assert.Equal(412.0, measured.Ms);
+        Assert.Equal(60000.0, measured.Blocks);
+        Assert.Equal(58200.0, measured.BlocksRead);
+        Assert.Null(measured.IoMs);
+        Assert.Equal(12.0, measured.Rows);
+        Assert.Equal(0.0, measured.TempBlocks);
+        Assert.Equal("Gather", measured.TopNode);
+        Assert.Equal(new MeasuredNode
+        {
+            Node = "Seq Scan",
+            Relation = "orders",
+            Index = null,
+            Relationship = null,
+            Loops = 3.0,
+            RowsPerLoop = 4.0,
+            Rows = 12.0,
+            RowsRemovedByFilter = 1_999_989.0,
+            HeapFetches = null,
+            Blocks = 60000.0,
+            BlocksPerLoop = 20000.0,
+            SharePct = 100.0,
+        }, Assert.Single(measured.Nodes));
+        Assert.Equal(["filter_after_read", "disk_bound"], measured.Observations.Select(o => o.Kind));
+        Assert.Equal("97% of blocks came from disk.", measured.Observations[1].ShortSentence);
+        Assert.StartsWith("Most blocks came from disk:", measured.Observations[1].Sentence, StringComparison.Ordinal);
+        Assert.Empty(measured.Disagreements);
+        Assert.True(measured.RuleSupported);
+        Assert.True(measured.CandidateSupported);
+        Assert.Equal("Seq Scan on orders removes 1,999,989 rows by its filter to return 12.", measured.Summary);
+        Assert.StartsWith("One run with one set of parameter values", measured.Caveat, StringComparison.Ordinal);
+
+        var skipped = Assert.IsType<MeasuredRun>(findings[0].Measured);
+        Assert.Equal(MeasuredRunStatus.Skipped, skipped.Status);
+        Assert.Equal("only a plain SELECT runs on production, and this is an UPDATE", skipped.Reason);
+        Assert.Null(skipped.CandidateSupported);
+        Assert.Equal("order_items_order_id_idx", findings[3].Measured?.Nodes[2].Index);
+        Assert.Equal(0.0, findings[3].Measured?.Nodes[2].HeapFetches);
+        Assert.All(MirqabClient.Parse(Fixtures.Read(Fixtures.Statistics)).Findings, finding => Assert.Null(finding.Measured));
+    }
+
+    [Fact]
+    public void Parses_a_measured_plan_that_does_not_support_the_candidate()
+    {
+        var json = Fixtures.Modified(Fixtures.Review, root =>
+        {
+            var measured = root["findings"]![1]!["measured"]!.AsObject();
+            measured["rule_supported"] = false;
+            measured["candidate_supported"] = false;
+            measured["disagreements"] = new JsonArray(new JsonObject
+            {
+                ["table"] = "orders",
+                ["planned"] = "Seq Scan",
+                ["measured"] = "Index Scan",
+                ["sentence"] = "The measured plan reads orders with an Index Scan.",
+            });
+            root["findings"]![0]!["measured"]!["status"] = "measured_twice";
+        });
+
+        var findings = MirqabClient.Parse(json).Findings;
+
+        Assert.False(findings[1].Measured?.RuleSupported);
+        Assert.False(findings[1].Measured?.CandidateSupported);
+        Assert.Equal(new PlanDisagreement
+        {
+            Table = "orders",
+            Planned = "Seq Scan",
+            Measured = "Index Scan",
+            Sentence = "The measured plan reads orders with an Index Scan.",
+        }, Assert.Single(findings[1].Measured!.Disagreements));
+        Assert.Equal(MeasuredRunStatus.Unknown, findings[0].Measured?.Status);
+    }
+
+    [Fact]
+    public void Parses_the_rewrite_decision_and_attempts_of_a_finding()
+    {
+        var findings = MirqabClient.Parse(Fixtures.Read(Fixtures.Review)).Findings;
+
+        Assert.Equal(new Decision { Kind = DecisionKind.PullRequest, Reason = null, PrUrl = "https://github.com/example/shop/pull/42", DecidedAt = Decided }, findings[1].Decision);
+        Assert.Equal(new Decision { Kind = DecisionKind.Declined, Reason = "cached in app instead", PrUrl = null, DecidedAt = Decided }, findings[2].Decision);
+        Assert.Null(findings[3].Decision);
+        Assert.Equal(new Rewrite
+        {
+            Reason = "repeated_lookup",
+            Detail = "The plan runs the same lookup on order_items 3 times per call; one join or one subquery reads it once.",
+        }, findings[3].Rewrite);
+        Assert.Null(findings[1].Rewrite);
+        Assert.Equal(new Attempt
+        {
+            By = "index",
+            Reason = "needs an index with included columns",
+            AttemptedAt = new DateTimeOffset(2026, 11, 22, 0, 0, 0, TimeSpan.Zero),
+        }, Assert.Single(findings[3].Attempts));
+        Assert.Empty(findings[1].Attempts);
+    }
+
+    [Fact]
+    public void Parses_index_evidence()
+    {
+        static JsonObject Sample(double ms) => new()
+        {
+            ["rows"] = 12, ["ms"] = ms, ["max_ms"] = ms + 1, ["blocks"] = 40, ["reads"] = 3, ["heap"] = 2, ["removed"] = 7,
+        };
+        var json = Fixtures.Modified(Fixtures.Review, root =>
+        {
+            root["findings"]![1]!["index_evidence"] = new JsonObject
+            {
+                ["candidate"] = "CREATE INDEX CONCURRENTLY x ON orders (customer_id);",
+                ["table"] = "orders",
+                ["role"] = "app",
+                ["queryid"] = "103",
+                ["all_visible"] = 0.97,
+                ["writes"] = 5_000_000_000,
+                ["runs"] = 5,
+                ["overlaps"] = new JsonArray("orders_customer_id_idx"),
+                ["pairs"] = new JsonArray(
+                    new JsonObject { ["group"] = "p95", ["before"] = Sample(20.5), ["after"] = Sample(0.5) },
+                    new JsonObject { ["group"] = "huge", ["before"] = Sample(1), ["after"] = Sample(1) }),
+            };
+            root["findings"]![0]!["index_evidence"] = new JsonObject { ["reason"] = "candidate not used" };
+        });
+
+        var findings = MirqabClient.Parse(json).Findings;
+
+        var evidence = Assert.IsType<IndexEvidence>(findings[1].IndexEvidence);
+        Assert.Equal("CREATE INDEX CONCURRENTLY x ON orders (customer_id);", evidence.Candidate);
+        Assert.Equal("orders", evidence.Table);
+        Assert.Equal("app", evidence.Role);
+        Assert.Equal("103", evidence.QueryId);
+        Assert.Equal(0.97, evidence.AllVisible);
+        Assert.Equal(5_000_000_000, evidence.Writes);
+        Assert.Equal(5, evidence.Runs);
+        Assert.Equal(["orders_customer_id_idx"], evidence.Overlaps);
+        Assert.Equal(IndexEvidenceGroup.P95, evidence.Pairs[0].Group);
+        Assert.Equal(20.5, evidence.Pairs[0].Before.Ms);
+        Assert.Equal(new IndexSample { Rows = 12, Ms = 0.5, MaxMs = 1.5, Blocks = 40, Reads = 3, Heap = 2, Removed = 7 }, evidence.Pairs[0].After);
+        Assert.Equal(IndexEvidenceGroup.Unknown, evidence.Pairs[1].Group);
+
+        Assert.Equal("candidate not used", findings[0].IndexEvidence?.Reason);
+        Assert.Empty(findings[0].IndexEvidence!.Pairs);
+        Assert.Empty(findings[0].IndexEvidence!.Overlaps);
+        Assert.Null(findings[2].IndexEvidence);
+    }
+
+    [Fact]
+    public void Parses_where_the_review_was_posted()
+    {
+        var slack = MirqabClient.Parse(Fixtures.Modified(Fixtures.Review, root =>
+        {
+            root["slack"]!["channel_id"] = "C0123";
+            root["slack"]!["thread_ts"] = "1764230400.000100";
+            root["slack"]!["attached"] = new JsonArray("mirqab-slides.html", "mirqab-details.html");
+            root["slack"]!["not_attached"] = "the bot lacks files:write";
+        })).Slack;
+
+        Assert.Equal("C0123", slack.ChannelId);
+        Assert.Equal("1764230400.000100", slack.ThreadTs);
+        Assert.Equal(["mirqab-slides.html", "mirqab-details.html"], slack.Attached);
+        Assert.Equal("the bot lacks files:write", slack.NotAttached);
+    }
+
+    [Fact]
+    public void Documents_without_measured_runs_decisions_and_slack_threads_still_parse()
+    {
+        var review = MirqabClient.Parse(Fixtures.Modified(Fixtures.Review, root =>
+        {
+            foreach (var field in new[] { "channel_id", "thread_ts", "attached", "not_attached" })
+            {
+                root["slack"]!.AsObject().Remove(field);
+            }
+
+            foreach (var finding in root["findings"]!.AsArray())
+            {
+                foreach (var field in new[] { "measured", "rewrite", "decision", "attempts" })
+                {
+                    finding!.AsObject().Remove(field);
+                }
+            }
+
+            root["followups"]![0]!["decision"]!.AsObject().Remove("decided_at");
+        }));
+
+        Assert.Equal(new SlackDelivery { Posted = true, Messages = 11, Error = null }, review.Slack);
+        Assert.All(review.Findings, finding =>
+        {
+            Assert.Null(finding.Measured);
+            Assert.Null(finding.Rewrite);
+            Assert.Null(finding.Decision);
+            Assert.Empty(finding.Attempts);
+        });
+        Assert.NotNull(review.Followups[0].Decision);
+        Assert.Null(review.Followups[0].Decision?.DecidedAt);
     }
 }

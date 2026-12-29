@@ -109,6 +109,63 @@ public sealed record Finding
     /// engines).
     /// </summary>
     public FindingOption? Option { get; init; }
+
+    /// <summary>
+    /// Set when the fix is rewriting the statement rather than adding an index, or <c>null</c> (also in documents of
+    /// older engines).
+    /// </summary>
+    public Rewrite? Rewrite { get; init; }
+
+    /// <summary>
+    /// One measured run of the statement on the reviewed database, or <c>null</c> when measuring is off or did not
+    /// select the finding (also in documents of older engines). Check <see cref="MeasuredRun.CandidateSupported"/>
+    /// before proposing <see cref="CandidateIndex"/>.
+    /// </summary>
+    public MeasuredRun? Measured { get; init; }
+
+    /// <summary>
+    /// The decision recorded for the statement with <c>mirqab decide</c>, or <c>null</c> (also in documents of older
+    /// engines).
+    /// </summary>
+    public Decision? Decision { get; init; }
+
+    /// <summary>
+    /// Automatic attempts recorded with <c>mirqab attempt</c> that opened no pull request, oldest first (empty in
+    /// documents of older engines).
+    /// </summary>
+    public IReadOnlyList<Attempt> Attempts { get => _attempts; init => _attempts = value ?? []; }
+
+    // The source generator assigns null to an absent init-only property, overwriting an initializer.
+    private readonly IReadOnlyList<Attempt> _attempts = [];
+
+    /// <summary>
+    /// Paired staging measurements for <see cref="CandidateIndex"/>, or <c>null</c> when the extra probe is off or was
+    /// skipped (also in documents of older engines).
+    /// </summary>
+    public IndexEvidence? IndexEvidence { get; init; }
+}
+
+/// <summary>A finding whose fix is rewriting the statement. Check a rewrite with <c>mirqab compare</c>.</summary>
+public sealed record Rewrite
+{
+    /// <summary><c>repeated_lookup</c> or <c>start_from_filtered_table</c>. A newer engine may add codes.</summary>
+    public required string Reason { get; init; }
+
+    /// <summary>What to rewrite, as a sentence.</summary>
+    public required string Detail { get; init; }
+}
+
+/// <summary>An automatic attempt at a finding that opened no pull request, recorded with <c>mirqab attempt</c>.</summary>
+public sealed record Attempt
+{
+    /// <summary>The short name of the service that tried, such as <c>index</c> or <c>rewrite</c>.</summary>
+    public required string By { get; init; }
+
+    /// <summary>Why it opened no pull request.</summary>
+    public required string Reason { get; init; }
+
+    /// <summary>When it was recorded, or <c>null</c>.</summary>
+    public required DateTimeOffset? AttemptedAt { get; init; }
 }
 
 /// <summary>

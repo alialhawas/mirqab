@@ -163,18 +163,18 @@ Secrets are masked in all output.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `period_days` | 14 | review window |
+| `period_days` | 14 | review window; with 0 no stored snapshot matches, so every review covers the time since the statistics reset |
 | `app_roles` | `[]` | roles whose statements are reviewed; empty = picked automatically |
-| `min_calls` | 1000 | minimum calls in the period |
-| `min_time_share_pct` | 1.0 | minimum share of the reviewed roles' time |
-| `max_findings` | 8 | findings per report |
-| `unused_index_min_mb` | 10 | smallest index reported as unused |
-| `unused_index_days` | 30 | on 16+, an index not scanned for this long counts as unused |
-| `big_table_rows` | 100000 | "big table" threshold for plan rules |
+| `min_calls` | 1000 | minimum calls in the period; 0 = no minimum |
+| `min_time_share_pct` | 1.0 | minimum share of the reviewed roles' time; 0 = no minimum |
+| `max_findings` | 8 | findings per report; 0 = none |
+| `unused_index_min_mb` | 10 | smallest index reported as unused; 0 = any size |
+| `unused_index_days` | 30 | on 16+, an index not scanned for this long counts as unused; 0 = every index whose last scan is in the past |
+| `big_table_rows` | 100000 | "big table" threshold for plan rules; 0 = every table |
 | `hypothetical_indexes` | `"auto"` | `"auto"` asks the production planner about each candidate index and drop candidate when hypopg is installed; `"off"` never does and suggests nothing. `mirqab run --no-hypothetical` turns it off for one run |
 | `measure_findings` | `"off"` | `"unexplained"` runs `EXPLAIN (ANALYZE, BUFFERS)` once on the reviewed database for each finding no rule explains (`heavy_read`, `review_manually`), with parameter values sampled from production's `pg_stats`; `"all"` does it for every finding; `"off"` never does. Only a plain `SELECT` runs ([details](read-only.md#measured-runs-in-a-review)). `mirqab run --dry-run` runs it too |
-| `measure_timeout_ms` | 10000 | `statement_timeout` of each measured run; a run that takes longer is cancelled and marked failed |
-| `measure_max_mean_ms` | 2000 | a finding whose mean time on production is above this is not measured (skipped, with the reason) |
+| `measure_timeout_ms` | 10000 | `statement_timeout` of each measured run; a run that takes longer is cancelled and marked failed; must be above 0 |
+| `measure_max_mean_ms` | 2000 | a finding whose mean time on production is above this is not measured (skipped, with the reason); must be above 0 |
 
 `mirqab check` and the summary of `mirqab init` show a "Measured runs" row: "off (set [review] measure_findings to
 "unexplained" or "all")", or for example "on for findings no rule explains: one EXPLAIN (ANALYZE, BUFFERS) of each
@@ -209,9 +209,9 @@ See [Staging trial](staging-trial.md) for what the trial does and the role it ne
 | `dsn` | empty | stored only if you chose to store secrets; `MIRQAB_TRIAL_DSN` wins |
 | `confirmed_not_production` | false | set by `init` after you confirm; without it no trial runs |
 | `confirmed_target` | empty | set by `init`: the `host:port/dbname` you confirmed, without role or password (with a service, `service=<name>/dbname`). A trial runs only when the connection string in use points there. Without it (a config from an earlier version), only the `dsn` stored in this file is accepted, not a different `MIRQAB_TRIAL_DSN`; run `mirqab init --trial` to confirm that one |
-| `runs` | 3 | measured runs per statement, after one warm-up; the median is reported |
-| `statement_timeout_ms` | 30000 | limit for each read on the trial database |
-| `build_timeout_s` | 600 | limit for building (and dropping) one trial index |
+| `runs` | 3 | measured runs per statement, after one warm-up; the median is reported; 0 counts as 1 |
+| `statement_timeout_ms` | 30000 | limit for each read on the trial database; must be above 0 |
+| `build_timeout_s` | 600 | limit for building (and dropping) one trial index; must be above 0 |
 | `index_evidence` | `false` | Set to `true` to [test four groups of staging keys](staging-trial.md#evidence-before-an-index-pull-request) for eligible index candidates. Each group uses five measured runs per side regardless of `runs`. Production measurements have a separate setting. |
 
 ## Rewrite check (`[compare]` in the config)
@@ -223,8 +223,15 @@ See [Checking a rewrite](compare.md) for what `mirqab compare` does.
 | `production_analyze` | true | run each plain `SELECT` once on production with `EXPLAIN (ANALYZE, BUFFERS)` (direct connection only; Metabase skips it); `--no-production-analyze` turns it off for one call |
 | `max_production_mean_ms` | 2000 | skip the production run when the original's production mean time is above this |
 | `max_cost_ratio` | 10 | skip the production run when the rewrite's production estimated cost is more than this times the original's |
-| `min_block_reduction_pct` | 50 | how much staging blocks per call must fall for the verdict `improved` |
-| `production_timeout_ms` | 10000 | `statement_timeout` of each production run (direct connection only) |
+| `min_block_reduction_pct` | 50 | how much staging blocks per call must fall for the verdict `improved`; 0 = they must not rise |
+| `production_timeout_ms` | 10000 | `statement_timeout` of each production run (direct connection only); must be above 0 |
+
+In `[review]`, `[trial]` and `[compare]`, a number must be finite and not negative. Days, counts, rows and timeouts must
+be whole; `14.0` and `1e3` count as whole.
+
+**Upgrading.** A config with a zero timeout, a NaN or infinite threshold, or `production_analyze` written as a string
+now stops with an error that names the key. Earlier versions loaded it, which removed the limit or made the check
+meaningless.
 
 ## Slack
 
@@ -417,9 +424,13 @@ free-form questions, the LLM key.
   data only, in plain text. Without an LLM, or when the call fails, the reply is the help text (with one line saying
   why the LLM did not answer).
 - **Limits.** At most 20 answers per thread per hour; the 21st question gets one note, and the thread is not read
-  again until an answer leaves the hour. After a failure in a thread (Slack refuses the reply, or an unexpected
-  error) the thread is left alone for 60 seconds. Every reply is redacted like
-  the rest of Mirqab's output.
+  again until an answer leaves the hour. The LLM is called at most 20 times per hour over all threads and mentions
+  together, failed calls included. Past that, one note is posted for the whole channel, in the thread of the first
+  question refused, at most once an hour. Questions in other threads wait and are answered when a call leaves the
+  hour, unless they are older than `--max-age-minutes` by then; commands still work. Both counts are kept in memory,
+  so they start again with the process (and with every `--once` run). After a failure in a thread (Slack refuses the
+  reply, or an unexpected error) the thread is left alone for 60 seconds. Every reply is redacted like the rest of
+  Mirqab's output.
 - **When the thread has no report** (the review was posted without `files:write`, or by an older Mirqab), it replies
   once that it cannot read the review and which scopes to add.
 
@@ -455,7 +466,15 @@ text) and one line per error, and keeps going. It waits as long as Slack asks af
 stops it cleanly.
 
 The listener polls `conversations.history` and `conversations.replies` with the bot token. It needs no public URL,
-no Events API and no Socket Mode.
+no Events API and no Socket Mode. The first pass reads the channel's last `--days` days, 200 messages per call. After
+that a poll costs one `conversations.history` call however long the history is: it reads the newest 100 messages again,
+with their reply counts, and whatever came after them (a second call only when more than 100 messages arrived between
+two polls). A thread is read only when it has new replies. Threads that start before those 100 messages are checked one
+per poll, in turn, with one small `conversations.replies` call, so a question there can wait up to `--poll-seconds`
+times the number of such threads. After a rate limit a read goes on from the page it had reached.
+
+A read stops at 50 pages (10,000 messages) of a channel or of a thread. Past that it logs a warning once: threads of
+older reviews in that channel, or the questions in that thread, are not answered.
 
 ### Adding scopes to an existing app
 

@@ -18,6 +18,8 @@ import org.junit.jupiter.api.Test;
 
 class ReviewParsingTest {
 
+    private static final Instant DECIDED_AT = Instant.parse("2026-11-09T06:00:00Z");
+
     private static Review review() {
         return MirqabClient.parse(Fixtures.text("review.json"));
     }
@@ -54,7 +56,7 @@ class ReviewParsingTest {
         assertEquals(new LlmInfo("fixture-model", "Two statements take most of the database time."), review.llm());
         assertEquals(new TrialSummary("staging", "staging.internal:5432", "mirqab_trial", 2, 2, 0, 0, null, List.of(), 0),
                 review.trial());
-        assertEquals(new SlackDelivery(true, 11, null), review.slack());
+        assertEquals(new SlackDelivery(true, 11, null, null, null, List.of(), null), review.slack());
         assertEquals(new Hypopg("1.4.5", "1.4.5", true, null, null), review.hypopg());
     }
 
@@ -217,7 +219,8 @@ class ReviewParsingTest {
         assertEquals(previous, worse.previousReviewAt());
         assertEquals(FollowupStatus.APPLIED, worse.status());
         assertEquals("IX_CheckoutSessions_ConnectionId", worse.index());
-        assertEquals(new Followup.Decision(Followup.DecisionKind.PR, null, "https://github.com/example/shop/pull/41"),
+        assertEquals(new Followup.Decision(Followup.DecisionKind.PR, null, "https://github.com/example/shop/pull/41",
+                        DECIDED_AT),
                 worse.decision());
         assertEquals(Followup.Result.WORSE, worse.result());
         assertEquals(new Followup.PerCall(12.0, 480.0), worse.before());
@@ -242,7 +245,7 @@ class ReviewParsingTest {
 
         Followup declined = followups.get(2);
         assertEquals(FollowupStatus.DECLINED, declined.status());
-        assertEquals(new Followup.Decision(Followup.DecisionKind.DECLINED, "cached in app instead", null),
+        assertEquals(new Followup.Decision(Followup.DecisionKind.DECLINED, "cached in app instead", null, DECIDED_AT),
                 declined.decision());
         assertEquals(Followup.Result.NO_CLEAR_CHANGE, declined.result());
         assertNull(declined.readMsSavedPerDay());
@@ -576,11 +579,11 @@ class ReviewParsingTest {
     void readsTheProjections() {
         Review review = review();
         ProjectionTotal total = review.projection();
-        assertEquals(19.544, total.shareSavedPct());
+        assertEquals(19.49, total.shareSavedPct());
         assertEquals(15.851, total.ceilingSharePct());
         assertEquals(2, total.findingsEstimated());
         assertEquals(2, total.findingsWithCeiling());
-        assertTrue(total.sentence().startsWith("Expected if every suggestion is applied: ~20% of database time"));
+        assertTrue(total.sentence().startsWith("Expected if every suggestion is applied: ~19% of database time"));
 
         Projection refused = review.findings().get(0).indexProjection();
         assertEquals(ProjectionKind.INDEX, refused.kind());
@@ -593,10 +596,11 @@ class ReviewParsingTest {
         assertEquals(ProjectionConfidence.NORMAL, index.confidence());
         assertFalse(index.ceiling());
         assertEquals(25000.0, index.blocksPerCallBefore());
-        assertEquals(47.0, index.blocksPerCallAfter());
+        assertEquals(115.385, index.blocksPerCallAfter());
         assertEquals(1.1, index.blocksPerRow());
         assertEquals(40.0, index.rowsEstimateAfter());
-        assertNull(index.reason());
+        assertEquals("Capped at the 99.5% of the statement's blocks that staging measured the index to save.",
+                index.reason());
         assertTrue(index.counted());
         assertNull(review.findings().get(1).option());
 
@@ -747,5 +751,178 @@ class ReviewParsingTest {
         assertEquals(StatisticsTrialStatus.NOT_REPRODUCED,
                 MirqabClient.parse(notReproduced.toString()).findings().get(1).statistics().trial().status());
         assertEquals(UsageWindowKind.UNKNOWN, review.hygiene().usageWindow().kind());
+    }
+
+    @Test
+    void readsTheMeasuredRun() {
+        List<Finding> findings = review().findings();
+
+        MeasuredRun measured = findings.get(1).measured();
+        assertEquals(MeasuredRun.Status.MEASURED, measured.status());
+        assertNull(measured.reason());
+        assertEquals("most common values from production's pg_stats", measured.sampleValues());
+        assertEquals(412.0, measured.ms());
+        assertEquals(60000.0, measured.blocks());
+        assertEquals(58200.0, measured.blocksRead());
+        assertNull(measured.ioMs());
+        assertEquals(12.0, measured.rows());
+        assertEquals(0.0, measured.tempBlocks());
+        assertEquals("Gather", measured.topNode());
+        assertEquals(List.of(new MeasuredRun.Node("Seq Scan", "orders", null, null, 3.0, 4.0, 12.0, 1_999_989.0, null,
+                60000.0, 20000.0, 100.0)), measured.nodes());
+        assertEquals(2, measured.observations().size());
+        assertEquals("disk_bound", measured.observations().get(1).kind());
+        assertEquals("97% of blocks came from disk.", measured.observations().get(1).shortSentence());
+        assertTrue(measured.observations().get(1).sentence().startsWith("Most blocks came from disk:"));
+        assertEquals(List.of(), measured.disagreements());
+        assertEquals(Boolean.TRUE, measured.ruleSupported());
+        assertEquals(Boolean.TRUE, measured.candidateSupported());
+        assertEquals("Seq Scan on orders removes 1,999,989 rows by its filter to return 12.", measured.summary());
+        assertTrue(measured.caveat().startsWith("One run with one set of parameter values"));
+
+        MeasuredRun skipped = findings.get(0).measured();
+        assertEquals(MeasuredRun.Status.SKIPPED, skipped.status());
+        assertEquals("only a plain SELECT runs on production, and this is an UPDATE", skipped.reason());
+        assertNull(skipped.candidateSupported());
+        assertEquals("order_items_order_id_idx", findings.get(3).measured().nodes().get(2).index());
+        assertEquals(0.0, findings.get(3).measured().nodes().get(2).heapFetches());
+        assertNull(MirqabClient.parse(Fixtures.text("review-statistics.json")).findings().get(0).measured());
+    }
+
+    @Test
+    void readsAMeasuredPlanThatDoesNotSupportTheCandidate() {
+        ObjectNode doc = Fixtures.tree("review.json");
+        ObjectNode measured = (ObjectNode) doc.get("findings").get(1).get("measured");
+        measured.put("rule_supported", false).put("candidate_supported", false);
+        measured.putArray("disagreements").addObject().put("table", "orders").put("planned", "Seq Scan")
+                .put("measured", "Index Scan").put("sentence", "The measured plan reads orders with an Index Scan.");
+        ((ObjectNode) doc.get("findings").get(0).get("measured")).put("status", "measured_twice");
+
+        List<Finding> findings = MirqabClient.parse(doc.toString()).findings();
+
+        assertEquals(Boolean.FALSE, findings.get(1).measured().ruleSupported());
+        assertEquals(Boolean.FALSE, findings.get(1).measured().candidateSupported());
+        assertEquals(List.of(new MeasuredRun.Disagreement("orders", "Seq Scan", "Index Scan",
+                "The measured plan reads orders with an Index Scan.")), findings.get(1).measured().disagreements());
+        assertEquals(MeasuredRun.Status.UNKNOWN, findings.get(0).measured().status());
+        assertEquals(MeasuredRun.Status.FAILED, MeasuredRun.Status.fromJson("failed"));
+    }
+
+    @Test
+    void readsTheRewriteDecisionAndAttemptsOfAFinding() {
+        List<Finding> findings = review().findings();
+
+        assertEquals(new Followup.Decision(Followup.DecisionKind.PR, null, "https://github.com/example/shop/pull/42",
+                DECIDED_AT), findings.get(1).decision());
+        assertEquals(new Followup.Decision(Followup.DecisionKind.DECLINED, "cached in app instead", null, DECIDED_AT),
+                findings.get(2).decision());
+        assertNull(findings.get(3).decision());
+        assertEquals(new Rewrite("repeated_lookup", "The plan runs the same lookup on order_items 3 times per call; "
+                + "one join or one subquery reads it once."), findings.get(3).rewrite());
+        assertNull(findings.get(1).rewrite());
+        assertEquals(List.of(new Attempt("index", "needs an index with included columns",
+                Instant.parse("2026-11-22T00:00:00Z"))), findings.get(3).attempts());
+        assertEquals(List.of(), findings.get(1).attempts());
+    }
+
+    @Test
+    void readsIndexEvidence() {
+        ObjectNode doc = Fixtures.tree("review.json");
+        ObjectNode evidence = ((ObjectNode) doc.get("findings").get(1)).putObject("index_evidence");
+        evidence.put("candidate", "CREATE INDEX CONCURRENTLY x ON orders (customer_id);").put("table", "orders")
+                .put("role", "app").put("queryid", "103").put("all_visible", 0.97).put("writes", 5_000_000_000L)
+                .put("runs", 5);
+        evidence.putArray("overlaps").add("orders_customer_id_idx");
+        ArrayNode pairs = evidence.putArray("pairs");
+        for (String group : List.of("p95", "huge")) {
+            ObjectNode pair = pairs.addObject().put("group", group);
+            for (String side : List.of("before", "after")) {
+                pair.putObject(side).put("rows", 12).put("ms", side.equals("before") ? 20.5 : 0.5).put("max_ms", 21.5)
+                        .put("blocks", 40).put("reads", 3).put("heap", 2).put("removed", 7);
+            }
+        }
+        ((ObjectNode) doc.get("findings").get(0)).putObject("index_evidence").put("reason", "candidate not used");
+
+        List<Finding> findings = MirqabClient.parse(doc.toString()).findings();
+
+        IndexEvidence.Sample before = new IndexEvidence.Sample(12, 20.5, 21.5, 40, 3, 2, 7);
+        IndexEvidence.Sample after = new IndexEvidence.Sample(12, 0.5, 21.5, 40, 3, 2, 7);
+        assertEquals(new IndexEvidence("CREATE INDEX CONCURRENTLY x ON orders (customer_id);", "orders", "app", "103",
+                null, 0.97, 5_000_000_000L, 5, List.of("orders_customer_id_idx"),
+                List.of(new IndexEvidence.Pair(IndexEvidence.Group.P95, before, after),
+                        new IndexEvidence.Pair(IndexEvidence.Group.UNKNOWN, before, after))),
+                findings.get(1).indexEvidence());
+        assertEquals(new IndexEvidence(null, null, null, null, "candidate not used", null, null, null, List.of(),
+                List.of()), findings.get(0).indexEvidence());
+        assertNull(findings.get(2).indexEvidence());
+    }
+
+    @Test
+    void readsWhereTheReviewWasPosted() {
+        ObjectNode doc = Fixtures.tree("review.json");
+        ObjectNode slack = (ObjectNode) doc.get("slack");
+        slack.put("channel_id", "C0123").put("thread_ts", "1764230400.000100")
+                .put("not_attached", "the bot lacks files:write");
+        slack.putArray("attached").add("mirqab-slides.html").add("mirqab-details.html");
+
+        assertEquals(new SlackDelivery(true, 11, null, "C0123", "1764230400.000100",
+                List.of("mirqab-slides.html", "mirqab-details.html"), "the bot lacks files:write"),
+                MirqabClient.parse(doc.toString()).slack());
+    }
+
+    @Test
+    void readsDocumentsWithoutMeasuredRunsDecisionsAndSlackThreads() {
+        ObjectNode doc = Fixtures.tree("review.json");
+        ((ObjectNode) doc.get("slack")).remove(List.of("channel_id", "thread_ts", "attached", "not_attached"));
+        for (JsonNode finding : doc.get("findings")) {
+            ((ObjectNode) finding).remove(List.of("measured", "rewrite", "decision", "attempts"));
+        }
+        ((ObjectNode) doc.get("followups").get(0).get("decision")).remove("decided_at");
+
+        Review review = MirqabClient.parse(doc.toString());
+
+        assertEquals(new SlackDelivery(true, 11, null, null, null, List.of(), null), review.slack());
+        for (Finding finding : review.findings()) {
+            assertNull(finding.measured());
+            assertNull(finding.rewrite());
+            assertNull(finding.decision());
+            assertEquals(List.of(), finding.attempts());
+        }
+        assertEquals(Followup.DecisionKind.PR, review.followups().get(0).decision().kind());
+        assertNull(review.followups().get(0).decision().decidedAt());
+    }
+
+    @Test
+    void buildsAFindingWithoutTheNewerFields() {
+        Finding finding = new Finding(1, "SELECT on orders", "SELECT", List.of("orders"), "app", "103",
+                "seq_scan_big_table", "headline", "reason", "explanation", 19.5, 1000L, 71.0, 140.0, 25000.0, 1.0, 0.62,
+                List.of("flag"), null, "generic plan", "SELECT 1", null, null, null, null, null, null, true);
+
+        assertEquals("SELECT on orders", finding.label());
+        assertEquals(true, finding.isNew());
+        assertNull(finding.rewrite());
+        assertNull(finding.measured());
+        assertNull(finding.decision());
+        assertEquals(List.of(), finding.attempts());
+        assertNull(finding.indexEvidence());
+    }
+
+    @Test
+    void buildsASlackDeliveryWithoutTheNewerFields() {
+        SlackDelivery slack = new SlackDelivery(false, 0, "channel_not_found");
+
+        assertEquals("channel_not_found", slack.error());
+        assertNull(slack.channelId());
+        assertNull(slack.threadTs());
+        assertEquals(List.of(), slack.attached());
+        assertNull(slack.notAttached());
+    }
+
+    @Test
+    void buildsADecisionWithoutTheTimeItWasRecorded() {
+        Followup.Decision decision = new Followup.Decision(Followup.DecisionKind.DECLINED, "cached in app instead", null);
+
+        assertEquals("cached in app instead", decision.reason());
+        assertNull(decision.decidedAt());
     }
 }

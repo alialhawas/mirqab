@@ -191,3 +191,66 @@ def test_confirmed_target_must_be_text(tmp_path):
     path.write_text("[trial]\nconfirmed_target = 5\n")
     with pytest.raises(ConfigError, match="confirmed_target"):
         load_config(path, env={})
+
+
+TIMEOUTS = [("review", "measure_timeout_ms"), ("trial", "statement_timeout_ms"), ("trial", "build_timeout_s"),
+            ("compare", "production_timeout_ms")]
+POSITIVE = [("review", "measure_max_mean_ms")]
+WHOLE_OR_ZERO = [("review", "period_days"), ("review", "min_calls"), ("review", "max_findings"),
+                 ("review", "unused_index_days"), ("review", "big_table_rows"), ("trial", "runs")]
+NUMBER_OR_ZERO = [("review", "min_time_share_pct"), ("review", "unused_index_min_mb"),
+                  ("compare", "max_production_mean_ms"), ("compare", "max_cost_ratio"),
+                  ("compare", "min_block_reduction_pct")]
+NEVER_VALID = ["-1", "-0.5", "inf", "-inf", "nan", "true", "false", '"14"']
+
+
+@pytest.mark.parametrize("section, key, value", [
+    pytest.param(section, key, value, id=f"{section}.{key} = {value}")
+    for keys, values in ((TIMEOUTS, [*NEVER_VALID, "0", "0.0", "14.5"]), (POSITIVE, [*NEVER_VALID, "0", "0.0"]),
+                         (WHOLE_OR_ZERO, [*NEVER_VALID, "14.5"]), (NUMBER_OR_ZERO, NEVER_VALID))
+    for section, key in keys for value in values
+])
+def test_a_number_out_of_range_is_refused(tmp_path, section, key, value):
+    path = tmp_path / "c.toml"
+    path.write_text(f"[{section}]\n{key} = {value}\n")
+    with pytest.raises(ConfigError, match=rf"\[{section}\] {key} in .* must be "):
+        load_config(path, env={})
+
+
+WHOLE = [("7", 7), ("14.0", 14), ("1e3", 1000)]
+
+
+@pytest.mark.parametrize("section, key, value, expected", [
+    pytest.param(section, key, value, expected, id=f"{section}.{key} = {value}")
+    for keys, values in ((TIMEOUTS, WHOLE), (POSITIVE, [("1", 1), ("0.5", 0.5)]),
+                         (WHOLE_OR_ZERO, [*WHOLE, ("0", 0), ("0.0", 0)]),
+                         (NUMBER_OR_ZERO, [("0", 0), ("0.0", 0.0), ("0.5", 0.5), ("7", 7)]))
+    for section, key in keys for value, expected in values
+])
+def test_a_number_in_range_is_loaded(tmp_path, section, key, value, expected):
+    path = tmp_path / "c.toml"
+    path.write_text(f"[{section}]\n{key} = {value}\n")
+    loaded = getattr(getattr(load_config(path, env={}), section), key)
+    assert (loaded, type(loaded)) == (expected, type(expected))
+
+
+SWITCHES = [("trial", "confirmed_not_production"), ("trial", "index_evidence"), ("compare", "production_analyze")]
+
+
+@pytest.mark.parametrize("section, key, value", [
+    pytest.param(section, key, value, id=f"{section}.{key} = {value}")
+    for section, key in SWITCHES for value in ('"false"', "0", "1", "[]")
+])
+def test_a_switch_that_is_not_true_or_false_is_refused(tmp_path, section, key, value):
+    path = tmp_path / "c.toml"
+    path.write_text(f"[{section}]\n{key} = {value}\n")
+    with pytest.raises(ConfigError, match=rf"\[{section}\] {key} in .* must be true or false"):
+        load_config(path, env={})
+
+
+@pytest.mark.parametrize("section, key", SWITCHES)
+@pytest.mark.parametrize("value", [True, False])
+def test_a_switch_is_loaded(tmp_path, section, key, value):
+    path = tmp_path / "c.toml"
+    path.write_text(f"[{section}]\n{key} = {str(value).lower()}\n")
+    assert getattr(getattr(load_config(path, env={}), section), key) is value

@@ -399,7 +399,7 @@
         "counted": {"type": "boolean", "description": "false: an index estimate left out of the review's total, for not_counted_reason. Always true for statistics and options."},
         "not_counted_reason": {
           "enum": ["staging_not_used", "staging_no_gain", "underestimated_rows", "untested", null],
-          "description": "Why an index estimate is not counted; null when it is. staging_not_used: staging's planner did not use the index and the production planner gave no answer. staging_no_gain: staging used it, measured at least 10 blocks per call before the index, and blocks did not fall. underestimated_rows: the planner's row estimate for the scan is known to be too low and no dependency-corrected count exists, so blocks_per_call_after is the low end and blocks_per_call_before the high end. untested: neither the production planner nor staging showed the index in use. A client that meets a value it does not know reads it as unknown. Absent in documents of earlier engines."
+          "description": "Why an index estimate is not counted; null when it is. staging_not_used: staging's planner did not use the index and the production planner gave no answer. staging_no_gain: staging used it, measured at least 10 blocks per call before the index, and blocks did not fall; or the statement ran past the time limit on staging with the index. underestimated_rows: the planner's row estimate for the scan is known to be too low and no dependency-corrected count exists, so blocks_per_call_after is the low end and blocks_per_call_before the high end. untested: neither the production planner nor staging showed the index in use. A client that meets a value it does not know reads it as unknown. Absent in documents of earlier engines."
         },
         "sentence": {"type": "string"}
       }
@@ -619,7 +619,7 @@
         "decision": {"oneOf": [{"$ref": "#/$defs/decision"}, {"type": "null"}]},
         "result": {
           "enum": ["improved", "worse", "mixed", "too_early", "no_clear_change", null],
-          "description": "Per-call numbers of the previous review against this period: mixed when one metric got worse while the other fell by at least 25%, too_early when the window since after_since has less than 3 days of data for the statement, no_clear_change when neither improved (a fall of at least 50%) nor any of the others; null when the statement no longer runs."
+          "description": "Per-call numbers of the previous review against this period: mixed when one metric got worse while the other fell by at least 25%, too_early when the window since after_since has less than 3 days of data for the statement or fewer than 30 calls of it, or includes calls from before the new index existed, no_clear_change when neither improved (a fall of at least 50%) nor any of the others; null when the statement no longer runs."
         },
         "before": {"oneOf": [{"$ref": "#/$defs/perCall"}, {"type": "null"}], "description": "The previous review's numbers."},
         "after": {"oneOf": [{"$ref": "#/$defs/perCall"}, {"type": "null"}], "description": "The numbers since after_since, or null."},

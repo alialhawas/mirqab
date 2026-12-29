@@ -20,7 +20,9 @@ class MirqabOptionsTest {
 
         assertEquals(List.of("mirqab"), options.command());
         assertFalse(options.postToSlack());
+        assertFalse(options.storeReview());
         assertTrue(options.llm());
+        assertTrue(options.hypothetical());
         assertNull(options.trial());
         assertNull(options.periodDays());
         assertNull(options.configPath());
@@ -28,6 +30,7 @@ class MirqabOptionsTest {
         assertNull(options.reportPath());
         assertNull(options.workingDirectory());
         assertEquals(Duration.ofMinutes(15), options.timeout());
+        assertEquals(Duration.ofSeconds(60), options.stopGracePeriod());
         assertTrue(options.environment().isEmpty());
         assertEquals(List.of("mirqab", "run", "--json", "--dry-run"), options.commandLine());
     }
@@ -51,6 +54,28 @@ class MirqabOptionsTest {
     }
 
     @Test
+    void selectsTheFlagsForPostingStoringAndHypotheticalIndexes() {
+        assertEquals(List.of("--dry-run"), flags(false, false, true));
+        assertEquals(List.of("--no-slack"), flags(false, true, true));
+        assertEquals(List.of(), flags(true, false, true));
+        assertEquals(List.of(), flags(true, true, true));
+        assertEquals(List.of("--dry-run", "--no-hypothetical"), flags(false, false, false));
+        assertEquals(List.of("--no-slack", "--no-hypothetical"), flags(false, true, false));
+        assertEquals(List.of("--no-hypothetical"), flags(true, false, false));
+    }
+
+    private static List<String> flags(boolean postToSlack, boolean storeReview, boolean hypothetical) {
+        List<String> line = MirqabOptions.builder()
+                .postToSlack(postToSlack)
+                .storeReview(storeReview)
+                .hypothetical(hypothetical)
+                .build()
+                .commandLine();
+        assertEquals(List.of("mirqab", "run", "--json"), line.subList(0, 3));
+        return line.subList(3, line.size());
+    }
+
+    @Test
     void validatesItsInput() {
         MirqabOptions.Builder builder = MirqabOptions.builder();
 
@@ -58,6 +83,7 @@ class MirqabOptionsTest {
         assertThrows(IllegalArgumentException.class, () -> builder.periodDays(0));
         assertThrows(IllegalArgumentException.class, () -> builder.timeout(Duration.ZERO));
         assertThrows(IllegalArgumentException.class, () -> builder.timeout(Duration.ofSeconds(-1)));
+        assertThrows(IllegalArgumentException.class, () -> builder.stopGracePeriod(Duration.ofSeconds(-1)));
         assertThrows(NullPointerException.class, () -> builder.environment("KEY", null));
     }
 

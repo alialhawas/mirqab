@@ -2,7 +2,7 @@ import json
 import re
 from datetime import UTC, datetime
 
-from mirqab.analyze.params import ColumnTypes, substitute_params
+from mirqab.analyze.params import ColumnType, ColumnTypes, substitute_params
 from mirqab.analyze.plans import normalize_plan, rewrite_as_select
 from mirqab.analyze.sqltext import PLANNABLE_KINDS, analyze_sql, bare_name
 from mirqab.models import (
@@ -82,7 +82,8 @@ SELECT t.relid::bigint AS relid,
        t.seq_scan, t.seq_tup_read, COALESCE(t.idx_scan, 0) AS idx_scan,
        t.last_autovacuum
   FROM pg_stat_user_tables t
-  JOIN pg_class c ON c.oid = t.relid"""
+  JOIN pg_class c ON c.oid = t.relid
+ WHERE t.schemaname !~ '^pg_(temp_|toast)'"""
 
 INDEXES_SQL = """/* mirqab:indexes */
 SELECT i.indexrelid::bigint AS index_id,
@@ -111,6 +112,12 @@ SELECT i.indexrelid::bigint AS index_id,
        (SELECT json_agg(oc.opcname::text ORDER BY k.ord)::text
           FROM unnest(i.indclass::oid[]) WITH ORDINALITY AS k(opc, ord)
           JOIN pg_opclass oc ON oc.oid = k.opc) AS opclasses,
+       (SELECT json_agg(k.option ORDER BY k.ord)::text
+          FROM unnest(i.indoption::int2[]) WITH ORDINALITY AS k(option, ord)) AS sort_options,
+       (SELECT json_agg(COALESCE(cn.nspname || '.' || co.collname, '') ORDER BY k.ord)::text
+          FROM unnest(i.indcollation::oid[]) WITH ORDINALITY AS k(coll, ord)
+          LEFT JOIN pg_collation co ON co.oid = k.coll
+          LEFT JOIN pg_namespace cn ON cn.oid = co.collnamespace) AS collations,
        (i.indexprs IS NOT NULL) AS has_expressions
   FROM pg_stat_user_indexes s
   JOIN pg_index i ON i.indexrelid = s.indexrelid
@@ -148,7 +155,8 @@ SELECT s.schemaname AS schema,
   FROM pg_stats s
  WHERE s.tablename IN ({tables})
    AND s.attname IN ({columns})
-   AND s.schemaname NOT IN ('pg_catalog', 'information_schema')"""
+   AND s.schemaname NOT IN ('pg_catalog', 'information_schema')
+   AND s.schemaname !~ '^pg_(temp_|toast)'"""
 
 EXTENDED_STATS_SQL = """/* mirqab:extended_stats */
 SELECT n.nspname AS schema,
@@ -172,7 +180,20 @@ SELECT n.nspname AS schema,
        c.relname AS table_name,
        a.attnum::int AS position,
        a.attname AS column_name,
-       format_type(a.atttypid, a.atttypmod) AS data_type
+       format_type(a.atttypid, a.atttypmod) AS data_type,
+       (WITH RECURSIVE base AS (
+               SELECT t.typbasetype AS type, t.typtypmod AS typmod
+                 FROM pg_type t
+                WHERE t.oid = a.atttypid AND t.typtype = 'd'
+                UNION ALL
+               SELECT t.typbasetype, t.typtypmod
+                 FROM base b
+                 JOIN pg_type t ON t.oid = b.type
+                WHERE t.typtype = 'd')
+        SELECT format_type(b.type, b.typmod)
+          FROM base b
+          JOIN pg_type t ON t.oid = b.type
+         WHERE t.typtype <> 'd') AS base_type
   FROM pg_attribute a
   JOIN pg_class c ON c.oid = a.attrelid
   JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -180,6 +201,7 @@ SELECT n.nspname AS schema,
    AND NOT a.attisdropped
    AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
    AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+   AND n.nspname !~ '^pg_(temp_|toast)'
    AND c.relname IN ({names})"""
 
 
@@ -315,6 +337,7 @@ def indexes(source: Source, info: ServerInfo) -> list[IndexInfo]:
         backs_constraint=to_bool(r["backs_constraint"]), method=str(r["method"]),
         predicate=r.get("predicate") or None, columns=to_list(r["columns"]), opclasses=to_list(r["opclasses"]),
         has_expressions=to_bool(r["has_expressions"]), include=to_list(r.get("include_columns")),
+        sort_options=to_list(r.get("sort_options")), collations=to_list(r.get("collations")),
     ) for r in rows]
 
 
@@ -378,7 +401,8 @@ def columns(source: Source, table_names: list[str]) -> ColumnTypes:
     for r in rows:
         key = (str(r["table_name"]), str(r["column_name"]))
         if r["schema"] == "public" or key not in types:
-            types[key] = str(r["data_type"])
+            declared, base = str(r["data_type"]), r.get("base_type")
+            types[key] = ColumnType(declared, str(base)) if base else declared
     return types
 
 

@@ -55,11 +55,14 @@ it with `MirqabClient.parse(String)` or `MirqabClient.parse(InputStream)`.
 | `configPath(Path)` | engine default (`~/.config/mirqab/config.toml`) | `--config` |
 | `statePath(Path)` | engine default (`~/.local/state/mirqab/state.db`) | `--state` |
 | `periodDays(Integer)` | the configured period | `--period-days` |
-| `postToSlack(boolean)` | `false` | `false` passes `--dry-run` (nothing is sent) |
+| `postToSlack(boolean)` | `false` | `false` passes `--dry-run` (or `--no-slack` with `storeReview`); `true` lets the engine post, which also stores the review |
+| `storeReview(boolean)` | `false` | `true` passes `--no-slack`: run and store the review without posting; no effect with `postToSlack` |
 | `trial(Boolean)` | `null`: the engine decides (it skips trials in a dry run) | `true` → `--trial`, `false` → `--no-trial` |
 | `llm(boolean)` | `true` | `false` passes `--no-llm` |
+| `hypothetical(boolean)` | `true` (as configured) | `false` passes `--no-hypothetical` (engine 0.5.0 or newer) |
 | `reportPath(Path)` | `mirqab-YYYY-MM-DD.md` in the working directory | `--output` |
 | `timeout(Duration)` | 15 minutes | the process tree is stopped when it runs longer |
+| `stopGracePeriod(Duration)` | 60 seconds | how long the engine may clean up after the timeout or an interrupt before it is killed |
 | `environment(Map)` / `environment(name, value)` | none | added to the inherited environment; use it for secrets such as `MIRQAB_METABASE_API_KEY`, `MIRQAB_POSTGRES_DSN`, `MIRQAB_SLACK_TOKEN`, `MIRQAB_LLM_API_KEY`, `MIRQAB_TRIAL_DSN` |
 | `workingDirectory(Path)` | this process's | where relative paths and the default report land |
 
@@ -69,7 +72,8 @@ The values in `environment` never appear in exception messages or in `MirqabOpti
 
 ## The result
 
-`Review` mirrors the JSON document field by field, in camelCase (`share_pct` → `sharePct()`). Timestamps
+`Review` mirrors the JSON document field by field, in camelCase (`share_pct` → `sharePct()`; `new` is
+`isNew()` and `short` is `shortSentence()`). Timestamps
 are `Instant`, nullable numbers are boxed (`Double`, `Long`), everything else that may be absent is
 `null` (for example `period()` and `llm()` on a review that stopped early, `Finding.trial()` when no
 candidate was tried), and every list is immutable and never `null`.
@@ -84,6 +88,19 @@ newer engine that adds fields keeps working; a document whose `schema` is not `1
 `after()`, `readMsSavedPerDay()` and `writeMsAddedPerDay()` for an applied index, the recorded `decision()`, `notes()`,
 and `revertSql()` when Mirqab suggests dropping an applied index again. Unknown
 values map to `UNKNOWN`.
+
+Follow-ups need a stored review. The default options make a dry run, which stores none, so `followups()` stays empty
+unless something else writes the same state database. Use `storeReview(true)` to keep history without Slack, or
+`postToSlack(true)` to post as well. Neither is a dry run, so a configured staging trial then runs unless you set
+`trial(false)`.
+
+`Finding.measured()` is one measured run of the statement on the reviewed database (`MeasuredRun.Status`: `MEASURED`,
+`SKIPPED`, `FAILED`, or `UNKNOWN`). Check `measured().candidateSupported()` before proposing `candidateIndex()`: `false`
+means the measured plan does not use the access path the candidate rests on. `Finding.decision()` is the decision the
+team recorded, `Finding.rewrite()` is set when the fix is rewriting the statement, `Finding.attempts()` lists automatic
+attempts that opened no pull request, and `Finding.indexEvidence()` holds the paired staging measurements of the
+optional probe. `slack().channelId()`, `threadTs()`, `attached()` and `notAttached()` say where the review was posted.
+Documents of older engines give `null` or an empty list for these.
 
 `Finding.hypothetical()` says what the reviewed database's own planner did with the candidate index created as a
 hypopg hypothetical index (`null` when the finding has no candidate): a `HypotheticalStatus` (`WOULD_USE`,
@@ -123,9 +140,13 @@ Every failure is an unchecked `MirqabException` or one of its subclasses:
 | `EngineStartException` | the engine could not be started (not installed, not on the `PATH`); the message says how to install it |
 | `EngineErrorException` | the engine printed `{"schema": 1, "error": "…"}`: configuration, connection or read-only check failed. `engineMessage()`, `exitCode()` |
 | `EngineFailedException` | the engine exited without a usable document (a crash, an engine older than 0.4.0 without `--json`, invalid output). `exitCode()`, `stderrTail()` (the last 20 lines of stderr, also in the message) |
-| `EngineTimeoutException` | the run took longer than `timeout`; the engine and its child processes were stopped (SIGTERM, then a forced kill after 10 seconds) |
+| `EngineTimeoutException` | the run took longer than `timeout`; the engine and its child processes were stopped (SIGTERM, then a forced kill after `stopGracePeriod`) |
 | `UnsupportedSchemaException` | the document's `schema` is missing or not `1`; use a client version that matches the engine |
 | `MirqabException` | a document given to `parse` is not JSON or lacks a required field; the working directory does not exist; the calling thread was interrupted |
+
+A run that times out can take `stopGracePeriod` longer than `timeout`. A staging trial needs the grace period to drop its
+index; without it a `mirqab_trial_*` index can stay on the staging database until the next trial. On Windows the engine
+is killed at once. One trial index build alone may take 10 minutes, so raise `timeout` when trials run.
 
 When the engine exits with a non-zero code but still prints a complete review, as it does when posting
 to Slack fails, `run` returns the review. Check `review.slack().error()`:
@@ -152,7 +173,8 @@ cd clients/java
 ```
 
 The tests read the shared example documents in [`../fixtures/`](../fixtures), which the engine's own
-test suite keeps in sync with the schema.
+test suite keeps in sync with the schema. `SchemaTest` compares the records with `docs/review.schema.json` and fails
+when a property has no counterpart.
 
 ## Dependency
 

@@ -53,11 +53,14 @@ interface to mock in your own tests.
 | `ConfigPath` | engine default | `--config` |
 | `StatePath` | engine default | `--state` |
 | `PeriodDays` | configured period | `--period-days` (at least 1) |
-| `PostToSlack` | `false` | `false` passes `--dry-run`; `true` lets the engine post |
+| `PostToSlack` | `false` | `false` passes `--dry-run` (or `--no-slack` with `StoreReview`); `true` lets the engine post, which also stores the review |
+| `StoreReview` | `false` | `true` → `--no-slack`: run and store the review without posting; no effect with `PostToSlack` |
 | `Trial` | `null` (engine default) | `true` → `--trial`, `false` → `--no-trial` |
 | `Llm` | `true` | `false` → `--no-llm` |
+| `Hypothetical` | `true` (as configured) | `false` → `--no-hypothetical` (engine 0.5.0 or newer) |
 | `ReportPath` | `mirqab-YYYY-MM-DD.md` | `--output` |
-| `Timeout` | 15 minutes | the process tree is killed when it runs longer |
+| `Timeout` | 15 minutes | the process tree is stopped when it runs longer |
+| `StopGracePeriod` | 60 seconds | how long the engine may clean up after the timeout or a cancellation before it is killed |
 | `Environment` | none | extra variables for the engine (secrets such as `MIRQAB_METABASE_API_KEY`); `null` removes one |
 | `WorkingDirectory` | current directory | where the engine runs |
 
@@ -76,9 +79,14 @@ Everything except cancellation raises `MirqabException`; `Kind` says what happen
 | `EngineFailed` | non-zero exit without a parseable document; `StandardErrorTail` holds the last 20 stderr lines |
 | `InvalidDocument` | the output is not a valid review (bad JSON, missing or mistyped field) |
 | `UnsupportedSchema` | the document's `schema` is not 1 |
-| `TimedOut` | `Timeout` elapsed; the process tree was killed |
+| `TimedOut` | `Timeout` elapsed; the process tree was stopped |
 
-Cancelling the `CancellationToken` kills the process tree and throws `OperationCanceledException`.
+Cancelling the `CancellationToken` stops the process tree and throws `OperationCanceledException`. On Linux and macOS
+a timeout or cancellation sends SIGTERM and kills what is still running after `StopGracePeriod`, so the call can take
+that much longer. A staging trial needs the grace period to drop its index; without it a `mirqab_trial_*` index can
+stay on the staging database until the next trial. On Windows the process tree is killed at once. One trial index build
+alone may take 10 minutes, so raise `Timeout` when trials run.
+
 When the engine exits non-zero but still prints a full review (for example the Slack post failed), the
 review is returned; check `review.Slack.Error`. Exception messages never include the environment you pass.
 
@@ -91,6 +99,19 @@ a `FollowupStatus` (`Applied`, `Declined`, `InProgress`, `Stopped`, `Open`), a `
 `ReadMsSavedPerDay` and `WriteMsAddedPerDay` for an applied index, the recorded `Decision`, `Notes`, and `RevertSql`
 when Mirqab suggests dropping an applied index again. Unknown values become
 `Unknown`.
+
+Follow-ups need a stored review. The default options make a dry run, which stores none, so `Followups` stays empty
+unless something else writes the same state database. Set `StoreReview = true` to keep history without Slack, or
+`PostToSlack = true` to post as well. Neither is a dry run, so a configured staging trial then runs unless
+`Trial = false`.
+
+`Finding.Measured` is one measured run of the statement on the reviewed database (`MeasuredRunStatus`: `Measured`,
+`Skipped`, `Failed`, or `Unknown`). Check `Measured.CandidateSupported` before proposing `CandidateIndex`: `false` means
+the measured plan does not use the access path the candidate rests on. `Finding.Decision` is the decision the team
+recorded, `Finding.Rewrite` is set when the fix is rewriting the statement, `Finding.Attempts` lists automatic attempts
+that opened no pull request, and `Finding.IndexEvidence` holds the paired staging measurements of the optional probe.
+`Slack.ChannelId`, `ThreadTs`, `Attached` and `NotAttached` say where the review was posted. Documents of older engines
+give `null` or an empty list for these.
 
 `Finding.Hypothetical` says what the reviewed database's own planner did with the candidate index created as a
 hypopg hypothetical index (`null` when the finding has no candidate): a `HypotheticalStatus` (`WouldUse`,
@@ -130,7 +151,8 @@ dotnet pack clients/dotnet/src/Mirqab.Client/Mirqab.Client.csproj -c Release   #
 ```
 
 The tests parse the shared fixtures in `clients/fixtures/` and run a fake engine (a shell script) to
-check the arguments, errors, timeout and cancellation; the fake-engine tests are skipped on Windows.
+check the arguments, errors, timeout and cancellation. One test compares the types with
+`docs/review.schema.json` and fails when a property has no counterpart; the fake-engine tests are skipped on Windows.
 The test project targets `net9.0`.
 
 ## Status

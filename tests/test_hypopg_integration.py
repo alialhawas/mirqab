@@ -6,7 +6,7 @@ from pathlib import Path
 
 import jsonschema
 import pytest
-from test_integration import Server, docker_available, free_port
+from test_integration import Server, docker_available, run_container
 
 from mirqab import export
 from mirqab import hypothetical as H
@@ -81,13 +81,8 @@ def hypopg_postgres():
     subprocess.run(["docker", "build", "-q", "-t", IMAGE, str(ROOT / "tests" / "docker" / "hypopg")],
                    check=True, capture_output=True, timeout=600)
     name = f"mirqab-it-hypopg-{uuid.uuid4().hex[:8]}"
-    port = free_port()
     try:
-        subprocess.run(
-            ["docker", "run", "-d", "--rm", "--name", name, "-e", "POSTGRES_PASSWORD=pw",
-             "-p", f"127.0.0.1:{port}:5432", IMAGE, "-c", "shared_preload_libraries=pg_stat_statements"],
-            check=True, capture_output=True, timeout=300,
-        )
+        [port] = run_container(name, [5432], "-c", "shared_preload_libraries=pg_stat_statements", image=IMAGE)
         admin = f"postgresql://postgres:pw@127.0.0.1:{port}/postgres"
         deadline = time.time() + 90
         while True:

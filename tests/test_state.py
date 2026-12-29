@@ -103,12 +103,13 @@ def test_pick_previous_takes_the_latest_reading_old_enough_and_after_the_reset()
 
 def test_index_lists_round_trip_and_ones_stored_before_uniqueness_was_kept_still_load():
     store = StateStore(":memory:")
-    unique = StoredIndex("public", "orders", "uq", "btree", ["ref"], "", False, ["text_ops"], [], True, True)
+    unique = StoredIndex("public", "orders", "uq", "btree", ["ref"], "", False, ["text_ops"], [], True, True, [1])
     listed, unlisted = store.save(snap(T0, []), [unique]), store.save(snap(T0, []))
     assert store.snapshot_indexes(listed) == [unique] and store.snapshot_indexes(unlisted) is None
     review_id = store.add_review(StoredReview(0, "k", T0, T0 - timedelta(days=14), T0, indexes=[unique]))
     assert store.load_review(review_id).indexes == [unique]
-    old = {k: v for k, v in vars(unique).items() if k not in ("is_unique", "backs_constraint")}
+    old = {k: v for k, v in vars(unique).items() if k not in ("is_unique", "backs_constraint", "sort_options")}
     store.conn.execute("UPDATE review_indexes SET indexes = ?", (json.dumps([old]),))
     (loaded,) = store.load_review(review_id).indexes
-    assert loaded.name == "uq" and (loaded.is_unique, loaded.backs_constraint) == (False, False)
+    assert loaded.name == "uq" and loaded.sort_options == []
+    assert (loaded.is_unique, loaded.backs_constraint) == (False, False)

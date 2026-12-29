@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import sqlglot
 from sqlglot import exp
 
+from mirqab.analyze.params import base_type
 from mirqab.sqllex import mask_sql, split_comments
 
 SCAN_TYPES = {"Seq Scan", "Index Scan", "Index Only Scan", "Bitmap Heap Scan", "Tid Scan", "Tid Range Scan"}
@@ -174,8 +175,8 @@ _LIMIT_PASS_THROUGH = {"Result", "Gather", "Gather Merge", "Subquery Scan"}
 
 
 def limit_cap(node: PlanNode) -> float | None:
-    """The rows of a LIMIT that stops `node` early: one right above it, with only pass-through nodes between. A
-    Bitmap Index Scan builds its whole bitmap first, so no LIMIT stops it."""
+    """The rows of a LIMIT that stops `node` early: one right above it, with only pass-through nodes that filter
+    nothing between. A Bitmap Index Scan builds its whole bitmap first, so no LIMIT stops it."""
     if node.type == "Bitmap Index Scan":
         return None
     cur = node.parent
@@ -183,7 +184,7 @@ def limit_cap(node: PlanNode) -> float | None:
         if cur.type == "Limit":
             rows = float(cur.data.get("Plan Rows") or 0)
             return rows if rows > 0 else None
-        if cur.type not in _LIMIT_PASS_THROUGH:
+        if cur.type not in _LIMIT_PASS_THROUGH or cur.data.get("Filter"):
             return None
         cur = cur.parent
     return None
@@ -197,7 +198,8 @@ def index_names(node: PlanNode) -> list[str]:
 class Condition:
     """`value_equality_columns`: compared with `=` to a parameter, an expression or an outer column (not a constant).
     `constant_terms`: the conjuncts a partial index can hold (a boolean column, NOT column, IS [NOT] NULL/TRUE/FALSE,
-    `=` or `<>` a constant), rendered for an index; `constant_columns` are their columns."""
+    `=` or `<>` a constant), rendered for an index; `constant_columns` are their columns. `wrapped_columns` are used
+    only inside a function or a cast that a plain index on the column cannot serve."""
     columns: list[str]
     equality_columns: list[str]
     simple: bool
@@ -208,6 +210,7 @@ class Condition:
     constant_terms: list[str] = field(default_factory=list)
     constant_columns: list[str] = field(default_factory=list)
     range_bounds: dict[str, int] = field(default_factory=dict)
+    wrapped_columns: list[str] = field(default_factory=list)
 
 
 def _parse_condition(text: str):
@@ -218,6 +221,9 @@ def _parse_condition(text: str):
         return None
 
 
+_TEXT_TYPES = (exp.DataType.Type.TEXT, exp.DataType.Type.VARCHAR)
+
+
 def _column_name(node: exp.Expression) -> str | None:
     while isinstance(node, (exp.Paren, exp.Cast)):
         node = node.this
@@ -225,6 +231,39 @@ def _column_name(node: exp.Expression) -> str | None:
         ident = node.this
         return ident.this if ident.quoted else ident.this.lower()
     return None
+
+
+def _keeps_index_usable(target: exp.DataType, type_: str | None) -> bool:
+    """Whether a btree on a column of `type_` serves the column cast to `target`: its own type (a domain's base type),
+    or varchar as text and the reverse. A length or precision in the cast changes the value. An unknown type counts as
+    text."""
+    source = None
+    if type_ is not None:
+        try:
+            source = exp.DataType.build(base_type(type_), dialect="postgres")
+        except sqlglot.errors.ParseError:
+            return target.sql(dialect="postgres") == base_type(type_)
+        if target == source:
+            return True
+    if target.expressions:
+        return False
+    if target.this in _TEXT_TYPES:
+        return source is None or source.this in _TEXT_TYPES
+    if target.this == exp.DataType.Type.BPCHAR:
+        return source is not None and source.this in (exp.DataType.Type.CHAR, exp.DataType.Type.BPCHAR)
+    return source is not None and target.this == source.this
+
+
+def _index_column(node: exp.Expression, types: dict[str, str] | None) -> str | None:
+    """The column whose plain index serves this expression: bare, or under casts that keep the index usable."""
+    name = _column_name(node)
+    if name is None:
+        return None
+    while isinstance(node, (exp.Paren, exp.Cast)):
+        if isinstance(node, exp.Cast) and not _keeps_index_usable(node.to, (types or {}).get(name)):
+            return None
+        node = node.this
+    return name
 
 
 def _is_constant(node: exp.Expression) -> bool:
@@ -243,21 +282,22 @@ def _conjuncts(node: exp.Expression) -> list[exp.Expression]:
     return [node]
 
 
-def _simple_predicate(node: exp.Expression) -> bool:
+def _simple_predicate(node: exp.Expression, types: dict[str, str] | None = None) -> bool:
     while isinstance(node, exp.Paren):
         node = node.this
     if isinstance(node, exp.Not):
         inner = node.this
         while isinstance(inner, exp.Paren):
             inner = inner.this
-        return _column_name(inner) is not None or (isinstance(inner, exp.Is) and _simple_predicate(inner))
-    if _column_name(node) is not None:
+        return _index_column(inner, types) is not None or (isinstance(inner, exp.Is)
+                                                           and _simple_predicate(inner, types))
+    if _index_column(node, types) is not None:
         return True
     if isinstance(node, exp.Is):
-        return _column_name(node.this) is not None and isinstance(node.expression, (exp.Null, exp.Boolean))
+        return _index_column(node.this, types) is not None and isinstance(node.expression, (exp.Null, exp.Boolean))
     if isinstance(node, (exp.EQ, exp.NEQ)):
-        return (_column_name(node.left) is not None and _is_constant(node.right)) or \
-               (_column_name(node.right) is not None and _is_constant(node.left))
+        return (_index_column(node.left, types) is not None and _is_constant(node.right)) or \
+               (_index_column(node.right, types) is not None and _is_constant(node.left))
     return False
 
 
@@ -265,7 +305,7 @@ def _clean_for_index(node: exp.Expression) -> exp.Expression:
     def transform(n: exp.Expression) -> exp.Expression:
         if isinstance(n, exp.Column) and n.table:
             return exp.Column(this=n.this.copy())
-        if isinstance(n, exp.Cast) and n.to.this in (exp.DataType.Type.TEXT, exp.DataType.Type.VARCHAR):
+        if isinstance(n, exp.Cast) and (n.to.this in _TEXT_TYPES or _column_name(n) is not None):
             return n.this.copy()
         if isinstance(n, exp.Paren) and isinstance(n.this, (exp.Column, exp.Literal, exp.Paren)):
             return n.this.copy()
@@ -292,8 +332,10 @@ def _outer_column(node: exp.Expression, own: set[str]) -> bool:
     return bool(own) and isinstance(node, exp.Column) and bool(node.table) and node.table not in own
 
 
-def parse_condition(text: str | None, alias: str | None = None, relation: str | None = None) -> Condition:
-    """`alias`/`relation`: the scanned node; columns qualified with any other name are outer references."""
+def parse_condition(text: str | None, alias: str | None = None, relation: str | None = None,
+                    types: dict[str, str] | None = None) -> Condition:
+    """`alias`/`relation`: the scanned node; columns qualified with any other name are outer references. `types`: the
+    type of each column of the scanned table, as far as known."""
     if not text:
         return Condition([], [], True, None)
     own = {n for n in (alias, relation) if n}
@@ -310,7 +352,7 @@ def parse_condition(text: str | None, alias: str | None = None, relation: str | 
     joins: list[str] = []
     for eq in tree.find_all(exp.EQ, bfs=False):
         for side, other in ((eq.left, eq.right), (eq.right, eq.left)):
-            name = _column_name(side)
+            name = _index_column(side, types)
             if not name or _outer_column(side, own):
                 continue
             outer = _outer_column(other, own)
@@ -319,7 +361,7 @@ def parse_condition(text: str | None, alias: str | None = None, relation: str | 
             if outer and name not in joins:
                 joins.append(name)
     parts = _conjuncts(tree)
-    simple = all(_simple_predicate(p) for p in parts)
+    simple = all(_simple_predicate(p, types) for p in parts)
     predicate = None
     if simple:
         rendered = [_clean_for_index(p).sql(dialect="postgres") for p in parts]
@@ -327,8 +369,36 @@ def parse_condition(text: str | None, alias: str | None = None, relation: str | 
         predicate = re.sub(r"^\((.*)\)$", r"\1", predicate) if len(parts) == 1 else predicate
     cond = Condition(columns, equality, simple, predicate, joins)
     for part in parts:
-        _classify_term(part, own, cond)
+        _classify_term(part, own, cond, types)
+    served = {*cond.equality_columns, *cond.range_columns, *cond.constant_columns}
+    for part in parts:
+        for name in _wrapped_columns(part, own, types):
+            if name not in served:
+                _add(cond.wrapped_columns, name)
     return cond
+
+
+def _wrapped_columns(part: exp.Expression, own: set[str], types: dict[str, str] | None) -> list[str]:
+    while isinstance(part, (exp.Paren, exp.Not)):
+        part = part.this
+    if isinstance(part, exp.Or):
+        return []
+    found = []
+    for col in part.find_all(exp.Column, bfs=False):
+        name = _column_name(col)
+        if name is None or _outer_column(col, own):
+            continue
+        top = col
+        while top is not part and isinstance(top.parent, (exp.Paren, exp.Cast)):
+            top = top.parent
+        wrapped = _index_column(top, types) is None
+        while top is not part and not wrapped:
+            top = top.parent
+            operator = isinstance(top, exp.Connector) or (top is part and isinstance(top, exp.Binary))
+            wrapped = isinstance(top, exp.Func) and not operator
+        if wrapped:
+            found.append(name)
+    return found
 
 
 def _add(items: list[str], name: str) -> None:
@@ -336,19 +406,23 @@ def _add(items: list[str], name: str) -> None:
         items.append(name)
 
 
-def _own_column(node: exp.Expression, own: set[str]) -> str | None:
-    name = _column_name(node)
+def _own_column(node: exp.Expression, own: set[str], types: dict[str, str] | None) -> str | None:
+    name = _index_column(node, types)
     return name if name is not None and not _outer_column(node, own) else None
+
+
+def _reads_own_column(node: exp.Expression, own: set[str]) -> bool:
+    return _column_name(node) is not None and not _outer_column(node, own)
 
 
 _RANGE_TYPES = (exp.GT, exp.GTE, exp.LT, exp.LTE)
 
 
-def _classify_term(part: exp.Expression, own: set[str], cond: Condition) -> None:
+def _classify_term(part: exp.Expression, own: set[str], cond: Condition, types: dict[str, str] | None) -> None:
     node = part
     while isinstance(node, exp.Paren):
         node = node.this
-    if _simple_predicate(node) and not any(_outer_column(c, own) for c in node.find_all(exp.Column)):
+    if _simple_predicate(node, types) and not any(_outer_column(c, own) for c in node.find_all(exp.Column)):
         rendered = _clean_for_index(node).sql(dialect="postgres")
         rendered = re.sub(r"^\((.*)\)$", r"\1", rendered) if _balanced(rendered[1:-1]) else rendered
         _add(cond.constant_terms, rendered)
@@ -358,19 +432,19 @@ def _classify_term(part: exp.Expression, own: set[str], cond: Condition) -> None
         return
     if isinstance(node, exp.EQ):
         for side, other in ((node.left, node.right), (node.right, node.left)):
-            name = _own_column(side, own)
+            name = _own_column(side, own, types)
             if name is not None and (_outer_column(other, own) or (_column_name(other) is None
                                                                    and not _is_constant(other))):
                 _add(cond.value_equality_columns, name)
         return
     if isinstance(node, _RANGE_TYPES):
         for side, other in ((node.left, node.right), (node.right, node.left)):
-            name = _own_column(side, own)
-            if name is not None and _own_column(other, own) is None:
+            name = _own_column(side, own, types)
+            if name is not None and not _reads_own_column(other, own):
                 _add(cond.range_columns, name)
                 cond.range_bounds[name] = cond.range_bounds.get(name, 0) + 1
                 return
-    if isinstance(node, exp.Between) and (name := _own_column(node.this, own)) is not None:
+    if isinstance(node, exp.Between) and (name := _own_column(node.this, own, types)) is not None:
         _add(cond.range_columns, name)
         cond.range_bounds[name] = cond.range_bounds.get(name, 0) + 2
 
@@ -459,6 +533,26 @@ def candidate_shape(*conds: Condition, extra_terms: tuple[str, ...] = ()) -> Can
     predicate = " AND ".join(sorted(terms)) if terms else None
     bounds = sum(cond.range_bounds.get(range_column, 0) for cond in conds) if range_column else 0
     return CandidateShape(columns, predicate, range_column, predicate_columns, bounds >= 2)
+
+
+def serves_all(shape: CandidateShape, texts: list[str], alias: str | None, relation: str | None,
+               types: dict[str, str] | None = None) -> bool:
+    """Whether an index of `shape` applies every one of these conditions through its key columns or its partial-index
+    condition, so a scan of it filters nothing."""
+    own = {n for n in (alias, relation) if n}
+    for text in texts:
+        tree = _parse_condition(text)
+        if tree is None:
+            return False
+        for part in _conjuncts(tree):
+            cond = Condition([], [], False, None)
+            _classify_term(part, own, cond, types)
+            served = {c for c in cond.value_equality_columns + cond.range_columns if c in shape.columns}
+            served |= {c for c in cond.constant_columns if c in shape.predicate_columns}
+            read = {_column_name(c) for c in part.find_all(exp.Column) if not _outer_column(c, own)}
+            if not served or not read <= served:
+                return False
+    return True
 
 
 def candidate_index_sql(table: str, columns: list[str], predicate: str | None = None,

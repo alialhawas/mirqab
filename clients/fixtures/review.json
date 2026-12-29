@@ -14,14 +14,14 @@
   },
   "covered_share_pct": 90.848,
   "projection": {
-    "share_saved_pct": 19.544,
-    "hours_per_day_saved": 0.349,
+    "share_saved_pct": 19.49,
+    "hours_per_day_saved": 0.348,
     "ceiling_share_pct": 15.851,
     "ceiling_hours_per_day": 0.283,
     "findings_estimated": 2,
     "findings_with_ceiling": 2,
     "not_counted": {},
-    "sentence": "Expected if every suggestion is applied: ~20% of database time (~21 min/day). Suggestions Mirqab cannot estimate (code or schema changes, new statistics) could save up to a further 16% (~17 min/day)."
+    "sentence": "Expected if every suggestion is applied: ~19% of database time (~21 min/day). Suggestions Mirqab cannot estimate (code or schema changes, new statistics) could save up to a further 16% (~17 min/day)."
   },
   "notes": [
     "no snapshot since the statement statistics were last reset: figures cover 14 days since the statement statistics (pg_stat_statements) were last reset (2026-11-08, from pg_stat_statements_info.stats_reset)",
@@ -256,20 +256,20 @@
       },
       "index_projection": {
         "kind": "index",
-        "share_saved_pct": 19.544,
-        "hours_per_day_saved": 0.349,
+        "share_saved_pct": 19.49,
+        "hours_per_day_saved": 0.348,
         "ceiling": false,
         "basis": "production planner + staging calibration; rows: production planner",
         "confidence": "normal",
         "blocks_per_call_before": 25000.0,
-        "blocks_per_call_after": 47.0,
+        "blocks_per_call_after": 115.385,
         "blocks_per_row": 1.1,
         "rows_estimate_before": null,
         "rows_estimate_after": 40.0,
-        "reason": null,
+        "reason": "Capped at the 99.5% of the statement's blocks that staging measured the index to save.",
         "counted": true,
         "not_counted_reason": null,
-        "sentence": "saves ~20% of database time (~21 min/day) · blocks per call 25,000 → ~47 · basis: production planner + staging calibration; rows: production planner."
+        "sentence": "saves ~19% of database time (~21 min/day) · blocks per call 25,000 → ~115 · basis: production planner + staging calibration; rows: production planner. Capped at the 99.5% of the statement's blocks that staging measured the index to save."
       },
       "option": null,
       "rewrite": null,

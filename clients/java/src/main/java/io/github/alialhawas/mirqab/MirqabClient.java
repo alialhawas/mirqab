@@ -19,6 +19,7 @@ import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.Arrays;
@@ -26,7 +27,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.stream.Stream;
 
 /**
  * Runs a Mirqab review by starting the {@code mirqab} engine and reading the JSON document it prints.
@@ -47,7 +52,6 @@ public final class MirqabClient {
 
     private static final int STDERR_TAIL_LINES = 20;
     private static final int STDERR_KEPT_BYTES = 64 * 1024;
-    private static final long STOP_GRACE_SECONDS = 10;
 
     private static final ObjectMapper MAPPER = JsonMapper.builder()
             .propertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE)
@@ -67,6 +71,10 @@ public final class MirqabClient {
      * <p>When the engine exits with a non-zero code but still prints a complete review (for example
      * because posting to Slack failed), the review is returned and {@code review.slack().error()} says
      * what went wrong.
+     *
+     * <p>At the timeout, or when the calling thread is interrupted, the engine is asked to stop and has
+     * {@link MirqabOptions#stopGracePeriod()} to clean up before its process tree is killed, so this method can take
+     * that much longer than the timeout.
      *
      * @param options how to start the engine
      * @return the review
@@ -109,11 +117,11 @@ public final class MirqabClient {
             boolean finished = process.waitFor(options.timeout().toNanos(), TimeUnit.NANOSECONDS)
                     && join(stdoutThread, deadline) && join(stderrThread, deadline);
             if (!finished) {
-                stop(process);
+                stop(process, options.stopGracePeriod());
                 throw new EngineTimeoutException(options.timeout());
             }
         } catch (InterruptedException e) {
-            stop(process);
+            stop(process, options.stopGracePeriod());
             Thread.currentThread().interrupt();
             throw new MirqabException("Interrupted while waiting for the Mirqab engine; the process was stopped.", e);
         }
@@ -250,8 +258,13 @@ public final class MirqabClient {
                 }
             }
         }
+        putNullIfMissing(doc.path("slack"), "channel_id", "thread_ts", "attached", "not_attached");
         for (JsonNode finding : doc.path("findings")) {
             if (finding instanceof ObjectNode f) {
+                putNullIfMissing(f, "rewrite", "measured", "decision", "attempts", "index_evidence");
+                putNullIfMissing(f.path("decision"), "decided_at");
+                putNullIfMissing(f.path("index_evidence"), "candidate", "table", "role", "queryid", "reason",
+                        "all_visible", "writes", "runs", "overlaps", "pairs");
                 for (String field : List.of("hypothetical", "statistics", "index_projection", "option", "new")) {
                     if (!f.has(field)) {
                         f.putNull(field);
@@ -282,6 +295,7 @@ public final class MirqabClient {
                     f.putArray("notes");
                 }
                 putNullIfMissing(f, "read_ms_saved_per_day", "write_ms_added_per_day", "current_rank", "after_since");
+                putNullIfMissing(f.path("decision"), "decided_at");
             }
         }
         return doc;
@@ -324,19 +338,26 @@ public final class MirqabClient {
         return !thread.isAlive();
     }
 
-    private static void stop(Process process) {
-        List<ProcessHandle> tree = process.descendants().toList();
-        process.destroy();
+    // The signal goes through ProcessHandle because Process.destroy() also closes the engine's stdout and stderr, and a
+    // write to a closed pipe would interrupt its clean-up.
+    private static void stop(Process process, Duration gracePeriod) {
+        List<ProcessHandle> tree = Stream.concat(Stream.of(process.toHandle()), process.descendants()).toList();
         tree.forEach(ProcessHandle::destroy);
+        CompletableFuture<?>[] exits = tree.stream().map(ProcessHandle::onExit).toArray(CompletableFuture<?>[]::new);
         try {
-            process.waitFor(STOP_GRACE_SECONDS, TimeUnit.SECONDS);
+            CompletableFuture.allOf(exits).get(gracePeriod.toNanos(), TimeUnit.NANOSECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        } catch (ExecutionException | TimeoutException e) {
+            // What is still running is killed below.
         }
-        tree.stream().filter(ProcessHandle::isAlive).forEach(ProcessHandle::destroyForcibly);
-        if (process.isAlive()) {
-            process.destroyForcibly();
+        for (ProcessHandle handle : tree) {
+            if (handle.isAlive()) {
+                handle.descendants().forEach(ProcessHandle::destroyForcibly);
+                handle.destroyForcibly();
+            }
         }
+        process.destroyForcibly();
     }
 
     private static void closeQuietly(OutputStream stream) {

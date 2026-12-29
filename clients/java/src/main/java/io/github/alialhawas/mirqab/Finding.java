@@ -42,6 +42,17 @@ import java.util.List;
  *     documents of older engines)
  * @param isNew {@code true} when the statement was not among the previous review's findings; {@code null} without a
  *     previous review and in documents of older engines (JSON {@code new})
+ * @param rewrite set when the fix is rewriting the statement rather than adding an index, or {@code null} (also in
+ *     documents of older engines)
+ * @param measured one measured run of the statement on the reviewed database, or {@code null} when measuring is off
+ *     or did not select the finding (also in documents of older engines); check
+ *     {@link MeasuredRun#candidateSupported()} before proposing {@link #candidateIndex()}
+ * @param decision the decision recorded for the statement with {@code mirqab decide}, or {@code null} (also in
+ *     documents of older engines)
+ * @param attempts automatic attempts recorded with {@code mirqab attempt} that opened no pull request, oldest first
+ *     (empty in documents of older engines)
+ * @param indexEvidence paired staging measurements for {@link #candidateIndex()}, or {@code null} when the extra
+ *     probe is off or was skipped (also in documents of older engines)
  */
 public record Finding(
         int rank,
@@ -71,11 +82,84 @@ public record Finding(
         Statistics statistics,
         Projection indexProjection,
         FindingOption option,
-        @JsonProperty("new") Boolean isNew) {
+        @JsonProperty("new") Boolean isNew,
+        Rewrite rewrite,
+        MeasuredRun measured,
+        Followup.Decision decision,
+        List<Attempt> attempts,
+        IndexEvidence indexEvidence) {
 
     /** Copies the lists so they cannot be changed. */
     public Finding {
         tables = Lists.copy(tables);
         flags = Lists.copy(flags);
+        attempts = Lists.copy(attempts);
+    }
+
+    /**
+     * A finding without a rewrite, a measured run, a decision, attempts or index evidence.
+     *
+     * @param rank see {@link #rank()}
+     * @param label see {@link #label()}
+     * @param kind see {@link #kind()}
+     * @param tables see {@link #tables()}
+     * @param role see {@link #role()}
+     * @param queryid see {@link #queryid()}
+     * @param rule see {@link #rule()}
+     * @param headline see {@link #headline()}
+     * @param reason see {@link #reason()}
+     * @param explanation see {@link #explanation()}
+     * @param sharePct see {@link #sharePct()}
+     * @param calls see {@link #calls()}
+     * @param callsPerDay see {@link #callsPerDay()}
+     * @param meanMs see {@link #meanMs()}
+     * @param blocksPerCall see {@link #blocksPerCall()}
+     * @param rowsPerCall see {@link #rowsPerCall()}
+     * @param diskShare see {@link #diskShare()}
+     * @param flags see {@link #flags()}
+     * @param candidateIndex see {@link #candidateIndex()}
+     * @param planNote see {@link #planNote()}
+     * @param statement see {@link #statement()}
+     * @param explained see {@link #explained()}
+     * @param hypothetical see {@link #hypothetical()}
+     * @param trial see {@link #trial()}
+     * @param statistics see {@link #statistics()}
+     * @param indexProjection see {@link #indexProjection()}
+     * @param option see {@link #option()}
+     * @param isNew see {@link #isNew()}
+     */
+    public Finding(
+            int rank,
+            String label,
+            String kind,
+            List<String> tables,
+            String role,
+            String queryid,
+            String rule,
+            String headline,
+            String reason,
+            String explanation,
+            double sharePct,
+            long calls,
+            double callsPerDay,
+            double meanMs,
+            double blocksPerCall,
+            double rowsPerCall,
+            Double diskShare,
+            List<String> flags,
+            String candidateIndex,
+            String planNote,
+            String statement,
+            Explanation explained,
+            Hypothetical hypothetical,
+            Trial trial,
+            Statistics statistics,
+            Projection indexProjection,
+            FindingOption option,
+            Boolean isNew) {
+        this(rank, label, kind, tables, role, queryid, rule, headline, reason, explanation, sharePct, calls,
+                callsPerDay, meanMs, blocksPerCall, rowsPerCall, diskShare, flags, candidateIndex, planNote,
+                statement, explained, hypothetical, trial, statistics, indexProjection, option, isNew, null, null,
+                null, List.of(), null);
     }
 }

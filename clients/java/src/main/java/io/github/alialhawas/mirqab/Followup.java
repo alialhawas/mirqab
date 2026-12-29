@@ -72,8 +72,20 @@ public record Followup(
      * @param kind declined, or a pull request in progress
      * @param reason the reason, with {@link DecisionKind#DECLINED}
      * @param prUrl the pull request, with {@link DecisionKind#PR}
+     * @param decidedAt when it was recorded, or {@code null} (also in documents of older engines)
      */
-    public record Decision(DecisionKind kind, String reason, String prUrl) {
+    public record Decision(DecisionKind kind, String reason, String prUrl, Instant decidedAt) {
+
+        /**
+         * A decision without the time it was recorded.
+         *
+         * @param kind see {@link #kind()}
+         * @param reason see {@link #reason()}
+         * @param prUrl see {@link #prUrl()}
+         */
+        public Decision(DecisionKind kind, String reason, String prUrl) {
+            this(kind, reason, prUrl, null);
+        }
     }
 
     /**

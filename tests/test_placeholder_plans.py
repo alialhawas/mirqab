@@ -7,6 +7,7 @@ from fakes import NOW, PRESENCE_UPDATE, FakeSource, demo_explains, demo_response
 from test_classify import run, stmt
 
 from mirqab import collect
+from mirqab.analyze.params import substitute_params
 from mirqab.analyze.plans import build_tree, limit_sorts, normalize_plan, plan_shape, repeated_lookups
 from mirqab.config import Config
 from mirqab.models import PLACEHOLDER_PLAN, PlanResult, ServerInfo
@@ -80,6 +81,17 @@ def test_substitution_is_used_on_old_servers_even_for_direct_connections():
     result = collect.plan_statement(source, info(150004), "SELECT * FROM t WHERE id = $1", {("t", "id"): "int"})
     assert result.method == PLACEHOLDER_PLAN
     assert source.queries == ["EXPLAIN (FORMAT JSON) SELECT * FROM t WHERE id = (SELECT NULL::int)"]
+
+
+def test_a_domain_column_keeps_its_declared_type_in_a_placeholder():
+    columns = [("id", "bigint", None), ("status", "order_status", "text")]
+    rows = [{"schema": "public", "table_name": "orders", "position": i, "column_name": c, "data_type": t,
+             "base_type": b} for i, (c, t, b) in enumerate(columns)]
+    types = collect.columns(FakeSource({"columns": rows}), ["orders"])
+    assert types == {("orders", "id"): "bigint", ("orders", "status"): "order_status"}
+    assert types[("orders", "status")].base == "text"
+    sub = substitute_params("SELECT id FROM orders WHERE status = $1", types)
+    assert sub.sql == "SELECT id FROM orders WHERE status = (SELECT NULL::order_status)"
 
 
 def test_permission_fallback_to_select_also_substitutes():

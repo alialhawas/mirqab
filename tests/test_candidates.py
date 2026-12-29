@@ -5,6 +5,7 @@ from fakes import index_row, plan_fixture, table_row
 from test_classify import index_info, stmt
 
 from mirqab.analyze.indexmatch import same_shape, split_candidate, split_statistics
+from mirqab.analyze.params import ColumnType
 from mirqab.analyze.plans import candidate_index_sql, candidate_statistics_sql, normalize_plan, statistics_name
 from mirqab.analyze.statements import PlannerStats, TableIndex, diagnose
 from mirqab.collect import extended_stats
@@ -48,7 +49,7 @@ def shipments(stats=None, types=SHIPMENTS_TYPES, **index_kw):
                     predicate='(NOT "IsLocal")', **index_kw)
     plan = PlanResult(plan=normalize_plan(plan_fixture("shipments_inbound_lookup.json")), method=PLACEHOLDER_PLAN)
     s = stmt(SHIPMENTS, 30_000, 12.0, 4_200, rows_per_call=3)
-    return diagnose(s, "SELECT", plan, tables, SETTINGS, {ix.name: ix}, types, stats)
+    return diagnose(s, "SELECT", plan, tables, SETTINGS, {(ix.schema, ix.name): ix}, types, stats)
 
 
 def suggestions(stats):
@@ -61,7 +62,8 @@ def suggestions(stats):
     plan = PlanResult(plan=normalize_plan(plan_fixture("sale_items_join.json")),
                       method=PLACEHOLDER_PLAN)
     s = stmt(SUGGESTIONS, 8_000, 90.0, 24_000, rows_per_call=20)
-    return diagnose(s, "SELECT", plan, tables, SETTINGS, {ix.name: ix for ix in found}, SUGGESTION_TYPES, stats)
+    return diagnose(s, "SELECT", plan, tables, SETTINGS, {(ix.schema, ix.name): ix for ix in found}, SUGGESTION_TYPES,
+                    stats)
 
 
 def suggestion_stats(extended=()):
@@ -293,3 +295,182 @@ def test_usage_window_since_reset_lower_bound_or_unknown():
     assert "provisional" not in usage_window_text(usage_window(ixs, now - timedelta(days=40), now, True), 30)
     assert usage_window(ixs, None, now, False).kind == USAGE_UNKNOWN
     assert usage_window([], None, now, True).kind == USAGE_UNKNOWN
+
+
+# --- casts on columns ----------------------------------------------------------------------------------------------
+
+ORDER_TYPES = {("orders", c): t for c, t in (
+    ("id", "uuid"), ("tenant_id", "uuid"), ("status", "character varying(20)"), ("note", "text"), ("kind", "bigint"),
+    ("day", "date"), ("code", "character(3)"), ("created_at", "timestamp with time zone"))}
+
+
+def scan_orders(filter_, types=ORDER_TYPES, query="SELECT * FROM orders WHERE x = $1", tables=None, **node):
+    data = {"Node Type": "Seq Scan", "Relation Name": "orders", "Alias": "orders", "Filter": filter_, "Plan Rows": 5,
+            **node}
+    found = tables or [TableInfo(**table_row(1, "orders", 2_000_000))]
+    indexes = [index_info(1, 1, "orders", "orders_tenant_idx", ["tenant_id"])]
+    return diagnose(stmt(query, 1_000, 200.0, 30_000), "SELECT", PlanResult(plan=data), TableIndex(found), SETTINGS,
+                    {(ix.schema, ix.name): ix for ix in indexes}, types)
+
+
+OPAQUE_CASTS = {
+    "timestamptz to date": ("((created_at)::date = $1)", ORDER_TYPES),
+    "timestamptz to date, a range": ("((created_at)::date >= $1)", ORDER_TYPES),
+    "timestamptz to date, type unknown": ("((created_at)::date = $1)", None),
+    "uuid to text": ("((id)::text = $1)", ORDER_TYPES),
+    "bigint to text to varchar": ("(((kind)::text)::character varying = $1)", ORDER_TYPES),
+    "char to text": ("((code)::text = $1)", ORDER_TYPES),
+    "varchar cut to a length": ("((status)::character varying(5) = $1)", ORDER_TYPES),
+    "a cast compared with another column": ("(day = (created_at)::date)", ORDER_TYPES),
+    "a function": ("(lower(note) = $1)", ORDER_TYPES),
+}
+USABLE_CASTS = {
+    "varchar to text, a constant": ("((status)::text = 'open'::text)", ORDER_TYPES, "(status) WHERE status = 'open';"),
+    "varchar to text, a parameter": ("((status)::text = $1)", ORDER_TYPES, "(status);"),
+    "text to varchar": ("((note)::character varying = $1)", ORDER_TYPES, "(note);"),
+    "own type": ("((created_at)::timestamp with time zone >= $1)", ORDER_TYPES, "(created_at);"),
+    "to text, type unknown": ("((status)::text = $1)", None, "(status);"),
+    "beside a cast that hides its column": ("((tenant_id = $1) AND ((created_at)::date = $2))", ORDER_TYPES,
+                                            "(tenant_id);"),
+}
+
+
+@pytest.mark.parametrize("filter_, types", OPAQUE_CASTS.values(), ids=OPAQUE_CASTS)
+def test_a_cast_that_a_plain_index_cannot_serve_gives_no_candidate(filter_, types):
+    d = scan_orders(filter_, types)
+    assert (d.code, d.candidate_index, d.candidate_scan) == ("seq_scan_big_table", None, None)
+    assert "expression index" in d.explanation and "is the likely fix" not in d.explanation
+
+
+@pytest.mark.parametrize("filter_, types, target", USABLE_CASTS.values(), ids=USABLE_CASTS)
+def test_a_cast_that_keeps_the_index_usable_keeps_the_candidate(filter_, types, target):
+    assert scan_orders(filter_, types).candidate_index.endswith(f" ON orders {target}")
+
+
+@pytest.mark.parametrize("filter_, candidate", [
+    ("((created_at)::date = $2)", None),
+    ("(created_at >= $2)", "CREATE INDEX CONCURRENTLY orders_tenant_id_created_at_idx "
+                           "ON orders (tenant_id, created_at);"),
+])
+def test_a_filter_with_a_cast_does_not_suggest_the_index_already_used(filter_, candidate):
+    d = scan_orders(filter_, **{"Node Type": "Index Scan", "Index Name": "orders_tenant_idx",
+                                "Index Cond": "(tenant_id = $1)"})
+    assert (d.code, d.candidate_index) == ("index_then_filter", candidate)
+    assert ("expression index" in d.explanation) == (candidate is None)
+
+
+DOMAIN_TYPES = {**ORDER_TYPES, ("orders", "status"): ColumnType("order_status", "character varying(20)"),
+                ("orders", "note"): ColumnType("sales.note", "text"),
+                ("orders", "kind"): ColumnType("kind_id", "bigint"),
+                ("orders", "code"): ColumnType("code3", "character(3)"), ("orders", "mood"): "mood",
+                ("orders", "feeling"): ColumnType("feeling", "mood")}
+
+
+@pytest.mark.parametrize("filter_, target", [
+    pytest.param("((tenant_id = $1) AND ((status)::text = $2) AND (created_at > $3))",
+                 "(tenant_id, status, created_at);", id="over varchar"),
+    pytest.param("((note)::text = $1)", "(note);", id="over text"),
+    pytest.param("((kind)::bigint = $1)", "(kind);", id="over bigint"),
+    pytest.param("((kind)::bigint = 5)", "(kind) WHERE kind = 5;", id="over bigint, a constant"),
+    pytest.param("((code)::bpchar = $1)", "(code);", id="over char"),
+    pytest.param("((feeling)::mood = $1)", "(feeling);", id="over an enum"),
+    pytest.param("((mood)::text = $1)", None, id="an enum as text"),
+    pytest.param("((feeling)::text = $1)", None, id="over an enum, as text"),
+    pytest.param("((kind)::text = $1)", None, id="over bigint, as text"),
+])
+def test_a_domain_column_follows_the_cast_rule_of_its_base_type(filter_, target):
+    found = scan_orders(filter_, DOMAIN_TYPES).candidate_index
+    assert found is None if target is None else found.endswith(f" ON orders {target}")
+
+
+@pytest.mark.parametrize("type_, included", [
+    pytest.param(ColumnType("order_note", "text"), False, id="over text"),
+    pytest.param(ColumnType("kind_id", "bigint"), True, id="over bigint"),
+])
+def test_a_domain_column_is_included_only_when_its_base_type_is_narrow(type_, included):
+    d = scan_orders("(tenant_id = $1)", {**ORDER_TYPES, ("orders", "note"): type_},
+                    query="SELECT note FROM orders WHERE tenant_id = $1")
+    assert (" INCLUDE (note)" in d.candidate_index) == included
+
+
+LIMITED_FILTERS = {
+    "every condition is a key column": ("((tenant_id = $1) AND (created_at >= $2))", 5.0),
+    "a list of values": ("(tenant_id = ANY ($1))", 5.0),
+    "both ends of the range": ("((created_at >= $1) AND (created_at < $2))", 5.0),
+    "the rest is the partial-index condition": ("((tenant_id = $1) AND ((status)::text = 'open'::text))", 5.0),
+    "a pattern": ("((tenant_id = $1) AND (note ~~ $2))", None),
+    "a cast that hides its column": ("((tenant_id = $1) AND ((created_at)::date = $2))", None),
+    "a second range column": ("((tenant_id = $1) AND (created_at >= $2) AND (kind > $3))", None),
+    "an OR": ("((tenant_id = $1) AND ((kind = $2) OR (id = $3)))", None),
+    "a second column in the same condition": ("((tenant_id = $1) AND (kind = length(note)))", None),
+}
+
+
+@pytest.mark.parametrize("filter_, cap", LIMITED_FILTERS.values(), ids=LIMITED_FILTERS)
+def test_a_limit_caps_the_rows_only_when_the_candidate_serves_every_condition(filter_, cap):
+    scan = {"Node Type": "Seq Scan", "Relation Name": "orders", "Alias": "orders", "Filter": filter_,
+            "Plan Rows": 900, "Parent Relationship": "Outer"}
+    d = scan_orders(None, **{"Node Type": "Limit", "Relation Name": None, "Plan Rows": 5, "Plans": [scan]})
+    assert d.candidate_index is not None and d.candidate_scan.row_cap == cap
+
+
+@pytest.mark.parametrize("filter_, cap", [("(created_at >= $2)", 5.0), ("(note ~~ $2)", None)])
+def test_a_limit_above_an_index_scan_with_a_filter_the_candidate_does_not_serve_caps_nothing(filter_, cap):
+    scan = {"Node Type": "Index Scan", "Relation Name": "orders", "Alias": "orders", "Index Name": "orders_tenant_idx",
+            "Index Cond": "(tenant_id = $1)", "Filter": filter_, "Plan Rows": 900, "Parent Relationship": "Outer"}
+    d = scan_orders(None, **{"Node Type": "Limit", "Relation Name": None, "Plan Rows": 5, "Plans": [scan]})
+    assert d.code == "index_then_filter" and d.candidate_scan.row_cap == cap
+
+
+# --- one table name in two schemas ---------------------------------------------------------------------------------
+
+ARCHIVE_ORDERS = TableInfo(**table_row(1, "orders", 500_000, schema="archive"))
+PUBLIC_ORDERS = TableInfo(**table_row(2, "orders", 2_000_000))
+BACKUP_ORDERS = TableInfo(**table_row(3, "orders", 10, schema="backup"))
+REF_INDEX = "CREATE INDEX CONCURRENTLY orders_customer_ref_idx ON {} (customer_ref);"
+
+
+SCHEMA_CASES = {
+    "qualified": ("archive.orders", [ARCHIVE_ORDERS, PUBLIC_ORDERS], "archive.orders", None),
+    "qualified with public": ("public.orders", [ARCHIVE_ORDERS, PUBLIC_ORDERS], "orders", None),
+    "only in another schema": ("orders", [ARCHIVE_ORDERS], "archive.orders", None),
+    "not qualified": ("orders", [ARCHIVE_ORDERS, PUBLIC_ORDERS], "orders", None),
+    "not qualified, a small copy elsewhere": ("orders", [BACKUP_ORDERS, PUBLIC_ORDERS], "orders", None),
+    "not qualified, none in public": ("orders", [BACKUP_ORDERS, ARCHIVE_ORDERS], None, "archive, backup"),
+    "in both schemas": ("archive.orders a JOIN public.orders", [ARCHIVE_ORDERS, PUBLIC_ORDERS], None,
+                        "archive, public"),
+    "in both schemas, one not qualified": ("archive.orders a JOIN orders", [ARCHIVE_ORDERS, PUBLIC_ORDERS], None,
+                                           "archive, public"),
+    "public twice": ("public.orders a JOIN orders", [ARCHIVE_ORDERS, PUBLIC_ORDERS], "orders", None),
+}
+
+
+@pytest.mark.parametrize("name, tables, target, ambiguous", SCHEMA_CASES.values(), ids=SCHEMA_CASES)
+def test_the_statement_decides_which_schema_the_table_is_in(name, tables, target, ambiguous):
+    d = scan_orders("(customer_ref = $1)", query=f"SELECT * FROM {name} WHERE customer_ref = $1", tables=tables)
+    assert d.code == "seq_scan_big_table"
+    assert (d.candidate_table, d.candidate_index) == (target, target and REF_INDEX.format(target))
+    assert ("several schemas" in d.explanation) == (target is None)
+    assert ambiguous is None or f"several schemas ({ambiguous})" in d.explanation
+    assert ("500k rows" in d.explanation) == (target == "archive.orders")
+
+
+def test_an_index_scan_on_an_ambiguous_table_gives_no_candidate():
+    d = scan_orders("(customer_ref = $2)", query="SELECT * FROM orders WHERE tenant_id = $1 AND customer_ref = $2",
+                    tables=[ARCHIVE_ORDERS, BACKUP_ORDERS],
+                    **{"Node Type": "Index Scan", "Index Name": "orders_tenant_idx", "Index Cond": "(tenant_id = $1)"})
+    assert (d.code, d.candidate_table, d.candidate_index) == ("index_then_filter", None, None)
+    assert "several schemas (archive, backup)" in d.explanation
+
+
+def test_the_used_index_is_read_from_the_schema_of_the_scanned_table():
+    indexes = [index_info(1, 1, "orders", "orders_ref_idx", ["ref"], schema="archive"),
+               index_info(2, 2, "orders", "orders_ref_idx", ["ref"], unique=True)]
+    data = {"Node Type": "Index Scan", "Relation Name": "orders", "Alias": "orders", "Index Name": "orders_ref_idx",
+            "Index Cond": "(ref = $1)", "Filter": "(customer_ref = $2)", "Plan Rows": 5}
+    codes = {}
+    for schema in ("archive", "public"):
+        s = stmt(f"SELECT * FROM {schema}.orders WHERE ref = $1 AND customer_ref = $2", 1_000, 200.0, 30_000)
+        codes[schema] = diagnose(s, "SELECT", PlanResult(plan=data), TableIndex([ARCHIVE_ORDERS, PUBLIC_ORDERS]),
+                                 SETTINGS, {(ix.schema, ix.name): ix for ix in indexes}).code
+    assert codes == {"archive": "index_then_filter", "public": "heavy_read"}

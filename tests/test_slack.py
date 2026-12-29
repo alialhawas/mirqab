@@ -1,5 +1,6 @@
 import json
 import re
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
@@ -10,7 +11,7 @@ from mirqab.config import Config
 from mirqab.pipeline import build_review
 from mirqab.report_markdown import render_markdown
 from mirqab.report_slack import SLACK_LIMIT, SlackReport, esc, render_slack, split_message
-from mirqab.slack import BotTransport, SlackError, WebhookTransport
+from mirqab.slack import MAX_PAGES, BotTransport, SlackError, WebhookTransport
 from mirqab.state import StateStore
 
 TOKEN = "xoxb-1111-2222-SECRETSECRET"
@@ -955,6 +956,68 @@ def test_a_rate_limited_call_carries_retry_after():
     with pytest.raises(SlackError) as exc:
         bot.history(0)
     assert exc.value.code == "ratelimited" and exc.value.retry_after == 30
+
+
+def paged(pages: list[list[str]], requests: list[dict]) -> BotTransport:
+    def handler(request):
+        form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
+        requests.append(form)
+        at = int(form.get("cursor", 0))
+        return httpx.Response(200, json={"ok": True, "messages": [{"ts": t} for t in pages[at % len(pages)]],
+                                         "response_metadata": {"next_cursor": str(at + 1)
+                                                               if at + 1 < len(pages) or len(pages) == 1 else ""}})
+
+    return BotTransport(TOKEN, "C1", transport=httpx.MockTransport(handler))
+
+
+@pytest.mark.parametrize("read, same", [(lambda b: b.history(5), {"channel": "C1", "oldest": "5.000000"}),
+                                        (lambda b: b.replies("1"), {"channel": "C1", "ts": "1"})])
+def test_history_and_replies_follow_the_cursor_and_keep_each_message_once(read, same):
+    requests = []
+    messages = read(paged([["1", "2"], ["1", "3"], ["1", "4"]], requests))
+    assert [m["ts"] for m in messages] == ["1", "2", "3", "4"] and messages.complete
+    assert [r.get("cursor") for r in requests] == [None, "1", "2"]
+    assert all(r.items() >= same.items() for r in requests)
+
+
+@pytest.mark.parametrize("read", [lambda b, n: b.history(n), lambda b, n: b.replies("1")])
+def test_a_rate_limit_on_a_later_page_continues_from_that_page(read):
+    requests, limited = [], [True]
+    pages = paged([["1", "2"], ["1", "3"], ["1", "4"]], requests)._client._transport
+
+    def handler(request):
+        if b"cursor=2" in request.content and limited:
+            limited.pop()
+            return httpx.Response(429, headers={"Retry-After": "30"}, json={"ok": False, "error": "ratelimited"})
+        return pages.handle_request(request)
+
+    bot = BotTransport(TOKEN, "C1", transport=httpx.MockTransport(handler))
+    with pytest.raises(SlackError) as exc:
+        read(bot, 5)
+    assert exc.value.retry_after == 30
+    assert [m["ts"] for m in read(bot, 35)] == ["1", "2", "3", "4"]
+    assert [q.get("cursor") for q in requests] == [None, "1", "2"]
+    read(bot, 40)
+    assert [q.get("cursor") for q in requests[3:]] == [None, "1", "2"]
+
+
+def test_a_refused_cursor_starts_the_read_again():
+    requests, answers = [], [httpx.Response(429, json={}),
+                             httpx.Response(200, json={"ok": False, "error": "invalid_cursor"})]
+    pages = paged([["1"], ["2"]], requests)._client._transport
+    bot = BotTransport(TOKEN, "C1", transport=httpx.MockTransport(
+        lambda q: answers.pop(0) if b"cursor" in q.content and answers else pages.handle_request(q)))
+    for code in ("ratelimited", "invalid_cursor"):
+        with pytest.raises(SlackError) as exc:
+            bot.history(5)
+        assert exc.value.code == code
+    assert [m["ts"] for m in bot.history(5)] == ["1", "2"]
+
+
+def test_reading_pages_stops_at_the_bound_and_says_it_is_incomplete():
+    requests = []
+    messages = paged([["1"]], requests).replies("1")
+    assert len(requests) == MAX_PAGES and not messages.complete
 
 
 def test_slack_style_setting(tmp_path):

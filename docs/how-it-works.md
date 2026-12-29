@@ -154,6 +154,10 @@ runs), and `tests/test_hypopg_integration.py` checks it: with the index hidden, 
 plans a Seq Scan while a real `SELECT` and `EXPLAIN ANALYZE` in the same session still scan the index
 (`pg_stat_user_indexes.idx_scan` rises by 2).
 
+An index is a duplicate when another index of the table starts with the same key columns and has the same access method,
+condition, operator classes, sort direction, `NULLS` order and collation on them. An index in the fully reversed order
+is not reported, although PostgreSQL can read an index backwards.
+
 All duplicates (the covered index) and unused indexes are checked, largest first, at most 20 per review. For each:
 
 1. the reviewed statements that read its table (`SELECT`, `UPDATE`, `DELETE`, and an `INSERT … SELECT` that reads it),
@@ -200,7 +204,7 @@ Each finding has one diagnosis:
 
 | Diagnosis | Meaning |
 |---|---|
-| `lock_wait` | a write with mean ≥ 100 ms but < 200 blocks per call: it waits on locks; an index will not help |
+| `lock_wait` | a write with mean ≥ 100 ms but < 200 blocks per call, unless at least half of its time is reading from disk (known when `track_io_timing` is on): it waits on locks; an index will not help |
 | `repeated_subquery` | the plan runs the same lookup several times (SubPlans/InitPlans/lateral); rewrite the query |
 | `seq_scan_big_table` | a sequential scan with a filter on a big table; candidate index on the filter columns |
 | `index_then_filter` | an index scan reads many blocks per row returned and a filter is checked on each row; candidate partial or composite index, which helps only if the filter is what removes the rows |
@@ -228,6 +232,17 @@ A candidate index is built from the plan's own conditions on the scanned table:
 - **`INCLUDE`**: for a `SELECT`, the table's other columns the statement uses, when there are at most 4, all of
   known type, and none wide or variable-length (`text`, `bytea`, `json`, arrays, `varchar` over 128). The statement
   can then be answered by an index-only scan.
+
+A cast on a column (`created_at::date = $1`) hides it from a plain index as a function does (`lower(name) = $1`), so
+that condition gives no key column, and the finding says it needs an expression index or a rewritten predicate. Only
+casts that keep the index usable are looked through: to the column's own type, and between `varchar` and `text`. For a
+column whose type is a domain, the domain's base type counts. When the column's type is not known, only casts to `text`
+and `varchar` are.
+
+Plans name tables without their schema. When a table name exists in several schemas, the schema written in the
+statement decides which one the finding is about. When the statement does not write one, it is the table in `public`,
+PostgreSQL's default search path. When several schemas have the name and `public` does not, the finding names the
+schemas and has no candidate index. Temporary tables are left out. A candidate for a table outside `public` is schema-qualified.
 
 When the plan used an index whose column order stops a range condition from narrowing the scan, the explanation says
 so, for example "The range on CreatedAt cannot narrow the scan because BuyerId comes before it in
@@ -332,7 +347,14 @@ finding in the summary list ends with "Expected ~X% saved." (or "Expected up to 
      values; `<>`, `NOT` and `IS NOT` take the complement. A term production statistics do not cover counts as 1, and
      the reason says so.
 
-   A `LIMIT` directly above the scan (only pass-through nodes between) caps the rows.
+   A `LIMIT` directly above the scan (only pass-through nodes that filter nothing between) caps the rows only when the scan filters
+   nothing: every condition on the table is served by the index's key columns or its partial-index condition. A scan
+   that still filters can read many rows for each one it returns.
+
+   For the same reason `Plan Rows` is not the rows read when hypopg's scan keeps a filter: it counts the rows left
+   after it. Mirqab then uses the estimate from production statistics above, or `Plan Rows` when that is larger. When
+   production has no statistics for one of the `=` key columns, the rows read are not known: confidence is low and
+   the estimate is not counted (`underestimated_rows`).
 
    When the finding also has a [statistics candidate](#statistics-candidate) on the same table whose trial measured
    dependency degrees, the same rows are computed again with those degrees (the dependency selectivity of the `=`
@@ -344,8 +366,8 @@ finding in the summary list ends with "Expected ~X% saved." (or "Expected up to 
    (`underestimated_rows`).
 2. **Blocks per row.** When the planner on staging used the index (`confirmed`, `used_small_gain`, or
    `already_present` with the index used), from the trial: (blocks per call with the index − the descent of the
-   staging index × its loops) / the rows its node read per call (`Actual Rows` × `Actual Loops` in the
-   `EXPLAIN (ANALYZE, BUFFERS)` output). Otherwise a default: for an index scan one heap block per row plus its share
+   staging index × its loops) / the rows its node read per call ((`Actual Rows` + `Rows Removed by Filter` + `Rows
+   Removed by Index Recheck`) × `Actual Loops` in the `EXPLAIN (ANALYZE, BUFFERS)` output). Otherwise a default: for an index scan one heap block per row plus its share
    of a leaf page; for an index-only scan (the planner's node, or a candidate with `INCLUDE`) one leaf page per
    leaf page of rows plus the share of the heap not marked all-visible (1 − `relallvisible` / `relpages`).
 3. **Descent.** The tree height from its estimated size: a leaf tuple takes 8 bytes of header plus the columns'
@@ -353,16 +375,29 @@ finding in the summary list ends with "Expected ~X% saved." (or "Expected up to 
    come from hypopg's size estimate, or `reltuples` × the partial-index condition's selectivity / tuples per page;
    inner pages hold the key columns at 70% fill.
 4. **After** = rows × blocks per row + descent × loops. **Today** = the finding's blocks per call.
-5. **Saved** = share × max(0, 1 − after / today), kept between 0 and the statement's share. Hours per day are the
-   statement's hours per day in the review window, scaled the same way.
+5. **Saved** = share × max(0, 1 − after / today), kept between 0 and the statement's share. When hypopg gave the
+   statement's cost without and with the index, the saved fraction is at most the fraction by which that cost falls:
+   the index speeds up one scan, and the cost covers the whole statement. The reason says when this cap applied, and
+   **after** is then today less that fraction. When a `confirmed` trial measured the statement with and without the
+   index on a staging table of at least 10,000 rows and a tenth of production's, the cap is the fraction of the
+   statement's blocks that trial saved instead, and the planner's cost is not used. Hours per day are the statement's hours per day in the review window,
+   scaled the same way.
 
 The basis names the evidence: `production planner + staging calibration`, `production planner only`,
 `production statistics + staging calibration` or `production statistics only`, followed by where the rows came
 from: `; rows: production planner`, `; rows: production statistics` or `; rows: production statistics corrected by
 staging dependencies`. When hypopg says the planner would not use the index, the projection is 0 with basis
 `production planner`. When hypopg did not run or could not prove its answer (through Metabase), Mirqab still
-projects and says what the projection rests on. Confidence is low with production statistics only, or when staging
-read fewer than 10 rows per call through the index.
+projects and says what the projection rests on.
+
+Confidence is low, and the reason says why, when:
+
+- the projection rests on production statistics only;
+- staging read fewer than 10 rows per call through the index;
+- blocks per row come from a staging table with fewer than 10,000 rows or less than a tenth of production's;
+- the block estimate and the planner's cost disagree: one saves more than twice the fraction the other does (not
+  checked when the staging measurement above is the cap);
+- the planner's scan keeps a filter and the rows it reads cannot be estimated (above).
 
 **What counts.** An index estimate counts toward the total only when the production planner says it would use the
 index, or, when the production planner gave no answer, when staging's planner used it. It is not counted, with
@@ -371,14 +406,14 @@ index, or, when the production planner gave no answer, when staging's planner us
 | Reason | When | Summary clause |
 |---|---|---|
 | `staging_not_used` | staging's planner did not use the index and the production planner gave no answer | "Not counted: staging did not use the index." |
-| `staging_no_gain` | staging used it, measured at least 10 blocks per call before the index, and blocks per call did not fall | "Not counted: staging measured no gain." |
+| `staging_no_gain` | staging used it, measured at least 10 blocks per call before the index, and blocks per call did not fall; or the statement ran past the time limit with the index | "Not counted: staging measured no gain." |
 | `underestimated_rows` | the rows read through the index are known to be too low (above) | "Not counted: the row estimate is known to be too low." |
 | `untested` | neither the production planner nor staging tested the index | "Not counted: neither the production planner nor staging tested the index." |
 
 The line then becomes a condition, for example "not counted. If production used it: ~X% … Staging's planner did not
 use it; installing hypopg lets the production planner decide.", and the estimate is left out of the total (and not
 added to the ceilings either). A production planner that would use the index outweighs a staging gain that was not
-measured, but not a known underestimate or a measured lack of gain.
+measured, but not a known underestimate, a measured lack of gain or a staging run that timed out with the index.
 
 ### Statistics candidate
 
@@ -518,8 +553,8 @@ stored before Mirqab kept index lists cannot show this, so the finding is `appli
 whether the index is new.
 
 "Equivalent" uses the same test as the [staging trial](staging-trial.md#an-equivalent-index-already-exists): btree,
-same key columns in the same order, no expressions, the same partial-index condition, and at least the candidate's
-`INCLUDE` columns (an index that includes more counts too). It is checked against the
+same key columns in the same order, each ascending or descending with its default `NULLS` placement, no expressions, the same partial-index condition, and at
+least the candidate's `INCLUDE` columns (an index that includes more counts too). It is checked against the
 index list every review already collects, so no extra query runs. That list does not say which operator classes are
 the default, so Mirqab only rules out the `*_pattern_ops` classes.
 

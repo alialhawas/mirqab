@@ -148,6 +148,8 @@ class TableInfo:
 
 @dataclass
 class IndexInfo:
+    """`sort_options`: pg_index.indoption of each key column (1 = DESC, 2 = NULLS FIRST); `collations`: its collation as
+    schema.name, empty for a type without one."""
     index_id: int
     table_id: int
     schema: str
@@ -168,6 +170,8 @@ class IndexInfo:
     has_expressions: bool
     covers_fk: bool = False
     include: list[str] = field(default_factory=list)
+    sort_options: list[int] = field(default_factory=list)
+    collations: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -868,6 +872,7 @@ class StoredIndex:
     include: list[str] = field(default_factory=list)
     is_unique: bool = False
     backs_constraint: bool = False
+    sort_options: list[int] = field(default_factory=list)
 
 
 @dataclass

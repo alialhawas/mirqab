@@ -1,3 +1,4 @@
+import math
 import os
 import re
 import tomllib
@@ -26,6 +27,32 @@ MEASURE_UNEXPLAINED = "unexplained"
 MEASURE_ALL = "all"
 MEASURE_MODES = (MEASURE_OFF, MEASURE_UNEXPLAINED, MEASURE_ALL)
 SLACK_STYLES = ("short", "full")
+# The numeric settings: the type, whether 0 is allowed (PostgreSQL reads a timeout of 0 as no limit), and the unit named
+# in the error.
+NUMBER_SETTINGS = {
+    "review": {
+        "period_days": (int, True, "days"),
+        "min_calls": (int, True, "calls"),
+        "min_time_share_pct": (int | float, True, "percent"),
+        "max_findings": (int, True, "findings"),
+        "unused_index_min_mb": (int | float, True, "megabytes"),
+        "unused_index_days": (int, True, "days"),
+        "big_table_rows": (int, True, "rows"),
+        "measure_timeout_ms": (int, False, "milliseconds"),
+        "measure_max_mean_ms": (int | float, False, "milliseconds"),
+    },
+    "trial": {
+        "runs": (int, True, "runs"),
+        "statement_timeout_ms": (int, False, "milliseconds"),
+        "build_timeout_s": (int, False, "seconds"),
+    },
+    "compare": {
+        "max_production_mean_ms": (int | float, True, "milliseconds"),
+        "max_cost_ratio": (int | float, True, ""),
+        "min_block_reduction_pct": (int | float, True, "percent"),
+        "production_timeout_ms": (int, False, "milliseconds"),
+    },
+}
 TRIAL_RECONFIRM = "correct it, or run `mirqab init --trial` with it to check and confirm that database"
 # Keys of the JSON documents whose text values come from a fixed set in docs/*.schema.json, plus the engine version.
 FIXED_VALUE_KEYS = frozenset({"mirqab_version", "compares", "confidence", "group", "kind", "method",
@@ -156,6 +183,29 @@ class Config:
         return False
 
 
+def _checked_numbers(section: str, raw: dict, path: Path) -> dict:
+    """The section with its numbers checked; a whole number written as a float (14.0, 1e3) becomes an int."""
+    checked = dict(raw)
+    for name, (kinds, zero, unit) in NUMBER_SETTINGS[section].items():
+        if name not in raw:
+            continue
+        value = raw[name]
+        if kinds is int and isinstance(value, float) and value.is_integer():
+            value = int(value)
+        if isinstance(value, bool) or not isinstance(value, kinds) or not 0 <= value < math.inf \
+                or (value == 0 and not zero):
+            what = ("zero or " if zero else "") + ("a positive whole number" if kinds is int else "a positive number")
+            raise ConfigError(f"[{section}] {name} in {path} must be {what}" + (f" of {unit}" if unit else ""))
+        checked[name] = value
+    return checked
+
+
+def _check_switches(section: str, raw: dict, settings: type, path: Path) -> None:
+    for name, setting in settings.__dataclass_fields__.items():
+        if setting.type is bool and not isinstance(raw.get(name, False), bool):
+            raise ConfigError(f"[{section}] {name} in {path} must be true or false")
+
+
 def load_config(path: Path | None = None, *, env: dict[str, str] | None = None) -> Config:
     env = os.environ if env is None else env
     path = path or default_config_path()
@@ -177,24 +227,23 @@ def load_config(path: Path | None = None, *, env: dict[str, str] | None = None) 
         raise ConfigError(f'[review] hypothetical_indexes in {path} must be "auto" or "off"')
     if review_raw.get("measure_findings", MEASURE_OFF) not in MEASURE_MODES:
         raise ConfigError(f'[review] measure_findings in {path} must be "off", "unexplained" or "all"')
-    for name, kinds in (("measure_timeout_ms", int), ("measure_max_mean_ms", int | float)):
-        value = review_raw.get(name, 1)
-        if isinstance(value, bool) or not isinstance(value, kinds) or value <= 0:
-            what = "a positive whole number" if kinds is int else "a positive number"
-            raise ConfigError(f"[review] {name} in {path} must be {what} of milliseconds")
+    review_raw = _checked_numbers("review", review_raw, path)
+    _check_switches("review", review_raw, ReviewSettings, path)
     trial_raw = dict(raw.get("trial", {}))
     trial_dsn = trial_raw.pop("dsn", "")
     unknown = sorted(set(trial_raw) - set(TrialSettings.__dataclass_fields__))
     if unknown:
         raise ConfigError(f"unknown [trial] settings in {path}: {', '.join(unknown)}")
-    if not isinstance(trial_raw.get("index_evidence", False), bool):
-        raise ConfigError(f"[trial] index_evidence in {path} must be true or false")
+    trial_raw = _checked_numbers("trial", trial_raw, path)
+    _check_switches("trial", trial_raw, TrialSettings, path)
     if not isinstance(trial_raw.get("confirmed_target", ""), str):
         raise ConfigError(f"[trial] confirmed_target in {path} must be text")
     compare_raw = raw.get("compare", {})
     unknown = sorted(set(compare_raw) - set(CompareSettings.__dataclass_fields__))
     if unknown:
         raise ConfigError(f"unknown [compare] settings in {path}: {', '.join(unknown)}")
+    compare_raw = _checked_numbers("compare", compare_raw, path)
+    _check_switches("compare", compare_raw, CompareSettings, path)
     if slack.get("style", "short") not in SLACK_STYLES:
         raise ConfigError(f'[slack] style in {path} must be "short" or "full"')
     provider = llm.get("provider", "")

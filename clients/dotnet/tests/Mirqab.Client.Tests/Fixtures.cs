@@ -30,3 +30,14 @@ internal sealed class UnixFactAttribute : FactAttribute
         }
     }
 }
+
+internal sealed class UnixTheoryAttribute : TheoryAttribute
+{
+    public UnixTheoryAttribute()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Skip = "The fake engine is a POSIX shell script.";
+        }
+    }
+}

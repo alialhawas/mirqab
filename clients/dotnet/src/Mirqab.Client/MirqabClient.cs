@@ -58,11 +58,11 @@ public sealed class MirqabClient : IMirqabClient
             }
             catch (OperationCanceledException) when (linked.IsCancellationRequested)
             {
-                KillTree(process);
+                await ProcessTree.StopAsync(process, options.StopGracePeriod).ConfigureAwait(false);
                 await Task.WhenAny(Task.WhenAll(stdoutTask, stderrTask), Task.Delay(DrainAfterKill, CancellationToken.None)).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 throw new MirqabException(MirqabErrorKind.TimedOut,
-                    $"Mirqab did not finish within {options.Timeout}; its process tree was killed.",
+                    $"Mirqab did not finish within {options.Timeout}; its process tree was stopped.",
                     standardErrorTail: stderrTask.IsCompletedSuccessfully ? NullIfEmpty(stderrTask.Result) : null);
             }
 
@@ -70,7 +70,7 @@ public sealed class MirqabClient : IMirqabClient
         }
         finally
         {
-            KillTree(process);
+            ProcessTree.Kill(process);
         }
     }
 
@@ -107,12 +107,17 @@ public sealed class MirqabClient : IMirqabClient
         args.Add("--json");
         if (!options.PostToSlack)
         {
-            args.Add("--dry-run");
+            args.Add(options.StoreReview ? "--no-slack" : "--dry-run");
         }
 
         if (!options.Llm)
         {
             args.Add("--no-llm");
+        }
+
+        if (!options.Hypothetical)
+        {
+            args.Add("--no-hypothetical");
         }
 
         if (options.Trial is bool trial)
@@ -156,6 +161,11 @@ public sealed class MirqabClient : IMirqabClient
         if (options.Timeout <= TimeSpan.Zero && options.Timeout != System.Threading.Timeout.InfiniteTimeSpan)
         {
             throw new ArgumentOutOfRangeException(nameof(options), options.Timeout, "MirqabOptions.Timeout must be positive or Timeout.InfiniteTimeSpan.");
+        }
+
+        if (options.StopGracePeriod < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), options.StopGracePeriod, "MirqabOptions.StopGracePeriod must not be negative.");
         }
     }
 
@@ -254,21 +264,4 @@ public sealed class MirqabClient : IMirqabClient
     }
 
     private static string? NullIfEmpty(string text) => string.IsNullOrWhiteSpace(text) ? null : text;
-
-    private static void KillTree(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch (InvalidOperationException)
-        {
-        }
-        catch (Win32Exception)
-        {
-        }
-    }
 }

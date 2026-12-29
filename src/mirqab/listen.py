@@ -27,7 +27,7 @@ from mirqab.report_slack import (
     render_hygiene,
     split_message,
 )
-from mirqab.slack import BotTransport, SlackError
+from mirqab.slack import PAGE_SIZE, BotTransport, Messages, SlackError
 
 CHANNEL_ID = re.compile(r"[CG][A-Z0-9]{2,}")
 REPORT_FILE = re.compile(r"^mirqab-.+-\d{4}-\d{2}-\d{2}-details\.html$")
@@ -38,9 +38,11 @@ INDEX_COMMANDS = ("indexes", "index", "indices")
 PR_COMMANDS = ("prs", "pr", "pull requests", "pull request")
 ANNOUNCEMENT = "Pull request for finding "
 ANSWER_CAP = 20
+LLM_CAP = 20
 CAP_WINDOW_S = 3600
 BACKOFF_S = 60
 START_RETRY_S = 60
+REREAD_MESSAGES = PAGE_SIZE // 2
 DETAIL_CHARS = 1500
 DETAIL_HEADS = ("*Finding ", "*Report details*", "*Index clean-up*", "*Since the last review*",
                 "*Other database users*", "*Pull requests*")
@@ -54,6 +56,8 @@ NO_DATA = ("I cannot read this review's data: its thread has no full report that
 NO_REVIEW = ("I cannot find a Mirqab review with its full report in this channel from the last {days}. Ask in the "
              "thread of a review.")
 CAPPED = "I have answered {cap} times in this thread in the last hour. Ask again later."
+LLM_CAPPED = ("I have asked the LLM {cap} times in this channel in the last hour. Ask again later; the commands in "
+              "`help` still work.")
 NO_PRS = ("No pull request is recorded for this review. Record one with `mirqab decide <finding> --pr <url>` "
           "(add `--announce` to post it here).")
 
@@ -83,9 +87,11 @@ def _ts(message: dict) -> float:
 @dataclass
 class ThreadState:
     seen: tuple | None = None
+    held: tuple | None = None
     answers: deque = field(default_factory=deque)
     capped: bool = False
     retry_at: float = 0.0
+    looked_at: int = 0
 
 
 class Listener:
@@ -107,6 +113,13 @@ class Listener:
         self.bot_id = ""
         self.threads: dict[str, ThreadState] = {}
         self.reviews: dict[str, Review] = {}
+        self.llm_calls: deque = deque()
+        self.llm_notice_at: float | None = None
+        self.incomplete: set[str] = set()
+        self.messages: list[dict] = []
+        self.reread_from = 0.0
+        self.current: set[str] = set()
+        self.looks = 0
         self.stopped = False
         self._last_error = ""
         self._errors = False
@@ -222,15 +235,14 @@ class Listener:
         return datetime.fromtimestamp(self.now(), UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def run_pass(self) -> None:
-        history = self.slack.history(self.now() - self.days * 86400)
-        roots = sorted((m for m in history if not m.get("thread_ts") or m.get("thread_ts") == m.get("ts")), key=_ts)
+        self.read_channel()
+        self.look_at_older_thread()
+        roots = [m for m in self.messages if self.watched(m)]
         reviews = [m for m in reversed(roots) if self.is_self(m)]
         for root in roots:
             if self.stopped:
                 return
             mention = not self.is_self(root)
-            if mention and not (self.is_human(root) and self.mentions_bot(root)):
-                continue
             try:
                 self.serve(root, reviews if mention else None)
             except SlackError as exc:
@@ -241,6 +253,61 @@ class Listener:
             except Exception as exc:
                 self._log_error(f"thread {root['ts']}: {type(exc).__name__}")
                 self.back_off(root["ts"])
+
+    def watched(self, m: dict) -> bool:
+        """A top-level message whose thread is served: the bot's own, or a person's that mentions the bot."""
+        top = not m.get("thread_ts") or m.get("thread_ts") == m.get("ts")
+        return top and (self.is_self(m) or (self.is_human(m) and self.mentions_bot(m)))
+
+    def read_channel(self) -> None:
+        """Bring `messages` up to date: the whole --days window at first, then only the newest REREAD_MESSAGES again
+        and what came after them. Older messages are kept from earlier passes when their thread is served."""
+        window = self.now() - self.days * 86400
+        history = self.slack.history(max(window, self.reread_from))
+        if not self.reread_from or not history.complete:
+            self.check_complete(history, f"channel {self.slack.channel}", "threads of older reviews are not answered")
+        self.current = {m["ts"] for m in history}
+        kept = [m for m in self.messages if m["ts"] not in self.current
+                and (_ts(m) <= self.reread_from or not history.complete)]
+        messages = sorted((m for m in [*kept, *history] if _ts(m) >= window), key=_ts)
+        if len(messages) > REREAD_MESSAGES:
+            self.reread_from = max(self.reread_from, _ts(messages[-REREAD_MESSAGES - 1]))
+        self.messages = [m for m in messages if _ts(m) > self.reread_from or self.watched(m)]
+
+    def look_at_older_thread(self) -> None:
+        """Refresh the reply count of one thread that the last channel read did not cover, each in turn."""
+        older = [m["ts"] for m in self.messages if m["ts"] not in self.current and self.watched(m)]
+        if not older:
+            return
+        ts = min(older, key=lambda t: self.threads.setdefault(t, ThreadState()).looked_at)
+        try:
+            root = self.slack.thread_root(ts)
+        except SlackError as exc:
+            if exc.code == "ratelimited":
+                raise
+            self.report(exc)
+            root = next(m for m in self.messages if m["ts"] == ts)
+        self.looks += 1
+        self.threads[ts].looked_at = self.looks
+        self.messages = [m if m["ts"] != ts else root for m in self.messages if m["ts"] != ts or root]
+
+    def check_complete(self, messages: Messages, name: str, effect: str) -> bool:
+        """Whether all of `messages` was read; when not, that is logged once until it is read whole again."""
+        if messages.complete:
+            self.incomplete.discard(name)
+        elif name not in self.incomplete:
+            self.incomplete.add(name)
+            self.log(f"{self._stamp()} warning: {name} has more messages than Mirqab reads ({len(messages)}); {effect}")
+        return messages.complete
+
+    def llm_capped(self) -> bool:
+        """LLM_CAP calls were made in the last hour, over all threads."""
+        while self.llm_calls and self.llm_calls[0] <= self.now() - CAP_WINDOW_S:
+            self.llm_calls.popleft()
+        return len(self.llm_calls) >= LLM_CAP
+
+    def llm_notice_due(self) -> bool:
+        return self.llm_notice_at is None or self.llm_notice_at <= self.now() - CAP_WINDOW_S
 
     def back_off(self, ts: str) -> None:
         """After a failure the thread is left alone for a while, so a failing post or a bug does not repeat (and
@@ -260,7 +327,16 @@ class Listener:
             state.answers.popleft()
         if state.capped and len(state.answers) >= ANSWER_CAP:
             return
-        messages = sorted(self.slack.replies(ts) if count else [root], key=_ts)
+        if state.held == key and self.llm_capped():
+            return
+        messages = [root]
+        if count or ts not in self.current:
+            messages = self.slack.replies(ts)
+            if not self.check_complete(messages, f"thread {ts} in channel {self.slack.channel}",
+                                       "its questions are not answered"):
+                state.seen = key
+                return
+        messages = sorted(messages, key=_ts)
         pending = self.pending(messages)
         if not pending:
             state.seen = key
@@ -280,6 +356,10 @@ class Listener:
         else:
             state.answers.append(now)
             parts, kind = self.reply(review, messages, pending, ts)
+            if not parts:
+                state.answers.pop()
+                state.held = key
+                return
             self.post(ts, parts, kind)
 
     def post(self, ts: str, parts: list[str], kind: str) -> None:
@@ -352,12 +432,20 @@ class Listener:
         return "*Pull requests*\n" + "\n".join(dict.fromkeys(lines))
 
     def reply(self, review: Review, messages: list[dict], pending: list[dict], ts: str = "") -> tuple[list[str], str]:
+        """The posts that answer `pending`, and their kind. No posts when the LLM cap is reached and its notice was
+        posted in the last hour: the question waits."""
         commands = [self.command(review, self.question(m), messages) for m in pending]
         known = [c for c in commands if c is not None]
         if len(known) == len(commands):
             return [p for parts, _ in known for p in parts], " + ".join(dict.fromkeys(kind for _, kind in known))
         if self.answer is None:
             return [p for parts, _ in known for p in parts] + [help_text(False)], "help (no LLM)"
+        if self.llm_capped():
+            if not known and not self.llm_notice_due():
+                return [], ""
+            self.llm_notice_at = self.now()
+            return [p for parts, _ in known for p in parts] + [LLM_CAPPED.format(cap=LLM_CAP)], "LLM cap"
+        self.llm_calls.append(self.now())
         try:
             text = self.answer(review, self.turns(review, messages, ts))
         except llm_mod.LlmError as exc:

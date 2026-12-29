@@ -1,3 +1,4 @@
+import math
 import re
 from abc import ABC, abstractmethod
 
@@ -89,6 +90,8 @@ class Source(ABC):
 
         if self.measured_run_refusal:
             raise UnsafeQueryError(f"refusing to run EXPLAIN ANALYZE: {self.measured_run_refusal}")
+        if not isinstance(timeout_ms, int | float) or not math.isfinite(timeout_ms) or int(timeout_ms) <= 0:
+            raise UnsafeQueryError(f"refusing to run EXPLAIN ANALYZE: {timeout_ms!r} ms is not a time limit")
         check_measured(sql, approved)
         return self._execute_measured(sql, timeout_ms)
 

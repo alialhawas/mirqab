@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import pytest
-from test_integration import IMAGE, docker_available, free_port
+from test_integration import docker_available, run_container
 from typer.testing import CliRunner
 
 from mirqab import cli
@@ -105,13 +105,8 @@ def server():
     import psycopg
 
     name = f"mirqab-trial-{uuid.uuid4().hex[:8]}"
-    port = free_port()
     try:
-        subprocess.run(
-            ["docker", "run", "-d", "--rm", "--name", name, "-e", "POSTGRES_PASSWORD=pw",
-             "-p", f"127.0.0.1:{port}:5432", IMAGE, "-c", "shared_preload_libraries=pg_stat_statements"],
-            check=True, capture_output=True, timeout=300,
-        )
+        [port] = run_container(name, [5432], "-c", "shared_preload_libraries=pg_stat_statements")
         srv = Server(port)
         deadline = time.time() + 90
         while True:
@@ -285,6 +280,33 @@ def test_an_equivalent_index_on_staging_is_reported_not_built(server):
         with server.admin("staging") as conn:
             conn.execute('DROP INDEX "IX_CheckoutSessions_ConnectionId_Open"')
             conn.execute("DROP INDEX orders_status_customer_id_idx")
+
+
+@pytest.mark.parametrize("order, present", [("DESC", True), ("DESC NULLS LAST", False)])
+def test_a_descending_last_column_is_the_same_index_unless_its_nulls_move(server, order, present):
+    with server.admin("staging") as conn:
+        conn.execute("CREATE TABLE visits (id bigint PRIMARY KEY, customer_id bigint, created_at timestamptz)")
+        conn.execute("INSERT INTO visits SELECT i, i % 500, now() - make_interval(secs => i) "
+                     "FROM generate_series(1, 50000) AS i")
+        conn.execute(f"CREATE INDEX visits_newest ON visits (customer_id, created_at {order})")
+        conn.execute("ALTER TABLE visits OWNER TO staging_owner")
+        conn.execute("ANALYZE visits")
+    cfg = Config(source_type="postgres", postgres_dsn=server.reader, trial_dsn=server.staging,
+                 trial=TrialSettings(confirmed_not_production=True))
+    query = "SELECT * FROM visits WHERE customer_id = $1 AND created_at > $2"
+    review = Review(database="postgres", source_name="it", server_version="17", generated_at=datetime.now(UTC),
+                    period=None, findings=[finding(1, query, "visits", ["customer_id", "created_at"])])
+    try:
+        with PostgresSource(server.reader) as source:
+            run_trials(review, cfg, source)
+        t = review.findings[0].trial
+        assert (t.status == TRIAL_ALREADY_PRESENT) == present, t
+        assert t.existing_index == ("visits_newest" if present else None)
+        assert (t.build_seconds is None) == present
+        assert trial_indexes(server, "staging") == []
+    finally:
+        with server.admin("staging") as conn:
+            conn.execute("DROP TABLE visits")
 
 
 def test_a_never_analysed_table_gets_the_analyze_advice(server):
@@ -609,17 +631,16 @@ def replicated():
 
     name = f"mirqab-standby-{uuid.uuid4().hex[:8]}"
     roles = ("primary", "standby", "old_copy", "ahead_copy")
-    ports = {role: (free_port(), 5432 + i) for i, role in enumerate(roles)}
-    dsns = {role: f"postgresql://postgres:pw@127.0.0.1:{outer}/postgres" for role, (outer, _) in ports.items()}
+    inner = {role: 5432 + i for i, role in enumerate(roles)}
 
     def in_container(*command: str) -> None:
         subprocess.run(["docker", "exec", "-u", "postgres", name, *command], check=True, capture_output=True,
                        timeout=120)
 
     try:
-        publish = [arg for outer, inner in ports.values() for arg in ("-p", f"127.0.0.1:{outer}:{inner}")]
-        subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "-e", "POSTGRES_PASSWORD=pw", *publish, IMAGE],
-                       check=True, capture_output=True, timeout=300)
+        outer = run_container(name, list(inner.values()))
+        dsns = {role: f"postgresql://postgres:pw@127.0.0.1:{port}/postgres"
+                for role, port in zip(roles, outer, strict=True)}
         deadline = time.time() + 90
         while True:
             try:
@@ -635,7 +656,7 @@ def replicated():
                          "FROM generate_series(1, 200000) AS i")
             conn.execute("VACUUM ANALYZE orders")
         for role in roles[1:]:
-            data, port = f"/tmp/{role}", str(ports[role][1])
+            data, port = f"/tmp/{role}", str(inner[role])
             in_container("pg_basebackup", "-D", data, "-R", "-X", "stream", "-c", "fast")
             in_container("pg_ctl", "-D", data, "-o", f"-p {port}", "-l", f"/tmp/{role}.log", "-w", "start")
         for role in roles[2:]:

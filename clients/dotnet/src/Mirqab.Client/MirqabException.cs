@@ -21,7 +21,7 @@ public enum MirqabErrorKind
     /// <summary>The document's <c>schema</c> version is not one this library supports.</summary>
     UnsupportedSchema,
 
-    /// <summary>The engine did not finish within <see cref="MirqabOptions.Timeout"/>; its process tree was killed.</summary>
+    /// <summary>The engine did not finish within <see cref="MirqabOptions.Timeout"/>; its process tree was stopped.</summary>
     TimedOut,
 }
 

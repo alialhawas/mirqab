@@ -1,6 +1,6 @@
 [project]
 name = "mirqab"
-version = "0.9.3"
+version = "0.10.0"
 description = "Periodic, read-only PostgreSQL performance review posted to Slack"
 readme = "PYPI.md"
 license = "MIT"

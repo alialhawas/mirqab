@@ -13,6 +13,8 @@ LISTEN_SCOPES = ("files:read", "channels:history", "groups:history")
 BOT_SCOPES = POST_SCOPES + LISTEN_SCOPES
 FILE_SCOPE = "files:write"
 HISTORY_SCOPES = ("channels:history", "groups:history")
+MAX_PAGES = 50
+PAGE_SIZE = 200
 
 HINTS = {
     "not_in_channel": "invite the bot to the channel first (/invite @your-bot)",
@@ -73,6 +75,21 @@ def not_attached_note(error: SlackError, short: bool = False) -> str:
     return f"The slides and the HTML report were not attached ({error}); the details were posted as thread replies."
 
 
+class Messages(list):
+    """Messages read page by page. `complete`: False when Slack had more after MAX_PAGES pages."""
+    complete = True
+
+
+@dataclass
+class PageRead:
+    """A message list being read. A rate limit leaves it unfinished, and the next read goes on from `cursor`."""
+    data: dict
+    messages: Messages = field(default_factory=Messages)
+    seen: set = field(default_factory=set)
+    cursor: str = ""
+    pages: int = 0
+
+
 class BotTransport:
     def __init__(self, token: str, channel: str, *, transport: httpx.BaseTransport | None = None,
                  base_url: str = SLACK_API):
@@ -80,6 +97,7 @@ class BotTransport:
         self._client = httpx.Client(base_url=base_url, timeout=30, transport=transport,
                                     headers={"Authorization": f"Bearer {token}"})
         self._uploads = httpx.Client(timeout=60, transport=transport)
+        self._unfinished: dict[tuple[str, str], PageRead] = {}
 
     def _call(self, method: str, what: str, *, json: dict | None = None, data: dict | None = None) -> dict:
         try:
@@ -106,17 +124,50 @@ class BotTransport:
     def auth_test(self) -> dict:
         return self._call("auth.test", "token check")
 
-    def history(self, oldest: float, limit: int = 100) -> list[dict]:
-        """Top-level messages of the channel since `oldest` (a Unix time), newest first."""
-        body = self._call("conversations.history", "channel history",
-                          data={"channel": self.channel, "oldest": f"{oldest:.6f}", "limit": str(limit)})
-        return list(body.get("messages") or [])
+    def _pages(self, method: str, what: str, data: dict) -> Messages:
+        """Every page of a message list, each message once: Slack repeats a thread's first message on every page.
+        After a rate limit the next call for the same list continues the read, with the `data` it began with."""
+        key = (method, data.get("ts", ""))
+        read = self._unfinished.pop(key, None) or PageRead(data)
+        while read.pages < MAX_PAGES:
+            try:
+                body = self._call(method, what,
+                                  data={**read.data, "cursor": read.cursor} if read.cursor else read.data)
+            except SlackError as exc:
+                if exc.code == "ratelimited" and read.cursor:
+                    self._unfinished[key] = read
+                raise
+            read.pages += 1
+            for m in body.get("messages") or []:
+                if m.get("ts") not in read.seen:
+                    read.seen.add(m.get("ts"))
+                    read.messages.append(m)
+            read.cursor = (body.get("response_metadata") or {}).get("next_cursor") or ""
+            if not read.cursor:
+                return read.messages
+        read.messages.complete = False
+        return read.messages
 
-    def replies(self, ts: str, limit: int = 200) -> list[dict]:
+    def history(self, oldest: float, limit: int = PAGE_SIZE) -> Messages:
+        """Top-level messages of the channel since `oldest` (a Unix time), newest first."""
+        return self._pages("conversations.history", "channel history",
+                           {"channel": self.channel, "oldest": f"{oldest:.6f}", "limit": str(limit)})
+
+    def replies(self, ts: str, limit: int = PAGE_SIZE) -> Messages:
         """A thread, its first message first."""
-        body = self._call("conversations.replies", "thread history",
-                          data={"channel": self.channel, "ts": ts, "limit": str(limit)})
-        return list(body.get("messages") or [])
+        return self._pages("conversations.replies", "thread history",
+                           {"channel": self.channel, "ts": ts, "limit": str(limit)})
+
+    def thread_root(self, ts: str) -> dict | None:
+        """A thread's first message, with its current reply_count and latest_reply; None when it was deleted."""
+        try:
+            body = self._call("conversations.replies", "thread history",
+                              data={"channel": self.channel, "ts": ts, "limit": "1"})
+        except SlackError as exc:
+            if exc.code == "thread_not_found":
+                return None
+            raise
+        return next((m for m in body.get("messages") or [] if m.get("ts") == ts), None)
 
     def download(self, url: str) -> bytes:
         """A file's bytes from its url_private (needs files:read). The bot token is sent only to Slack's own https

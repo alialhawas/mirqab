@@ -102,3 +102,28 @@ internal sealed class NotCountedReasonConverter : StringEnumConverter<NotCounted
 
     protected override IReadOnlyDictionary<string, NotCountedReason> Values => Map;
 }
+
+internal sealed class MeasuredRunStatusConverter : StringEnumConverter<MeasuredRunStatus>
+{
+    private static readonly Dictionary<string, MeasuredRunStatus> Map = new()
+    {
+        ["measured"] = MeasuredRunStatus.Measured,
+        ["skipped"] = MeasuredRunStatus.Skipped,
+        ["failed"] = MeasuredRunStatus.Failed,
+    };
+
+    protected override IReadOnlyDictionary<string, MeasuredRunStatus> Values => Map;
+}
+
+internal sealed class IndexEvidenceGroupConverter : StringEnumConverter<IndexEvidenceGroup>
+{
+    private static readonly Dictionary<string, IndexEvidenceGroup> Map = new()
+    {
+        ["small"] = IndexEvidenceGroup.Small,
+        ["median"] = IndexEvidenceGroup.Median,
+        ["p95"] = IndexEvidenceGroup.P95,
+        ["large"] = IndexEvidenceGroup.Large,
+    };
+
+    protected override IReadOnlyDictionary<string, IndexEvidenceGroup> Values => Map;
+}

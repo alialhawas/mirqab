@@ -1,8 +1,11 @@
 import pytest
+from fakes import FakeSource, demo_responses, index_row, stmt_row, table_row
 
 from mirqab.analyze.statements import is_normalized, preselect_roles, role_overview, select_scope
-from mirqab.config import ReviewSettings
+from mirqab.config import Config, ReviewSettings
 from mirqab.models import PeriodStatement, StatementStat
+from mirqab.pipeline import build_review
+from mirqab.state import StateStore
 
 
 def ps(role, qid, calls, total, query="SELECT * FROM t WHERE id = $1", days=14.0):
@@ -193,3 +196,56 @@ def test_utility_statements_and_their_values_are_never_listed(query, value):
 def test_ordinary_statements_stay_candidates(query):
     scope = select_scope([ps("app", "a", 10, 1.0, query)], ReviewSettings(min_calls=1, min_time_share_pct=0), ["app"])
     assert [s.query for s in scope.candidates] == [query]
+
+
+def archive_review(table: str, other: str = "public"):
+    query = f"SELECT * FROM {table} WHERE customer_ref = $1"
+    responses = demo_responses()
+    responses["statements"] = [stmt_row("app", 1, query, 100_000, 200.0, blocks_per_call=30_000)]
+    responses["tables"] = [table_row(1, "orders", 500_000, schema="archive"),
+                           table_row(2, "orders", 2_000_000, schema=other)]
+    responses["indexes"] = [index_row(1, 1, "orders", "orders_ref_idx", ["note"], schema="archive"),
+                            index_row(2, 2, "orders", "orders_ref_idx", ["status"], schema=other)]
+    responses["foreign_keys"] = []
+    responses["column_stats"] = [{"schema": other, "table_name": "orders", "column_name": "customer_ref",
+                                  "inherited": False, "null_frac": 0.0, "n_distinct": 2, "top_freq": 0.5}]
+    plan = [{"Plan": {"Node Type": "Seq Scan", "Relation Name": "orders", "Alias": "orders", "Plan Rows": 5,
+                      "Total Cost": 100.0, "Filter": "(customer_ref = $1)"}}]
+    source = FakeSource(responses, [("customer_ref", plan)])
+    cfg = Config(source_type="postgres", postgres_dsn="x", review=ReviewSettings(app_roles=["app"]))
+    return build_review(source, cfg, StateStore(":memory:")).findings[0]
+
+
+def test_a_finding_carries_only_the_facts_of_the_schema_its_statement_names():
+    f = archive_review("archive.orders")
+    assert " ON archive.orders (customer_ref)" in f.candidate_index
+    assert f.consequences.reltuples == 500_000
+    assert [(t.name, t.reltuples) for t in f.table_facts] == [("archive.orders", 500_000)]
+    assert f.facts.table("orders").schema == "archive"
+    assert f.facts.column("orders", "customer_ref") is None
+    assert [ix.schema for ix in f.facts.table_indexes("orders")] == ["archive"]
+
+
+def test_a_finding_on_an_ambiguous_table_carries_no_guessed_facts():
+    f = archive_review("orders", other="backup")
+    assert f.candidate_index is None and f.consequences is None
+    assert f.facts.table("orders") is None and f.facts.column("orders", "customer_ref") is None
+    assert [t.name for t in f.table_facts] == ["archive.orders", "backup.orders"]
+
+
+@pytest.mark.parametrize("tables, names", [
+    ("public.orders", ["orders"]),
+    ("archive.orders a JOIN orders o USING (id)", ["archive.orders", "orders"]),
+    ("public.orders a JOIN orders o USING (id)", ["orders"]),
+])
+def test_each_table_the_statement_reads_is_listed_once(tables, names):
+    assert [t.name for t in archive_review(tables).table_facts] == names
+
+
+def test_a_table_name_without_a_schema_carries_the_facts_of_the_one_in_public():
+    f = archive_review("orders")
+    assert " ON orders (customer_ref)" in f.candidate_index
+    assert f.consequences.reltuples == 2_000_000
+    assert [(t.name, t.reltuples) for t in f.table_facts] == [("orders", 2_000_000)]
+    assert f.facts.table("orders").schema == "public" and f.facts.column("orders", "customer_ref").n_distinct == 2
+    assert [ix.schema for ix in f.facts.table_indexes("orders")] == ["public"]

@@ -6,6 +6,15 @@ namespace Mirqab.Client.Tests;
 public class RunTests
 {
     private const string Secret = "mb_secret_value_123";
+    private const string CleansUpOnSigterm = """
+        trap 'sleep 1; echo "dropped the trial index" >&2; : > "$FAKE_DIR/cleaned"; exit 143' TERM
+        sleep 60 &
+        echo $! > "$FAKE_DIR/child.pid"
+        wait
+        """;
+
+    // Long enough for a loaded machine to start the fake engine.
+    private static readonly TimeSpan StartedBy = TimeSpan.FromSeconds(3);
     private readonly MirqabClient _client = new();
 
     [UnixFact]
@@ -56,6 +65,30 @@ public class RunTests
         });
 
         Assert.Equal(["--from", "mirqab==0.4.0", "run", "--json", "--dry-run", "--no-trial"], engine.RecordedArguments);
+    }
+
+    [UnixTheory]
+    [InlineData(false, false, true, new[] { "run", "--json", "--dry-run" })]
+    [InlineData(false, true, true, new[] { "run", "--json", "--no-slack" })]
+    [InlineData(true, false, true, new[] { "run", "--json" })]
+    [InlineData(true, true, true, new[] { "run", "--json" })]
+    [InlineData(false, false, false, new[] { "run", "--json", "--dry-run", "--no-hypothetical" })]
+    [InlineData(false, true, false, new[] { "run", "--json", "--no-slack", "--no-hypothetical" })]
+    [InlineData(true, false, false, new[] { "run", "--json", "--no-hypothetical" })]
+    public async Task Posting_storing_and_hypothetical_options_select_the_flags(
+        bool postToSlack, bool storeReview, bool hypothetical, string[] expected)
+    {
+        using var engine = FakeEngine.PrintingFixture(Fixtures.Review);
+
+        await _client.RunAsync(new MirqabOptions
+        {
+            Command = [engine.ScriptPath],
+            PostToSlack = postToSlack,
+            StoreReview = storeReview,
+            Hypothetical = hypothetical,
+        });
+
+        Assert.Equal(expected, engine.RecordedArguments);
     }
 
     [UnixFact]
@@ -175,11 +208,70 @@ public class RunTests
         var stopwatch = Stopwatch.StartNew();
 
         var ex = await Assert.ThrowsAsync<MirqabException>(() =>
-            _client.RunAsync(new MirqabOptions { Command = [engine.ScriptPath], Timeout = TimeSpan.FromSeconds(1) }));
+            _client.RunAsync(new MirqabOptions { Command = [engine.ScriptPath], Timeout = StartedBy }));
 
         Assert.Equal(MirqabErrorKind.TimedOut, ex.Kind);
-        Assert.InRange(stopwatch.Elapsed, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(15));
+        Assert.InRange(stopwatch.Elapsed, StartedBy, TimeSpan.FromSeconds(20));
         Assert.True(await engine.ChildExitsWithinAsync(TimeSpan.FromSeconds(5)), "the engine's child process survived the timeout");
+    }
+
+    [UnixFact]
+    public async Task Timeout_lets_the_engine_clean_up()
+    {
+        using var engine = FakeEngine.Create(CleansUpOnSigterm);
+
+        var ex = await Assert.ThrowsAsync<MirqabException>(() =>
+            _client.RunAsync(new MirqabOptions { Command = [engine.ScriptPath], Timeout = StartedBy }));
+
+        Assert.Equal(MirqabErrorKind.TimedOut, ex.Kind);
+        Assert.Equal("dropped the trial index", ex.StandardErrorTail);
+        Assert.True(File.Exists(Path.Combine(engine.Directory, "cleaned")), "the engine was killed before it cleaned up");
+    }
+
+    [UnixFact]
+    public async Task Timeout_lets_an_engine_behind_a_wrapper_clean_up()
+    {
+        using var engine = FakeEngine.Create(CleansUpOnSigterm);
+
+        await Assert.ThrowsAsync<MirqabException>(() => _client.RunAsync(new MirqabOptions
+        {
+            Command = ["/bin/sh", "-c", "\"$0\" \"$@\"; exit $?", engine.ScriptPath],
+            Timeout = StartedBy,
+        }));
+
+        Assert.True(File.Exists(Path.Combine(engine.Directory, "cleaned")), "the engine was killed before it cleaned up");
+    }
+
+    [UnixFact]
+    public async Task Cancellation_lets_the_engine_clean_up()
+    {
+        using var engine = FakeEngine.Create(CleansUpOnSigterm);
+        using var cts = new CancellationTokenSource();
+
+        var run = _client.RunAsync(new MirqabOptions { Command = [engine.ScriptPath] }, cts.Token);
+        await engine.WaitForChildPidAsync();
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        Assert.True(File.Exists(Path.Combine(engine.Directory, "cleaned")), "the engine was killed before it cleaned up");
+    }
+
+    [UnixFact]
+    public async Task An_engine_that_ignores_sigterm_is_killed_after_the_grace_period()
+    {
+        using var engine = FakeEngine.Create("trap '' TERM\nsleep 60 &\necho $! > \"$FAKE_DIR/child.pid\"\nwait");
+        var stopwatch = Stopwatch.StartNew();
+
+        var ex = await Assert.ThrowsAsync<MirqabException>(() => _client.RunAsync(new MirqabOptions
+        {
+            Command = [engine.ScriptPath],
+            Timeout = StartedBy,
+            StopGracePeriod = TimeSpan.FromSeconds(1),
+        }));
+
+        Assert.Equal(MirqabErrorKind.TimedOut, ex.Kind);
+        Assert.InRange(stopwatch.Elapsed, StartedBy + TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(20));
+        Assert.True(await engine.ChildExitsWithinAsync(TimeSpan.FromSeconds(5)), "the engine's child process survived the grace period");
     }
 
     [UnixFact]
@@ -237,6 +329,7 @@ public class RunTests
         await Assert.ThrowsAsync<ArgumentException>(() => _client.RunAsync(new MirqabOptions { Command = [] }));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => _client.RunAsync(new MirqabOptions { PeriodDays = 0 }));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => _client.RunAsync(new MirqabOptions { Timeout = TimeSpan.Zero }));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => _client.RunAsync(new MirqabOptions { StopGracePeriod = TimeSpan.FromSeconds(-1) }));
     }
 
     private static MirqabOptions Secretive(FakeEngine engine) => new()

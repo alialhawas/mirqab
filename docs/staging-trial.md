@@ -78,7 +78,7 @@ result:
 | `used_small_gain` | the planner uses the index, but the numbers fall by less than half, stay the same or rise; the sentence says which. When before and after are both under 10 blocks (or 10 cost units), it says the statement is already cheap on the trial database, so the test cannot show a difference |
 | `not_used` | the planner does not choose the index |
 | `already_present` | the trial database already has an equivalent index (below); Mirqab builds nothing and reports its name, the current plan, the measurement when sample values exist, and whether the planner uses that index |
-| `untested` | "could not test: <reason>" |
+| `untested` | "could not test: <reason>"; also when the statement ran past the time limit with the index, whether or not it did without it: the estimated cost is not used in place of the missing measurement |
 
 The sentence each status adds to the Slack summary is listed under [Slack](setup.md#slack).
 
@@ -110,7 +110,9 @@ The JSON gives it as `schema_difference`. Mirqab's own trial index is not counte
 
 Before building, Mirqab compares the candidate with the valid indexes of
 that table on the trial database: same access method (btree), default operator classes, no expressions, the same
-key columns in the same order, and the same partial-index condition after normalising whitespace, quoting,
+key columns in the same order, each ascending or descending with its default `NULLS` placement (`(a, b DESC)` counts as
+`(a, b)`: a candidate has `=` columns and at most one range column after them, and PostgreSQL reads that in both
+directions; `NULLS FIRST` on an ascending column or `NULLS LAST` on a descending one counts as different), and the same partial-index condition after normalising whitespace, quoting,
 redundant parentheses, the type casts PostgreSQL adds when it stores the condition, and the order of `AND` terms
 (the condition comes from `pg_get_expr`). Uniqueness and `INCLUDE` columns are not compared. If one matches, nothing
 is built. The same comparison, on production's index list, tells
@@ -149,8 +151,10 @@ One finding at a time, never two trial indexes at once:
 4. Before: the plan (`EXPLAIN (GENERIC_PLAN)` on PostgreSQL 16+, placeholder values below 16), then
    `EXPLAIN (ANALYZE, BUFFERS)` of the `SELECT` in a `READ ONLY` transaction.
 5. The trial index is built with `CREATE INDEX CONCURRENTLY` under `build_timeout_s`.
-6. After: the same plan and measurement. The rows the index's node read (`Actual Rows` × `Actual Loops` of the last
-   run) calibrate the [production projection](how-it-works.md#production-projection).
+6. After: the same plan and measurement. The rows the index's node read (`Actual Rows` plus the rows its filter or
+   recheck removed, × `Actual Loops`, of the last run) calibrate the
+   [production projection](how-it-works.md#production-projection). The projection has low confidence when the trial
+   table has fewer than 10,000 rows or fewer than 10% of production's.
 7. The index is dropped, whatever happened, also when `mirqab run` receives SIGTERM or Ctrl-C.
 
 When an index or statistics object cannot be dropped (an old transaction outlasts `build_timeout_s`, or the connection is

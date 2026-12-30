@@ -52,7 +52,27 @@ public record Followup(
         Integer currentRank,
         Instant afterSince) {
 
-    /** Copies the list so it cannot be changed. */
+    /**
+     * Copies the list so it cannot be changed.
+     *
+     * @param label see {@link #label()}
+     * @param queryid see {@link #queryid()}
+     * @param previousRank see {@link #previousRank()}
+     * @param previousReviewAt see {@link #previousReviewAt()}
+     * @param status see {@link #status()}
+     * @param index see {@link #index()}
+     * @param decision see {@link #decision()}
+     * @param result see {@link #result()}
+     * @param before see {@link #before()}
+     * @param after see {@link #after()}
+     * @param writesSlower see {@link #writesSlower()}
+     * @param readMsSavedPerDay see {@link #readMsSavedPerDay()}
+     * @param writeMsAddedPerDay see {@link #writeMsAddedPerDay()}
+     * @param revertSql see {@link #revertSql()}
+     * @param notes see {@link #notes()}
+     * @param currentRank see {@link #currentRank()}
+     * @param afterSince see {@link #afterSince()}
+     */
     public Followup {
         notes = Lists.copy(notes);
     }
@@ -72,8 +92,20 @@ public record Followup(
      * @param kind declined, or a pull request in progress
      * @param reason the reason, with {@link DecisionKind#DECLINED}
      * @param prUrl the pull request, with {@link DecisionKind#PR}
+     * @param decidedAt when it was recorded, or {@code null} (also in documents of older engines)
      */
-    public record Decision(DecisionKind kind, String reason, String prUrl) {
+    public record Decision(DecisionKind kind, String reason, String prUrl, Instant decidedAt) {
+
+        /**
+         * A decision without the time it was recorded.
+         *
+         * @param kind see {@link #kind()}
+         * @param reason see {@link #reason()}
+         * @param prUrl see {@link #prUrl()}
+         */
+        public Decision(DecisionKind kind, String reason, String prUrl) {
+            this(kind, reason, prUrl, null);
+        }
     }
 
     /**

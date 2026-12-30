@@ -405,7 +405,48 @@ def test_classification():
     assert T.classify(True, None, None, 100, 50) == TRIAL_CONFIRMED
     assert T.classify(True, None, None, 100, 60) == TRIAL_SMALL_GAIN
     assert T.classify(True, m(runs=3, timed_out=True), m(12, 1, 3), 100, 99) == TRIAL_CONFIRMED
-    assert T.classify(True, m(5000, 10, 3), m(runs=3, timed_out=True), 100, 10) == TRIAL_CONFIRMED
+    assert T.classify(True, m(5000, 10, 3), m(runs=3, timed_out=True), 100, 10) == TRIAL_UNTESTED
+    assert T.classify(True, m(5000, 10, 3), None, 100, 10) == TRIAL_UNTESTED
+    assert T.classify(True, m(runs=3, timed_out=True), m(runs=3, timed_out=True), 100, 10) == TRIAL_UNTESTED
+    assert T.classify(True, m(runs=3, timed_out=True), None, 100, 10) == TRIAL_UNTESTED
+    assert T.classify(False, m(5000, 10, 3), m(runs=3, timed_out=True), 100, 10) == TRIAL_NOT_USED
+
+
+def test_rows_the_scan_filters_out_count_as_read_through_the_index(monkeypatch):
+    class Filtered(FakeTrialDatabase):
+        def _plan(self, analyze):
+            rows = super()._plan(analyze)
+            if analyze and self.current:
+                root = T.build_tree(rows[0]["QUERY PLAN"][0]["Plan"])
+                node = next(n for n in root.walk() if n.data.get("Index Name"))
+                node.data.update({"Actual Rows": 2.0, "Actual Loops": 3, "Rows Removed by Filter": 498})
+            return rows
+
+    monkeypatch.setattr(T, "open_trial", lambda dsn, settings: Filtered(settings=settings))
+    review = review_with(finding())
+    T.run_trials(review, trial_cfg(), demo_source())
+    t = review.findings[0].trial
+    assert (t.index_rows, t.index_loops) == (1_500.0, 3.0)
+
+
+def test_a_statement_that_times_out_with_the_index_is_not_confirmed(monkeypatch):
+    class TimesOutWithTheIndex(FakeTrialDatabase):
+        def _plan(self, analyze):
+            if analyze and self.current:
+                raise T.TrialTimeout("canceling statement due to statement timeout", "QueryCanceled")
+            return super()._plan(analyze)
+
+    db = TimesOutWithTheIndex()
+    monkeypatch.setattr(T, "open_trial", lambda dsn, settings: db)
+    review = review_with(finding())
+    T.run_trials(review, trial_cfg(), demo_source())
+    t = review.findings[0].trial
+    assert t.status == TRIAL_UNTESTED and t.measured_before.blocks == 5200 and t.measured_after.timed_out
+    assert db.existing == set()
+    _, detail, markdown = rendered(t)
+    lead = detail.split("*Tested on staging*\n")[1].split("\n")[0]
+    assert "with the index" in lead and "time limit" in lead and "cost" not in lead
+    assert "Trial: confirmed" not in markdown
 
 
 # --- a whole trial against the fake database ------------------------------------------------------------------
@@ -940,6 +981,20 @@ def test_equivalent_index_needs_same_method_columns_order_and_predicate():
     assert T.equivalent_index([existing_index_row("orders_sc", ["status", "customer_id"])], plain) is None
 
 
+@pytest.mark.parametrize("columns, options, found", [
+    pytest.param(["customer_id", "status"], [0, 0], True, id="default order"),
+    pytest.param(["customer_id", "status"], [0, 3], True, id="second column descending"),
+    pytest.param(["customer_id", "status"], [3, 3], True, id="both descending"),
+    pytest.param(["customer_id", "status"], [0, 1], False, id="second column descending, nulls last"),
+    pytest.param(["customer_id", "status"], [2, 0], False, id="nulls first"),
+    pytest.param(["customer_id"], [3], True, id="one column reads both ways"),
+])
+def test_an_index_in_another_sort_order_is_not_the_candidate(columns, options, found):
+    row = {**existing_index_row("ix", columns), "sort_options": json.dumps(options)}
+    candidate = T.parse_candidate(candidate_index_sql("orders", columns))
+    assert T.equivalent_index([row], candidate) == ("ix" if found else None)
+
+
 def presence_finding() -> Finding:
     return finding(PRESENCE, PRESENCE_INDEX, 2, 3_100_000, "CheckoutSessions")
 
@@ -1186,6 +1241,26 @@ def test_index_key_ignores_names_and_compares_other_methods_by_definition():
     gin = 'CREATE INDEX "ix_one" ON public.t USING gin (tags)'
     assert T.index_key("gin", False, ["tags"], [], None, gin) == \
         T.index_key("gin", False, ["tags"], [], None, gin.replace('"ix_one"', "ix_two"))
+
+
+def test_index_key_tells_sort_orders_apart():
+    def key(columns, options):
+        return T.index_key("btree", False, columns, [], None, None, options)
+
+    assert key(["a", "b"], [0, 0]) == key(["a", "b"], []) != key(["a", "b"], [0, 1])
+    assert key(["a", "b"], [0, 0]) != key(["a", "b"], [0, 3])
+    assert key(["a"], [3]) == key(["a"], [0])
+
+
+def test_the_driving_scan_is_not_found_by_a_cast_an_index_cannot_serve():
+    def scan(filter_, alias, rows):
+        return {"Node Type": "Seq Scan", "Relation Name": "orders", "Alias": alias, "Filter": filter_,
+                "Plan Rows": rows}
+
+    output = {"Plan": {"Node Type": "Nested Loop", "Plans": [
+        scan("(((id)::text = 'x'::text) AND (status = 'open'::text))", "a", 7),
+        scan("((id = 5) AND (status = 'open'::text))", "b", 9)]}}
+    assert T._rows_of(output, "orders", ["id", "status"], {"id": "uuid", "status": "text"}) == (9.0, None)
 
 
 def test_waiting_seconds_add_up_the_waiting_phases():

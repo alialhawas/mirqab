@@ -5,7 +5,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from mirqab import fmt
-from mirqab.analyze.indexmatch import CandidateParts, normalize_predicate, same_normalized_shape, split_candidate
+from mirqab.analyze.indexmatch import (
+    CandidateParts,
+    normalize_predicate,
+    same_normalized_shape,
+    serves_candidate_order,
+    split_candidate,
+)
 from mirqab.analyze.sqltext import WRITE_KINDS, analyze_sql, bare_name
 from mirqab.collect import ident
 from mirqab.models import (
@@ -147,21 +153,22 @@ def stored_indexes(indexes: list[IndexInfo]) -> list[StoredIndex]:
         if ix.is_valid and predicate is not None:
             out.append(StoredIndex(ix.schema, ix.table_name, ix.name, ix.method, list(ix.columns), predicate,
                                    ix.has_expressions, list(ix.opclasses), list(ix.include), ix.is_unique,
-                                   ix.backs_constraint))
+                                   ix.backs_constraint, list(ix.sort_options)))
     return out
 
 
 def equivalent_index(indexes: list[StoredIndex], candidate: CandidateParts) -> StoredIndex | None:
-    """An index with the candidate's table, method, key columns and condition, and at least its INCLUDE columns.
-    The collected index list names
-    operator classes without saying which are the default, so only the common non-default btree classes
-    (text_pattern_ops and the like) are told apart."""
+    """An index with the candidate's table, method, key columns and condition, a sort order that serves it, and at
+    least its INCLUDE columns. The collected index list names operator classes without saying which are the default, so
+    only the common non-default btree classes (text_pattern_ops and the like) are told apart."""
     schema = candidate.schema or "public"
     wanted = normalize_predicate(candidate.predicate)
     for ix in indexes:
         if ix.table != candidate.table or ix.schema != schema:
             continue
         if any(op.endswith(NON_DEFAULT_OPCLASS_SUFFIX) for op in ix.opclasses):
+            continue
+        if not serves_candidate_order(ix.sort_options):
             continue
         if same_normalized_shape(ix.method, ix.has_expressions, ix.columns, ix.predicate, candidate.columns, wanted,
                                  ix.include, candidate.include):

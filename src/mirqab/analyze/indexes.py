@@ -90,7 +90,8 @@ def duplicate_indexes(indexes: list[IndexInfo]) -> list[DuplicateIndex]:
                 n = len(a.columns)
                 if n == 0 or len(b.columns) < n or b.columns[:n] != a.columns:
                     continue
-                if a.opclasses[:n] != b.opclasses[:n]:
+                if any(x[:n] != y[:n] for x, y in ((a.opclasses, b.opclasses), (a.sort_options, b.sort_options),
+                                                   (a.collations, b.collations))):
                     continue
                 if len(b.columns) == n and (b.index_id > a.index_id) and not (b.is_unique or b.backs_constraint):
                     continue

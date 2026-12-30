@@ -19,7 +19,15 @@ public record SchemaDifference(
         List<String> planUses,
         String sentence) {
 
-    /** Copies the lists so they cannot be changed. */
+    /**
+     * Copies the lists so they cannot be changed.
+     *
+     * @param tables see {@link #tables()}
+     * @param stagingOnly see {@link #stagingOnly()}
+     * @param productionOnly see {@link #productionOnly()}
+     * @param planUses see {@link #planUses()}
+     * @param sentence see {@link #sentence()}
+     */
     public SchemaDifference {
         tables = Lists.copy(tables);
         stagingOnly = Lists.copy(stagingOnly);

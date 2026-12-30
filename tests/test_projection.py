@@ -7,9 +7,11 @@ from test_trial import ORDERS, finding, review_with, trial_cfg
 from test_trial_statistics import AFTER, BEFORE, run, stats_finding, stats_trial  # noqa: F401
 
 from mirqab import collect
+from mirqab import hypothetical as H
 from mirqab import projection as P
 from mirqab import trial as T
 from mirqab.analyze.plans import build_tree, candidate_index_sql, estimated_loops, limit_cap, parse_condition
+from mirqab.index_summary import finding_summary
 from mirqab.models import (
     STATS_CONFIRMED,
     TRIAL_CONFIRMED,
@@ -21,6 +23,7 @@ from mirqab.models import (
     Dependency,
     HypotheticalResult,
     Measurement,
+    PlanResult,
     ProductionFacts,
     Projection,
     StatisticsCandidate,
@@ -289,6 +292,131 @@ def test_loops_multiply_the_rows_and_the_descent():
     assert p.rows_estimate_after == 22.0 and p.blocks_per_call_after == pytest.approx(22 * 1.1 + 11)
 
 
+@pytest.mark.parametrize("cost_before, cost_after, after, share, confidence", [
+    pytest.param(1_000_000, 970_000, 24_250, 0.6, "low", id="another scan keeps most of the cost"),
+    pytest.param(1_000_000, 600_000, 15_000, 8.0, "low", id="disagree by more than two"),
+    pytest.param(1_000_000, 480_000, 12_000, 10.4, "normal", id="disagree by less than two"),
+    pytest.param(1_000_000, 100, 47, 19.9624, "normal", id="planner supports the block model"),
+    pytest.param(1_000_000, 1_200_000, 25_000, 0.0, "low", id="cost rises"),
+    pytest.param(None, 970_000, 47, 19.9624, "normal", id="cost before unknown"),
+    pytest.param(0, 0, 47, 19.9624, "normal", id="cost before zero"),
+])
+def test_the_saving_never_exceeds_the_planners_cost_change(cost_before, cost_after, after, share, confidence):
+    f = index_finding(hypothetical=HypotheticalResult("would_use", cost_before=cost_before, cost_after=cost_after,
+                                                      index_bytes=8192 * 1000, plan_node="Index Scan", plan_rows=40.0),
+                      trial=confirmed())
+    f.index_projection = p = P.project_index(f)
+    assert p.blocks_per_call_after == pytest.approx(after)
+    assert p.share_saved_pct == pytest.approx(share) and p.confidence == confidence and p.counted
+    assert P.total(review_with(f)).share_saved_pct == pytest.approx(share)
+    assert ("planner's cost" in p.reason) is (after > 47)
+
+
+def measured(status=TRIAL_CONFIRMED, before=25_000.0, after=24.0, rows=2_400_000.0, timed_out=False) -> TrialResult:
+    t = confirmed(blocks=after)
+    t.status, t.trial_rows, t.production_rows = status, rows, 2_400_000.0
+    t.measured_before = None if before is None else Measurement(before, 900.0, 3, timed_out=timed_out)
+    return t
+
+
+@pytest.mark.parametrize("trial, cost_after, after, share, confidence", [
+    pytest.param(measured(), 970_000, 47, 19.9624, "normal", id="measured on a representative table"),
+    pytest.param(measured(), 100, 47, 19.9624, "normal", id="measured, the planner agrees"),
+    pytest.param(measured(before=1_000.0, after=970.0, rows=240_000.0), 100, 24_250, 0.6, "normal",
+                 id="another scan remains on staging"),
+    pytest.param(measured(rows=5_000.0), 970_000, 24_250, 0.6, "low", id="staging table too small"),
+    pytest.param(measured(status=TRIAL_SMALL_GAIN), 970_000, 24_250, 0.6, "low", id="not confirmed"),
+    pytest.param(measured(before=None), 970_000, 24_250, 0.6, "low", id="no run without the index"),
+    pytest.param(measured(timed_out=True), 970_000, 24_250, 0.6, "low", id="run without the index timed out"),
+])
+def test_a_representative_staging_measurement_bounds_the_saving_instead_of_the_planners_cost(
+        trial, cost_after, after, share, confidence):
+    f = index_finding(hypothetical=HypotheticalResult("would_use", cost_before=1_000_000, cost_after=cost_after,
+                                                      index_bytes=8192 * 1000, plan_node="Index Scan", plan_rows=40.0),
+                      trial=trial)
+    p = P.project_index(f)
+    assert p.blocks_per_call_after == pytest.approx(after)
+    assert p.share_saved_pct == pytest.approx(share) and p.confidence == confidence and p.counted
+
+
+def test_a_block_model_far_below_the_planners_saving_is_low_confidence():
+    f = index_finding(hypothetical=HypotheticalResult("would_use", cost_before=1_000_000, cost_after=100,
+                                                      index_bytes=8192 * 1000, plan_rows=18_000.0), trial=confirmed())
+    p = P.project_index(f)
+    assert p.blocks_per_call_after == pytest.approx(18_000 * 1.1 + 3) and p.confidence == "low"
+
+
+def planned(scan_filter=None, limit=None, rows=10, cost_after=1.0):
+    node = {"Node Type": "Index Scan", "Parent Relationship": "Outer", "Relation Name": "orders",
+            "Index Name": "<1>btree_orders", "Index Cond": "(customer_id = $1)", "Plan Rows": rows,
+            "Total Cost": cost_after}
+    if scan_filter:
+        node["Filter"] = scan_filter
+    plan = node if limit is None else {"Node Type": "Limit", "Plan Rows": limit, "Total Cost": cost_after,
+                                       "Plans": [node]}
+    return H.classify(PlanResult(plan=plan), "<1>btree_orders", "orders", 1_000_000.0, True, 8192 * 1000, True)
+
+
+NOTE = "(note ~~ $2)"
+
+
+@pytest.mark.parametrize("hypothetical, column, rows, confidence, reason", [
+    pytest.param(planned(), "customer_id", 10, "normal", None, id="no filter"),
+    pytest.param(planned(NOTE), "customer_id", 10_000, "normal", None, id="filter, statistics on the key"),
+    pytest.param(planned(NOTE), "other", 10, "low", "underestimated_rows", id="filter, no statistics on the key"),
+    pytest.param(planned(NOTE, rows=12_000), "customer_id", 12_000, "normal", None, id="never below the rows returned"),
+    pytest.param(planned(limit=5, rows=900), "customer_id", 5, "normal", None, id="limit, no filter"),
+    pytest.param(planned(NOTE, limit=5, rows=900), "customer_id", 10_000, "normal", None, id="limit above a filter"),
+    pytest.param(planned(NOTE, limit=5, rows=900), "other", 5, "low", "underestimated_rows",
+                 id="limit above a filter, no statistics"),
+])
+def test_rows_a_filter_discards_are_read_through_the_index(hypothetical, column, rows, confidence, reason):
+    f = index_finding(hypothetical=hypothetical, **{column: stat(column, n_distinct=240)})
+    f.index_projection = p = P.project_index(f)
+    assert p.rows_estimate_after == pytest.approx(rows)
+    assert p.blocks_per_call_after == pytest.approx(rows * (1 + 1 / P.tuples_per_page(8)) + 3)
+    assert (p.confidence, p.counted, p.not_counted_reason) == (confidence, reason is None, reason)
+    assert P.total(review_with(f)).estimated == (reason is None)
+
+
+def test_a_filtered_scan_saves_no_more_than_its_rows_and_cost_allow():
+    f = index_finding(hypothetical=planned(NOTE, cost_after=620_000.0), customer_id=stat("customer_id", n_distinct=240))
+    p = P.project_index(f)
+    assert p.blocks_per_call_after == pytest.approx(15_500) and p.share_saved_pct == pytest.approx(20 * 0.38)
+
+
+@pytest.mark.parametrize("staging, production, confidence", [
+    pytest.param(500, 100_000_000, "low", id="far too small"),
+    pytest.param(5_000, 6_000, "low", id="under 10,000 rows"),
+    pytest.param(200_000, 2_400_000, "low", id="under a tenth"),
+    pytest.param(240_000, 2_400_000, "normal", id="a tenth"),
+])
+def test_calibration_on_a_small_staging_table_is_low_confidence(staging, production, confidence):
+    trial = confirmed(blocks=32.0, rows=500.0)
+    trial.measured_before = Measurement(5_200.0, 210.0, 3)
+    trial.trial_rows, trial.production_rows = staging, production
+    f = index_finding(trial=trial, hypothetical=HypotheticalResult("would_use", index_bytes=8192 * 1000,
+                                                                   plan_rows=5_000.0))
+    p = P.project_index(f)
+    assert p.blocks_per_call_after == pytest.approx(303) and p.confidence == confidence
+    assert ("too small to project savings" in finding_summary(f)) is (confidence == "low")
+
+
+@pytest.mark.parametrize("before, status, existing_used", [
+    pytest.param(Measurement(5_200.0, 210.0, 3), "untested", None, id="measured without the index"),
+    pytest.param(Measurement(runs=3, timed_out=True), "untested", None, id="timed out without it too"),
+    pytest.param(None, "already_present", True, id="the index was already there"),
+])
+def test_a_statement_that_timed_out_with_the_index_on_staging_is_not_counted(before, status, existing_used):
+    trial = TrialResult(status, measured_before=before, measured_after=Measurement(runs=3, timed_out=True),
+                        existing_used=existing_used)
+    f = index_finding(hypothetical=HypotheticalResult("would_use", index_bytes=8192, plan_rows=4.0), trial=trial)
+    f.index_projection = p = P.project_index(f)
+    assert (p.counted, p.not_counted_reason) == (False, "staging_no_gain") and "time limit" in p.reason
+    t = P.total(review_with(f))
+    assert (t.share_saved_pct, t.estimated) == (0, 0)
+
+
 # --- which rows, and what is counted -----------------------------------------------------------------------------
 
 PAIR = candidate_index_sql("orders", ["a", "b"])
@@ -464,13 +592,14 @@ def test_markdown_and_slack_show_the_projection(reviews):
     assert projection_total_text(full.projection) in markdown
     assert markdown.index("Expected if every suggestion is applied") < markdown.index("1. **")
     orders = next(f for f in full.findings if f.tables == ["orders"])
-    line = ("Expected on production: saves ~20% of database time (~21 min/day) · blocks per call 25,000 → ~47 · "
-            "basis: production planner + staging calibration; rows: production planner.")
+    line = ("Expected on production: saves ~19% of database time (~21 min/day) · blocks per call 25,000 → ~115 · "
+            "basis: production planner + staging calibration; rows: production planner. "
+            "Capped at the 99.5% of the statement's blocks that staging measured the index to save.")
     assert line in markdown
-    assert markdown.index(line) > markdown.index("Tested on") and "Expected ~20% saved." in markdown
+    assert markdown.index(line) > markdown.index("Tested on") and "Expected ~19% saved." in markdown
     assert f"*Expected on production:* {projection_sentence(orders.index_projection)}" in render_finding(orders, full)
     summary = render_slack(full).summary_message()
-    assert summary.splitlines()[2] == ("• Expected saving if all are applied: ~20% of database time, plus up to 16% "
+    assert summary.splitlines()[2] == ("• Expected saving if all are applied: ~19% of database time, plus up to 16% "
                                        "from changes Mirqab cannot test.")
     stats_md = render_markdown(stats)
     assert "With these statistics the production planner would estimate ~19 rows instead of 2." in stats_md
@@ -491,7 +620,7 @@ def test_json_carries_every_projection(reviews):
     orders = next(f for f in doc["findings"] if f["tables"] == ["orders"])
     assert orders["index_projection"]["basis"] == "production planner + staging calibration; rows: production planner"
     assert orders["index_projection"]["not_counted_reason"] is None
-    assert orders["index_projection"]["blocks_per_call_after"] == 47.0 and orders["option"] is None
+    assert orders["index_projection"]["blocks_per_call_after"] == 115.385 and orders["option"] is None
     frequent = next(f for f in doc["findings"] if f["rule"] == "high_frequency")
     assert frequent["option"]["projection"]["ceiling"] is True and frequent["index_projection"] is None
     calls = review_to_dict(stats)["findings"][0]["statistics"]
@@ -554,6 +683,12 @@ def test_loops_limits_and_two_sided_ranges_from_the_plan():
     assert limit_cap(next(n for n in build_tree(plan).walk() if n.type == "Index Scan")) == 5.0
     plan["Plans"][0]["Node Type"] = "Bitmap Index Scan"
     assert limit_cap(next(n for n in build_tree(plan).walk() if n.type == "Bitmap Index Scan")) is None
+    for between in ("Subquery Scan", "Result"):
+        for filter_, cap in ({}, 5.0), ({"Filter": "(x.rank < 10)"}, None):
+            wrapped = {"Node Type": "Limit", "Plan Rows": 5, "Plans": [
+                {"Node Type": between, "Parent Relationship": "Outer", **filter_, "Plans": [
+                    {"Node Type": "Index Scan", "Parent Relationship": "Outer", "Relation Name": "orders"}]}]}
+            assert limit_cap(next(n for n in build_tree(wrapped).walk() if n.type == "Index Scan")) == cap
     sort = {"Node Type": "Limit", "Plan Rows": 5, "Plans": [{"Node Type": "Sort", "Parent Relationship": "Outer",
             "Plans": [{"Node Type": "Seq Scan", "Parent Relationship": "Outer", "Relation Name": "orders"}]}]}
     assert limit_cap(next(n for n in build_tree(sort).walk() if n.type == "Seq Scan")) is None

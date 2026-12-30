@@ -6,7 +6,7 @@ from mirqab import hypothetical as H
 from mirqab.analyze import indexes as hygiene_rules
 from mirqab.analyze import statements as S
 from mirqab.analyze.plans import SCAN_TYPES, build_tree, index_conditions, parse_condition, plan_shape
-from mirqab.analyze.sqltext import analyze_sql
+from mirqab.analyze.sqltext import analyze_sql, bare_name
 from mirqab.config import Config, ReviewSettings
 from mirqab.models import (
     Followup,
@@ -124,7 +124,7 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
     table_list = collect.tables(source)
     fk_list = collect.foreign_keys(source)
     tindex = S.TableIndex(table_list)
-    index_by_name = {ix.name: ix for ix in index_list}
+    index_by_name = {(ix.schema, ix.name): ix for ix in index_list}
     index_counts: dict[int, int] = {}
     indexes_by_table: dict[int, list[IndexInfo]] = {}
     for ix in index_list:
@@ -164,24 +164,22 @@ def build_review(source: Source, cfg: Config, store: StateStore, *, period_days:
         diag = S.diagnose(stmt, kind, plan, tindex, settings, index_by_name, column_types, planner_stats)
         flags = S.secondary_flags(stmt, diag.code, info.track_io_timing)
         finding = S.make_finding(rank, stmt, diag, share_of(stmt), flags, _plan_note(plan))
-        finding.facts = facts
+        finding.facts = _facts_of(stmt.query, plan.plan, facts, tindex)
         finding.generic_plan = plan.plan
         if plan.plan is not None:
             finding.plan_shape = plan_shape(build_tree(plan.plan))
             finding.plan_cost = float(plan.plan.get("Total Cost") or 0.0)
         if diag.candidate_index and diag.candidate_table:
-            table = tindex.get(diag.candidate_table)
+            table = tindex.qualified(diag.candidate_table)
             if table is not None:
                 finding.consequences = S.build_consequences(table, index_counts.get(table.relid, 0), stmt,
                                                             scope, app_statements, share_of)
-        if finding.statistics is not None and (table := tindex.get(finding.statistics.qualified)) is not None:
+        if finding.statistics is not None and (table := tindex.qualified(finding.statistics.qualified)) is not None:
             touched = S.build_consequences(table, index_counts.get(table.relid, 0), stmt, scope, app_statements,
                                            share_of)
             finding.statistics.readers = len(touched.readers) + len(touched.writers)
-        for name in finding.tables:
-            t = tindex.get(name)
-            if t is None:
-                continue
+        meant = [t for name in finding.tables for t in tindex.scanned(name, stmt.query)]
+        for t in (t for i, t in enumerate(meant) if t not in meant[:i]):
             finding.table_facts.append(TableFact(t.qualified, t.reltuples, t.total_bytes,
                                                  [describe_index(ix) for ix in indexes_by_table.get(t.relid, [])]))
             if t not in referenced:
@@ -291,6 +289,24 @@ def _snapshot_at(store: StateStore, candidates: list, at: datetime, stats_reset:
         if abs((meta.taken_at - at).total_seconds()) <= SNAPSHOT_MATCH_S and meta.stats_reset == stats_reset:
             return store.load(meta.id)
     return None
+
+
+def _facts_of(query: str, plan: dict | None, facts: ProductionFacts, tables: S.TableIndex) -> ProductionFacts:
+    """`facts` for one statement: a table name that exists in several schemas means the one the statement reads, or
+    nothing when it does not say which."""
+    names = {bare_name(t) for t in analyze_sql(query).tables}
+    if plan is not None:
+        names |= {node.relation for node in build_tree(plan).walk() if node.relation}
+    shared = {name: tables.scanned(name, query) for name in names if len(tables.matching(name)) > 1}
+    if not shared:
+        return facts
+    read = {name: found[0] for name, found in shared.items() if len(found) == 1}
+    schemas = {name: t.schema for name, t in read.items()}
+    columns = {key: stat for key, stat in facts.columns.items()
+               if key[0] not in shared or stat.schema == schemas.get(key[0])}
+    indexes = {name: [ix for ix in found if name not in shared or ix.schema == schemas.get(name)]
+               for name, found in (facts.indexes or {}).items()}
+    return ProductionFacts({**facts.tables, **read}, columns, indexes)
 
 
 def _planner_stats(source: Source, plans: list, review: Review) -> S.PlannerStats:

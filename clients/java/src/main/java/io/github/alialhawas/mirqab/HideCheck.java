@@ -13,7 +13,13 @@ import java.util.List;
  */
 public record HideCheck(HideCheckStatus status, String reason, List<Statement> statements) {
 
-    /** Copies the list so it cannot be changed. */
+    /**
+     * Copies the list so it cannot be changed.
+     *
+     * @param status see {@link #status()}
+     * @param reason see {@link #reason()}
+     * @param statements see {@link #statements()}
+     */
     public HideCheck {
         statements = Lists.copy(statements);
     }

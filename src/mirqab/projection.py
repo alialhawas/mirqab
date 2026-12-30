@@ -6,6 +6,7 @@ by the review (statistics views and EXPLAIN only) and by the staging trial.
 """
 
 import math
+from dataclasses import dataclass
 
 import sqlglot
 from sqlglot import exp
@@ -13,6 +14,7 @@ from sqlglot import exp
 from mirqab import fmt
 from mirqab.analyze.indexmatch import split_candidate
 from mirqab.analyze.indexmatch import unwrap as _unwrap
+from mirqab.index_evidence import representative
 from mirqab.models import (
     CONFIDENCE_LOW,
     CONFIDENCE_NORMAL,
@@ -31,14 +33,17 @@ from mirqab.models import (
     TRIAL_CONFIRMED,
     TRIAL_NOT_USED,
     TRIAL_SMALL_GAIN,
+    TRIAL_UNTESTED,
     UNPROVEN_SESSION,
     ColumnStat,
     Dependency,
     Finding,
+    HypotheticalResult,
     Projection,
     ProjectionTotal,
     Review,
     TableInfo,
+    TrialResult,
 )
 from mirqab.sources.base import UnsafeQueryError
 
@@ -59,6 +64,7 @@ DEFAULT_STAGING_DESCENT = 2
 LOW_CONFIDENCE_TRIAL_ROWS = 1000
 FEW_CALIBRATION_ROWS = 10
 ESTIMATE_CHANGE_FACTOR = 2.0
+COST_DISAGREEMENT_FACTOR = 2.0
 
 BASIS_PLANNER_STAGING = "production planner + staging calibration"
 BASIS_PLANNER = "production planner only"
@@ -72,6 +78,12 @@ ROWS_STATISTICS = "production statistics"
 ROWS_CORRECTED = "production statistics corrected by staging dependencies"
 NO_CODE_TEST = "Mirqab cannot apply or test a code change."
 CONFIRMED_LATER = "confirmed by the first review after it is deployed"
+
+
+@dataclass
+class FilteredScanResult(HypotheticalResult):
+    """The planner would use the index in a scan that filters the rows it reads: `plan_rows` and `row_cap` are the
+    rows left after the filter, not the rows read through the index."""
 
 
 def clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
@@ -344,6 +356,23 @@ def _calibration(f: Finding, fanout: float) -> tuple[float, float] | None:
     return max(0.0, t.measured_after.blocks - descent * loops) / t.index_rows, t.index_rows
 
 
+def _cost_saving(h: HypotheticalResult | None) -> float | None:
+    """The fraction of the statement's cost the planner expects the index to save; None when a cost is unknown."""
+    if h is None or h.status != HYPO_WOULD_USE or not h.cost_before or h.cost_before < 0 or h.cost_after is None:
+        return None
+    return clamp(1.0 - h.cost_after / h.cost_before)
+
+
+def _measured_saving(t: TrialResult | None) -> float | None:
+    """The fraction of the statement's blocks a confirmed trial on a representative staging table measured the index
+    to save; None without both runs."""
+    if t is None or t.status != TRIAL_CONFIRMED or not representative(t.trial_rows, t.production_rows) \
+            or not t.measured or t.measured_before.timed_out or t.measured_after.timed_out \
+            or t.measured_before.blocks <= 0:
+        return None
+    return clamp(1.0 - t.measured_after.blocks / t.measured_before.blocks)
+
+
 def _and(items: list[str]) -> str:
     return items[0] if len(items) == 1 else ", ".join(items[:-1]) + f" and {items[-1]}"
 
@@ -380,6 +409,14 @@ def project_index(f: Finding) -> Projection | None:
     else:
         rows_loop, loops, cap = _statistics_rows(parts, scan, table, stat_of, pred_sel, pred_known, notes)
         source = ROWS_STATISTICS
+    after_filter = planner and isinstance(h, FilteredScanResult)
+    if after_filter and _key_statistics(scan, table, stat_of):
+        read, _, _ = _statistics_rows(parts, scan, table, stat_of, pred_sel, pred_known, notes)
+        rows_loop, cap, after_filter = max(rows_loop, read), None, False
+        source = ROWS_STATISTICS
+        notes.append("The scan filters the rows it reads, so they are estimated from the index's key columns.")
+    if after_filter:
+        low.append("the planner's row estimate leaves out the rows the scan's filter discards")
     corrected = _corrected_rows(f, parts, scan, table, stat_of, pred_sel)
     if corrected is not None and corrected > rows_loop:
         rows_loop, source = corrected, ROWS_CORRECTED
@@ -402,6 +439,9 @@ def project_index(f: Finding) -> Projection | None:
         per_row, staging_rows = calibration
         if staging_rows < FEW_CALIBRATION_ROWS:
             low.append(f"staging read only {fmt.count(staging_rows, 'row')} per call through the index")
+        if _staging_too_small(f.trial):
+            low.append(f"the staging table has {fmt.count(f.trial.trial_rows, 'row')} against "
+                       f"~{fmt.rows(f.trial.production_rows)} in production")
         basis = BASIS_PLANNER_STAGING if planner else BASIS_STATISTICS_STAGING
     else:
         visible = table.all_visible_ratio if table is not None else None
@@ -416,8 +456,21 @@ def project_index(f: Finding) -> Projection | None:
         if not planner:
             low.append("neither the production planner nor staging measured it")
     after = rows * per_row + descent * loops
-    saved, hours = _saved(f, 1.0 - after / today if today > 0 else 0.0)
-    why = _not_counted(f, underestimated=corrected is None and _underestimated(f, parts))
+    fraction = clamp(1.0 - after / today) if today > 0 else 0.0
+    measured = _measured_saving(f.trial)
+    supported = _cost_saving(h) if measured is None else None
+    if measured is not None and today > 0 and fraction > measured:
+        fraction, after = measured, today * (1.0 - measured)
+        notes.append(f"Capped at the {measured:.1%} of the statement's blocks that staging measured the index to save.")
+    if supported is not None and today > 0:
+        if max(fraction, supported) > COST_DISAGREEMENT_FACTOR * min(fraction, supported):
+            low.append("the block estimate and the planner's cost disagree by more than 2×")
+        if fraction > supported:
+            fraction, after = supported, today * (1.0 - supported)
+            notes.append(f"Capped at the {fmt.pct(supported * 100)} by which the planner's cost for the whole "
+                         "statement falls.")
+    saved, hours = _saved(f, fraction)
+    why = _not_counted(f, underestimated=after_filter or (corrected is None and _underestimated(f, parts)))
     notes[:0] = _evidence(f, planner, why)
     if low:
         notes.append("Low confidence: " + _and(low) + ".")
@@ -425,6 +478,17 @@ def project_index(f: Finding) -> Projection | None:
                       confidence=CONFIDENCE_LOW if low else CONFIDENCE_NORMAL, blocks_per_call_before=today,
                       blocks_per_call_after=after, blocks_per_row=per_row, rows_estimate_after=rows,
                       reason=" ".join(notes), counted=why is None, not_counted_reason=why)
+
+
+def _staging_too_small(t) -> bool:
+    return t.trial_rows is not None and bool(t.production_rows) and t.production_rows > 0 \
+        and not representative(t.trial_rows, t.production_rows)
+
+
+def _key_statistics(scan, table: TableInfo | None, stat_of) -> bool:
+    """Production statistics cover the table and every `=` key column of the candidate's scan."""
+    return (table is not None and table.reltuples > 0 and scan is not None
+            and bool(scan.equality or scan.range_column) and all(stat_of(c) is not None for c in scan.equality))
 
 
 def _corrected_rows(f: Finding, parts, scan, table: TableInfo | None, stat_of, pred_sel: float) -> float | None:
@@ -456,8 +520,17 @@ def _planner_silent(f: Finding) -> bool:
     return h is None or h.status != HYPO_WOULD_USE
 
 
+def _staging_timed_out(f: Finding) -> bool:
+    """The statement ran past the time limit on staging with the index in its plan."""
+    t = f.trial
+    return t is not None and t.measured_after is not None and t.measured_after.timed_out \
+        and (t.status == TRIAL_UNTESTED or _staging_used(f))
+
+
 def _staging_no_gain(f: Finding) -> bool:
     t = f.trial
+    if _staging_timed_out(f):
+        return True
     if t is None or not _staging_used(f) or not t.measured:
         return False
     before, after = t.measured_before.blocks, t.measured_after.blocks
@@ -532,7 +605,9 @@ def _evidence(f: Finding, planner: bool, why: str | None) -> list[str]:
                     "proven; a direct connection with hypopg lets the production planner decide."]
         return ["Staging's planner did not use it; installing hypopg lets the production planner decide."]
     out = []
-    if why == NOT_COUNTED_STAGING_NO_GAIN:
+    if why == NOT_COUNTED_STAGING_NO_GAIN and _staging_timed_out(f):
+        out.append("With the index, the statement ran past the time limit on staging.")
+    elif why == NOT_COUNTED_STAGING_NO_GAIN:
         pair = fmt.change(t.measured_before.blocks, t.measured_after.blocks, "block per call", "blocks per call")
         out.append(f"Staging measured no gain ({pair}).")
     if not planner:

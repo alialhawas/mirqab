@@ -10,8 +10,12 @@ from decimal import Decimal
 import pytest
 from typer.testing import CliRunner
 
-from mirqab import cli
+from mirqab import cli, collect
+from mirqab.analyze.indexes import duplicate_indexes
+from mirqab.analyze.params import base_type
+from mirqab.analyze.statements import TableIndex, diagnose
 from mirqab.config import Config, ReviewSettings, save_config
+from mirqab.models import PeriodStatement
 from mirqab.pipeline import build_review
 from mirqab.readonly import assess, reader_role_sql
 from mirqab.report_markdown import render_markdown
@@ -75,6 +79,24 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def run_container(name: str, inner_ports: list[int], *args: str, image: str = IMAGE) -> list[int]:
+    """`docker run` with each inner port published on a free host port; returns the host ports. Another process can
+    take a port before Docker binds it, so that failure is tried again with other ports."""
+    for attempt in range(1, 6):
+        ports = [free_port() for _ in inner_ports]
+        publish = [arg for port, inner in zip(ports, inner_ports, strict=True)
+                   for arg in ("-p", f"127.0.0.1:{port}:{inner}")]
+        try:
+            subprocess.run(["docker", "run", "-d", "--name", name, "-e", "POSTGRES_PASSWORD=pw", *publish,
+                            image, *args], check=True, capture_output=True, timeout=300)
+            return ports
+        except subprocess.CalledProcessError as exc:
+            taken = any(text in exc.stderr for text in (b"address already in use", b"port is already allocated"))
+            if attempt == 5 or exc.returncode != 125 or not taken:
+                raise
+            subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True, timeout=60)
+
+
 @dataclass
 class Server:
     port: int
@@ -94,14 +116,9 @@ def postgres():
     import psycopg
 
     name = f"mirqab-it-{uuid.uuid4().hex[:8]}"
-    port = free_port()
     try:
-        subprocess.run(
-            ["docker", "run", "-d", "--rm", "--name", name, "-e", "POSTGRES_PASSWORD=pw",
-             "-p", f"127.0.0.1:{port}:5432", IMAGE,
-             "-c", "shared_preload_libraries=pg_stat_statements", "-c", "track_io_timing=on"],
-            check=True, capture_output=True, timeout=300,
-        )
+        [port] = run_container(name, [5432], "-c", "shared_preload_libraries=pg_stat_statements",
+                               "-c", "track_io_timing=on")
         admin = f"postgresql://postgres:pw@127.0.0.1:{port}/postgres"
         deadline = time.time() + 90
         while True:
@@ -125,6 +142,22 @@ def postgres():
         yield Server(port)
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True, timeout=60)
+
+
+def test_a_container_starts_on_other_ports_when_one_is_taken(monkeypatch):
+    if not docker_available():
+        pytest.skip("Docker is not available")
+    name = f"mirqab-ports-{uuid.uuid4().hex[:8]}"
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        ports = [taken.getsockname()[1], free_port()]
+        picked = iter(ports)
+        monkeypatch.setitem(globals(), "free_port", lambda: next(picked))
+        try:
+            assert run_container(name, [5432]) == ports[1:]
+        finally:
+            subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True, timeout=60)
 
 
 def test_pipeline_against_real_postgres(postgres, tmp_path):
@@ -396,3 +429,96 @@ def test_backslash_escapes_in_ordinary_strings_are_turned_off_or_refused(login, 
         report = assess(source)
     assert not report.ok and report.role_ok
     assert "standard_conforming_strings" in report.problems[0]
+
+
+def test_index_order_and_collation_are_collected_and_keep_indexes_apart(postgres):
+    import psycopg
+
+    dsn = postgres.dsn("postgres", "pw", "index_order")
+    with psycopg.connect(postgres.dsn("postgres", "pw"), autocommit=True) as conn:
+        conn.execute("CREATE DATABASE index_order")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for statement in ("CREATE TABLE t (tenant_id bigint, created_at timestamptz, id bigint, name text, note text)",
+                          "CREATE INDEX plain ON t (tenant_id, created_at, id, note)",
+                          "CREATE INDEX newest ON t (tenant_id, created_at DESC, id)",
+                          "CREATE INDEX nulls_first ON t (tenant_id, created_at NULLS FIRST)",
+                          "CREATE INDEX prefix ON t (tenant_id, created_at) INCLUDE (name)",
+                          "CREATE INDEX covered ON t (tenant_id)",
+                          'CREATE INDEX name_c ON t (name COLLATE "C", id)',
+                          "CREATE INDEX name_default ON t (name)"):
+            conn.execute(statement)
+    with PostgresSource(dsn) as source:
+        found = {ix.name: ix for ix in collect.indexes(source, collect.server_info(source))}
+    default, c = "pg_catalog.default", "pg_catalog.C"
+    assert {name: (ix.sort_options, ix.collations) for name, ix in found.items()} == {
+        "plain": ([0, 0, 0, 0], ["", "", "", default]),
+        "newest": ([0, 3, 0], ["", "", ""]),
+        "nulls_first": ([0, 2], ["", ""]),
+        "prefix": ([0, 0], ["", ""]),
+        "covered": ([0], [""]),
+        "name_c": ([0, 0], [c, ""]),
+        "name_default": ([0], [default]),
+    }
+    assert [d.redundant.name for d in duplicate_indexes(list(found.values()))] == ["covered"]
+
+
+def test_domain_columns_carry_their_base_type_and_keep_their_candidate(postgres):
+    import psycopg
+
+    dsn = postgres.dsn("postgres", "pw", "domains")
+    with psycopg.connect(postgres.dsn("postgres", "pw"), autocommit=True) as conn:
+        conn.execute("CREATE DATABASE domains")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for statement in ("CREATE TYPE mood AS ENUM ('good', 'bad')", "CREATE DOMAIN email AS text CHECK (VALUE <> '')",
+                          "CREATE DOMAIN short AS varchar(20)", "CREATE DOMAIN shorter AS short",
+                          "CREATE DOMAIN feeling AS mood", "CREATE DOMAIN tags AS text[]",
+                          "CREATE DOMAIN currency AS char(3)",
+                          "CREATE TABLE people (id bigint, email email, code shorter, mood mood, feeling feeling, "
+                          "tags tags, currency currency)",
+                          "INSERT INTO people SELECT i, 'u' || i, 'c' || i % 50, 'good', 'bad', '{}', 'SAR' "
+                          "FROM generate_series(1, 20000) AS i",
+                          "ANALYZE people"):
+            conn.execute(statement)
+    with PostgresSource(dsn) as source, CappedSource(dsn) as capped:
+        types = collect.columns(source, ["people"])
+        assert collect.columns(capped, ["people"]) == types
+        info = collect.server_info(source)
+        found = {}
+        for column in ("email", "code", "currency", "tags", "feeling::mood", "mood::text", "feeling::text"):
+            query = f"SELECT * FROM people WHERE {column} = $1"
+            plan = collect.plan_statement(source, info, query, types)
+            stmt = PeriodStatement("app", "1", 1000, 90_000.0, 1000, 200_000, 0, 0.0, query, 1.0)
+            found[column] = diagnose(stmt, "SELECT", plan, TableIndex(collect.tables(source)),
+                                     ReviewSettings(big_table_rows=10_000), {}, types).candidate_index
+    assert {c: (t, base_type(t)) for (_, c), t in types.items()} == {
+        "id": ("bigint", "bigint"), "email": ("email", "text"), "code": ("shorter", "character varying(20)"),
+        "mood": ("mood", "mood"), "feeling": ("feeling", "mood"), "tags": ("tags", "text[]"),
+        "currency": ("currency", "character(3)")}
+    assert {c: sql and sql.split(" ON ")[1] for c, sql in found.items()} == {
+        "email": "people (email);", "code": "people (code);", "currency": "people (currency);",
+        "tags": "people (tags);", "feeling::mood": "people (feeling);", "mood::text": None, "feeling::text": None}
+
+
+class CappedSource(PostgresSource):
+    """Pages its results, as Metabase does."""
+
+    max_rows = 2
+
+
+def test_a_temporary_table_does_not_stand_beside_the_real_one(postgres):
+    import psycopg
+
+    dsn = postgres.dsn("postgres", "pw", "temporary")
+    with psycopg.connect(postgres.dsn("postgres", "pw"), autocommit=True) as conn:
+        conn.execute("CREATE DATABASE temporary")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for statement in ("CREATE SCHEMA sales", "CREATE TABLE sales.orders (id bigint, ref bigint)",
+                          "INSERT INTO sales.orders SELECT i, i % 9 FROM generate_series(1, 100) AS i",
+                          "ANALYZE sales.orders", "CREATE TEMP TABLE orders (id text, ref text)",
+                          "INSERT INTO orders SELECT i, i % 9 FROM generate_series(1, 100) AS i", "ANALYZE orders"):
+            conn.execute(statement)
+        with PostgresSource(dsn) as source:
+            assert [(t.schema, t.name) for t in collect.tables(source)] == [("sales", "orders")]
+            assert collect.columns(source, ["orders"]) == {("orders", "id"): "bigint", ("orders", "ref"): "bigint"}
+            stats = collect.column_stats(source, {"orders": {"ref"}})
+    assert [s.schema for s in stats.values()] == ["sales"]

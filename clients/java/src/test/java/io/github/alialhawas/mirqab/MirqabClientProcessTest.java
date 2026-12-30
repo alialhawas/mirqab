@@ -35,10 +35,17 @@ class MirqabClientProcessTest {
             "if [ -n \"$FAKE_STDERR_BYTES\" ]; then head -c \"$FAKE_STDERR_BYTES\" /dev/zero | tr '\\0' x >&2; fi",
             "i=1",
             "while [ \"$i\" -le \"${FAKE_STDERR_LINES:-0}\" ]; do echo \"progress line $i\" >&2; i=$((i + 1)); done",
+            "case \"$FAKE_ON_TERM\" in",
+            "  clean) trap 'sleep 1; echo \"dropped the trial index\" >&2; : > \"$dir/cleaned\"; exit 143' TERM ;;",
+            "  ignore) trap '' TERM ;;",
+            "esac",
             "if [ -n \"$FAKE_SLEEP\" ]; then sleep \"$FAKE_SLEEP\" & echo $! > \"$dir/child\"; wait $!; fi",
             "if [ -n \"$FAKE_STDOUT\" ]; then cat \"$FAKE_STDOUT\"; fi",
             "exit \"${FAKE_EXIT:-0}\"",
             "");
+
+    /** Long enough for a loaded machine to start the fake engine. */
+    private static final Duration STARTED_BY = Duration.ofSeconds(3);
 
     @TempDir
     Path dir;
@@ -244,12 +251,56 @@ class MirqabClientProcessTest {
 
         EngineTimeoutException e = assertThrows(EngineTimeoutException.class, () -> client.run(printing("review.json")
                 .environment("FAKE_SLEEP", "60")
-                .timeout(Duration.ofSeconds(1))
+                .timeout(STARTED_BY)
                 .build()));
 
         Duration elapsed = Duration.ofNanos(System.nanoTime() - started);
-        assertEquals(Duration.ofSeconds(1), e.timeout());
-        assertTrue(elapsed.compareTo(Duration.ofSeconds(10)) < 0, "took " + elapsed);
+        assertEquals(STARTED_BY, e.timeout());
+        assertTrue(elapsed.compareTo(Duration.ofSeconds(20)) < 0, "took " + elapsed);
+        assertChildHasExited();
+    }
+
+    @Test
+    void letsTheEngineCleanUpAtTheTimeout() {
+        assertThrows(EngineTimeoutException.class, () -> client.run(printing("review.json")
+                .environment("FAKE_SLEEP", "60")
+                .environment("FAKE_ON_TERM", "clean")
+                .timeout(STARTED_BY)
+                .build()));
+
+        assertTrue(Files.exists(dir.resolve("cleaned")), "the engine was killed before it cleaned up");
+    }
+
+    @Test
+    void letsAnEngineBehindAWrapperCleanUpAtTheTimeout() {
+        assertThrows(EngineTimeoutException.class, () -> client.run(printing("review.json")
+                .command("/bin/sh", "-c", "\"$0\" \"$@\"; exit $?", engine.toString())
+                .environment("FAKE_SLEEP", "60")
+                .environment("FAKE_ON_TERM", "clean")
+                .timeout(STARTED_BY)
+                .build()));
+
+        assertTrue(Files.exists(dir.resolve("cleaned")), "the engine was killed before it cleaned up");
+    }
+
+    @Test
+    void killsAnEngineThatIgnoresSigtermAfterTheGracePeriod() throws Exception {
+        long started = System.nanoTime();
+
+        assertThrows(EngineTimeoutException.class, () -> client.run(printing("review.json")
+                .environment("FAKE_SLEEP", "60")
+                .environment("FAKE_ON_TERM", "ignore")
+                .timeout(STARTED_BY)
+                .stopGracePeriod(Duration.ofSeconds(1))
+                .build()));
+
+        Duration elapsed = Duration.ofNanos(System.nanoTime() - started);
+        assertTrue(elapsed.compareTo(STARTED_BY.plusSeconds(1)) >= 0, "took " + elapsed);
+        assertTrue(elapsed.compareTo(Duration.ofSeconds(20)) < 0, "took " + elapsed);
+        assertChildHasExited();
+    }
+
+    private void assertChildHasExited() throws IOException {
         long child = Long.parseLong(Files.readString(dir.resolve("child")).strip());
         assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
             while (ProcessHandle.of(child).map(ProcessHandle::isAlive).orElse(false)) {

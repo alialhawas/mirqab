@@ -37,12 +37,14 @@ git push origin v<version>
 
 The release tag must match the version in `pyproject.toml` and point to a commit on `dev`.
 The verification job scans for secrets, checks the lockfile, runs lint and tests, then builds and scans
-the distributions. Only the separate publishing job can request the PyPI identity token.
+the distributions. Three more jobs run the integration tests in Docker (`integration`), the unit tests with the
+lowest supported dependency versions (`lowest`), and the .NET and Java client tests (`clients`). Nothing is
+published unless all four pass. Only the separate publishing job can request the PyPI identity token.
 It downloads the verified distributions without checking out or running the project.
 
 Review `PYPI.md` as the public package description. The repository README and trailer are separate.
 Inspect both archives before tagging. With GitHub branch protection available, require the
-`verify` check on `dev`, disallow force pushes and deletions, and enable secret scanning and push protection.
+`verify`, `integration`, `lowest` and `clients` checks on `dev`, disallow force pushes and deletions, and enable secret scanning and push protection.
 
 ### Uploading from a terminal instead
 

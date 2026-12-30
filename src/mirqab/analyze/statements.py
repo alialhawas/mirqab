@@ -7,7 +7,7 @@ from sqlglot import exp
 
 from mirqab import fmt
 from mirqab.analyze import plans as P
-from mirqab.analyze.params import ColumnTypes, columns_of_table
+from mirqab.analyze.params import ColumnTypes, base_type, columns_of_table
 from mirqab.analyze.sqltext import (
     PLANNABLE_KINDS,
     WRITE_KINDS,
@@ -192,17 +192,46 @@ class TableIndex:
             self.by_name[f"{t.schema}.{t.name}"].append(t)
 
     def by_name_first(self) -> dict[str, TableInfo]:
-        """Each name and schema.name with the table `get` resolves it to."""
-        return {name: found for name in self.by_name if (found := self.get(name)) is not None}
+        """Each name and schema.name with its table; a name that several schemas have is left out."""
+        return {name: found[0] for name, found in self.by_name.items() if len(found) == 1}
+
+    def qualified(self, name: str) -> TableInfo | None:
+        """The table whose `TableInfo.qualified` is `name`: a bare name is in public."""
+        return next((t for t in self.by_name.get(name, []) if t.qualified == name), None)
+
+    def matching(self, name: str | None) -> list[TableInfo]:
+        """The tables with this name: several when it names no schema and exists in more than one."""
+        if not name:
+            return []
+        for key in (name, name.lower()):
+            if key in self.by_name:
+                return self.by_name[key]
+        found = self.by_name.get(bare_name(name)) or self.by_name.get(bare_name(name).lower()) or []
+        return found if len(found) == 1 else []
 
     def get(self, name: str | None) -> TableInfo | None:
-        if not name:
-            return None
-        found = self.by_name.get(name) or self.by_name.get(bare_name(name)) \
-            or self.by_name.get(name.lower()) or self.by_name.get(bare_name(name).lower())
-        if not found:
-            return None
-        return next((t for t in found if t.schema == "public"), None) or max(found, key=lambda t: t.reltuples)
+        return _only(_default(self.matching(name)))
+
+    def scanned(self, relation: str | None, query: str) -> list[TableInfo]:
+        """The tables a plan's bare relation name can mean in `query`: the schema the statement writes decides, then
+        public, PostgreSQL's default search path."""
+        found = self.matching(relation)
+        if len(found) < 2:
+            return found
+        written = {t for t in analyze_sql(query).tables if bare_name(t) == relation} or {relation}
+        meant: list[TableInfo] = []
+        for name in written:
+            named = [t for t in found if f"{t.schema}.{t.name}" == name]
+            meant += _default(found) if name == relation else named or found
+        return [t for t in found if t in meant]
+
+
+def _default(found: list[TableInfo]) -> list[TableInfo]:
+    """What a name without a schema means among the tables that have it: the one in public, if there is one."""
+    return [t for t in found if t.schema == "public"] or found
+
+
+IndexesByName = dict[tuple[str, str], IndexInfo]
 
 
 @dataclass
@@ -227,10 +256,12 @@ class PlannerStats:
     columns: dict[tuple[str, str], ColumnStat] = field(default_factory=dict)
     extended: list[ExtendedStat] | None = None
 
-    def column(self, table: str, column: str) -> ColumnStat | None:
-        return self.columns.get((bare_name(table), column))
+    def column(self, table: TableInfo, column: str) -> ColumnStat | None:
+        stat = self.columns.get((table.name, column))
+        return stat if stat is not None and stat.schema == table.schema else None
 
 
+DISK_BOUND_SHARE = 0.5
 UNSELECTIVE_SHARE = 0.3
 SELECTIVE_SHARE = 0.01
 MAX_INCLUDE = 4
@@ -239,10 +270,12 @@ _WIDE_TYPES = ("text", "json", "jsonb", "bytea", "xml", "citext", "tsvector", "c
 
 
 def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: TableIndex,
-             settings: ReviewSettings, indexes: dict[str, IndexInfo] | None = None,
+             settings: ReviewSettings, indexes: IndexesByName | None = None,
              column_types: ColumnTypes | None = None, stats: PlannerStats | None = None) -> Diagnosis:
+    """`indexes` maps (schema, index name) to the index."""
     big = settings.big_table_rows
-    if kind in WRITE_KINDS and stmt.mean_ms >= 100 and stmt.blocks_per_call < 200:
+    if kind in WRITE_KINDS and stmt.mean_ms >= 100 and stmt.blocks_per_call < 200 \
+            and (stmt.disk_share or 0.0) < DISK_BOUND_SHARE:
         return Diagnosis("lock_wait",
                          f"Each call takes {stmt.mean_ms:,.0f} ms on average but reads only "
                          f"{stmt.blocks_per_call:,.0f} blocks. It spends its time waiting (locks), not reading; "
@@ -268,17 +301,27 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
         for node in root.walk():
             if node.type != "Seq Scan" or not node.data.get("Filter"):
                 continue
-            info = tables.get(node.relation)
-            if info is None or info.reltuples < big:
+            same_name = tables.scanned(node.relation, stmt.query)
+            info = _only(same_name)
+            if not any(t.reltuples >= big for t in same_name):
                 continue
-            cond = P.parse_condition(node.data["Filter"], node.data.get("Alias"), node.relation)
+            matching = f"keeps only rows matching {P.pretty_condition(node.data['Filter'], ph)}."
+            if info is None:
+                return Diagnosis("seq_scan_big_table",
+                                 f"The plan reads all of {node.relation} and {matching} {_ambiguous(same_name)}",
+                                 table=node.relation,
+                                 reason=f"Scans the whole table: {_count(stmt.blocks_per_call, 'block')} per call.")
+            types = _types_of(info, tables, column_types)
+            cond = P.parse_condition(node.data["Filter"], node.data.get("Alias"), node.relation, _by_column(types))
             shape = P.candidate_shape(cond)
-            sql = _candidate_sql(info, shape, stmt.query, kind, column_types)
+            sql = _candidate_sql(info, shape, stmt.query, kind, column_types if types is not None else None)
+            fix = "An index on the filtered columns is the likely fix." if sql or not cond.wrapped_columns else ""
+            wrapped = _wrapped_sentence(cond.wrapped_columns)
             return Diagnosis("seq_scan_big_table",
                              f"The plan reads all of {info.qualified} (~{fmt.rows(info.reltuples)} rows) and "
-                             f"keeps only rows matching {P.pretty_condition(node.data['Filter'], ph)}. An index on "
-                             "the filtered columns is the likely fix.", info.qualified, sql,
-                             candidate_scan=_candidate_scan(node, info, shape) if sql else None, table=node.relation,
+                             + " ".join(filter(None, (matching, fix, wrapped))), info.qualified, sql,
+                             candidate_scan=_candidate_scan(node, info, shape, _by_column(types)) if sql else None,
+                             table=node.relation,
                              reason=_fit(f"Scans all ~{fmt.rows(info.reltuples)} rows of {info.name}: "
                                          f"{_count(stmt.blocks_per_call, 'block')} per call.",
                                          f"Scans the whole table: {_count(stmt.blocks_per_call, 'block')} per call."))
@@ -288,18 +331,22 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                     continue
                 filt = node.data.get("Filter")
                 conds = P.index_conditions(node)
-                info = tables.get(node.relation)
-                if not filt or not conds or info is None or info.reltuples < big:
+                same_name = tables.scanned(node.relation, stmt.query)
+                info = _only(same_name)
+                if not filt or not conds or not any(t.reltuples >= big for t in same_name):
                     continue
                 alias = node.data.get("Alias")
-                idx_cond = P.parse_condition(" AND ".join(conds), alias, node.relation)
-                filt_cond = P.parse_condition(filt, alias, node.relation)
+                types = _types_of(info, tables, column_types)
+                idx_cond = P.parse_condition(" AND ".join(conds), alias, node.relation, _by_column(types))
+                filt_cond = P.parse_condition(filt, alias, node.relation, _by_column(types))
+                used_indexes = _used_indexes(node, info, indexes)
                 if node.type != "Bitmap Heap Scan":
-                    unique = _unique_lookup(node, idx_cond, indexes)
+                    unique = _unique_lookup(idx_cond, used_indexes)
                     if idx_cond.join_columns and (unique or (unique is None
                                                              and float(node.data.get("Plan Rows") or 0) <= 1)):
                         outer = _outer_scan(node)
-                        statistics = _statistics(outer, tables, stats) if outer is not None else None
+                        statistics = _statistics(outer, stmt.query, tables, column_types, stats) \
+                            if outer is not None else None
                         explanation = _join_explanation(node, filt, stmt, ph, tables, column_types, stats)
                         option = explanation.split(" Options: ", 1)[1] if " Options: " in explanation else None
                         if statistics is not None:
@@ -312,35 +359,47 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                                          rewrite=_start_from_filtered(node, option), table=node.relation)
                     if unique:
                         continue
-                shape = P.candidate_shape(idx_cond, filt_cond, extra_terms=_used_predicates(node, indexes))
-                sql = _candidate_sql(info, shape, stmt.query, kind, column_types)
+                shape = P.candidate_shape(idx_cond, filt_cond, extra_terms=_used_predicates(used_indexes))
+                sql = _candidate_sql(info, shape, stmt.query, kind, column_types if types is not None else None) \
+                    if info is not None else None
+                hidden = bool(filt_cond.wrapped_columns) and not (
+                    filt_cond.value_equality_columns or filt_cond.range_columns or filt_cond.constant_columns)
+                if sql and hidden and " INCLUDE (" not in sql and any(
+                        ix is not None and ix.columns[:len(shape.columns)] == shape.columns for ix in used_indexes):
+                    sql = None
                 kind_word = "a partial index" if shape is not None and shape.predicate else "a composite index"
                 used = ", ".join(P.index_names(node)) or "an index"
                 found_by = " AND ".join(P.pretty_condition(c, ph) for c in conds)
-                order = _order_problem(node, idx_cond, filt_cond, indexes) or (
+                order = _order_problem(idx_cond, filt_cond, used_indexes) or (
                     "The other common cause is the index's column order: a column placed after a range column, "
                     "or after a column the query does not constrain, cannot narrow the scan.")
                 explanation = (f"The index {used} finds rows by {found_by}, then the filter "
                                f"{P.pretty_condition(filt, ph)} is checked on each of them. Each call reads "
                                f"{fmt.num(stmt.blocks_per_call)} blocks to return {_rows(stmt.rows_per_call)}. "
-                               f"{kind_word.capitalize()} that already applies the filter helps only if the filter "
-                               f"is what removes the rows; Mirqab does not measure how many it removes. {order}")
+                               + (_wrapped_sentence(filt_cond.wrapped_columns) + " That" if hidden else
+                                  f"{kind_word.capitalize()} that already applies the filter")
+                               + " helps only if the filter is what removes the rows; Mirqab does not measure how "
+                               f"many it removes. {order}")
+                if filt_cond.wrapped_columns and not hidden:
+                    explanation += " " + _wrapped_sentence(filt_cond.wrapped_columns)
+                if info is None:
+                    explanation += " " + _ambiguous(same_name)
                 if sql is not None and " INCLUDE (" in sql:
                     included = _and(_include_of(sql))
                     explanation += (f" The candidate includes {included} so the statement can be answered from the "
                                     "index alone (an index-only scan), without reading the table rows.")
-                statistics = _statistics(node, tables, stats)
+                statistics = _statistics(node, stmt.query, tables, column_types, stats)
                 if statistics is not None:
                     explanation += " " + _statistics_sentence(statistics)
-                return Diagnosis("index_then_filter", explanation, info.qualified, sql,
+                return Diagnosis("index_then_filter", explanation, info.qualified if info is not None else None, sql,
                                  reason=f"Index scan reads {_count(stmt.blocks_per_call, 'block')} per call to "
                                         f"return {_rows(stmt.rows_per_call)}.", statistics=statistics,
-                                 candidate_scan=_candidate_scan(node, info, shape) if sql else None,
+                                 candidate_scan=_candidate_scan(node, info, shape, _by_column(types)) if sql else None,
                                  table=node.relation)
         for _limit, sort in P.limit_sorts(root):
             scans = [n for n in sort.walk() if n.type in P.SCAN_TYPES and n.relation]
-            big_scan = any((t := tables.get(n.relation)) is not None and t.reltuples >= big for n in scans)
-            if big_scan or float(sort.data.get("Plan Rows") or 0) >= 10_000:
+            big_scans = [n for n in scans if any(t.reltuples >= big for t in tables.scanned(n.relation, stmt.query))]
+            if big_scans or float(sort.data.get("Plan Rows") or 0) >= 10_000:
                 keys = ", ".join(sort.data.get("Sort Key") or [])
                 return Diagnosis("sort_before_limit",
                                  f"It sorts all matching rows by {keys or 'the ORDER BY columns'} and then "
@@ -348,8 +407,7 @@ def diagnose(stmt: PeriodStatement, kind: str, plan: PlanResult | None, tables: 
                                  reason=f"Sorts all matches before the limit: "
                                         f"{_count(stmt.blocks_per_call, 'block')} per call for "
                                         f"{_rows(stmt.rows_per_call)}.",
-                                 table=next((n.relation for n in scans if (t := tables.get(n.relation)) is not None
-                                             and t.reltuples >= big), scans[0].relation if scans else None))
+                                 table=next((n.relation for n in big_scans + scans), None))
     if frequent(stmt):
         return Diagnosis("high_frequency",
                          f"Each call is cheap ({stmt.mean_ms:,.1f} ms) but it runs "
@@ -376,6 +434,31 @@ SORT_OPTION = ("An index that matches the WHERE columns followed by the ORDER BY
 FEWER_CALLS_OPTION = "Reduce the number of calls: cache the result, poll less often, or batch."
 
 
+def _ambiguous(same_name: list[TableInfo]) -> str:
+    schemas = ", ".join(sorted(t.schema for t in same_name))
+    return (f"The name {same_name[0].name} exists in several schemas ({schemas}) and the statement does not say which "
+            "one it reads, so Mirqab names no index.")
+
+
+def _wrapped_sentence(columns: list[str]) -> str:
+    if not columns:
+        return ""
+    return (f"The filter applies a cast or a function to {_and(columns)}, which a plain index on the column cannot "
+            "serve; it needs an expression index or a rewritten predicate.")
+
+
+def _types_of(table: TableInfo | None, tables: TableIndex, column_types: ColumnTypes | None) -> ColumnTypes | None:
+    """The types of `table`'s own columns. `column_types` holds one table per name, the one in public first, so the
+    types of another schema's table of the same name are not known."""
+    if table is None or not column_types or (table.schema != "public" and len(tables.matching(table.name)) > 1):
+        return None
+    return {(name, c): t for (name, c), t in column_types.items() if bare_name(name) == table.name}
+
+
+def _by_column(types: ColumnTypes | None) -> dict[str, str]:
+    return {c: t for (_, c), t in (types or {}).items()}
+
+
 def _start_from_filtered(node: P.PlanNode, option: str | None) -> RewriteCandidate | None:
     """The rewrite the join_then_filter option names, when it names one (not when it suggests copying a column)."""
     if not option or "rewrite the query" not in option:
@@ -389,15 +472,26 @@ def _capital(text: str) -> str:
     return text[:1].upper() + text[1:]
 
 
-def _candidate_scan(node: P.PlanNode, table: TableInfo, shape: P.CandidateShape) -> CandidateScan:
+def _candidate_scan(node: P.PlanNode, table: TableInfo, shape: P.CandidateShape,
+                    types: dict[str, str]) -> CandidateScan:
+    """The scan the candidate would serve. A LIMIT bounds the rows read only when no filter is left on the scan."""
     equality = [c for c in shape.columns if c != shape.range_column and c not in shape.predicate_columns]
+    conditions = P.index_conditions(node) + ([node.data["Filter"]] if node.data.get("Filter") else [])
+    unfiltered = P.serves_all(shape, conditions, node.data.get("Alias"), node.relation, types)
     return CandidateScan(table.name, equality, shape.range_column, shape.range_two_sided, P.estimated_loops(node),
-                         P.limit_cap(node))
+                         P.limit_cap(node) if unfiltered else None)
 
 
-def _unique_lookup(node: P.PlanNode, cond: P.Condition, indexes: dict[str, IndexInfo] | None) -> bool | None:
+def _used_indexes(node: P.PlanNode, table: TableInfo | None,
+                  indexes: IndexesByName | None) -> list[IndexInfo | None]:
+    """The indexes of the scan, its own first (an index is in its table's schema); None for one that is not known."""
+    known = (indexes or {}) if table is not None else {}
+    return [known.get((table.schema if table is not None else "", name)) for name in P.index_names(node)]
+
+
+def _unique_lookup(cond: P.Condition, used: list[IndexInfo | None]) -> bool | None:
     """Whether the index returns at most one row per lookup; None when the index is not known."""
-    ix = (indexes or {}).get(node.data.get("Index Name") or "")
+    ix = used[0] if used else None
     if ix is None:
         return None
     return ((ix.is_unique or ix.is_primary) and not ix.has_expressions and bool(ix.columns)
@@ -438,18 +532,20 @@ def _join_explanation(node: P.PlanNode, filt: str, stmt: PeriodStatement, ph: bo
             "one table and filtered on the other.")
     generic = (f" Options: keep a copy of the filtered column on {copy_on} so one index covers both, or rewrite "
                f"the query to start from {inner} when the filter is selective.")
-    inner_info = tables.get(inner)
-    filt_cond = P.parse_condition(filt, node.data.get("Alias"), inner)
+    inner_info = _only(tables.scanned(inner, stmt.query))
+    types = _by_column(_types_of(inner_info, tables, column_types))
+    filt_cond = P.parse_condition(filt, node.data.get("Alias"), inner, types)
     broad = _unselective(filt_cond, inner_info, stats) if inner_info is not None and stats is not None else []
     if not broad:
         return text + generic
     text += " " + " ".join(broad)
-    copied = _selective_outer_column(outer, inner, tables, column_types, stats) if outer is not None else None
+    copied = _selective_outer_column(outer, inner, stmt.query, tables, column_types, stats) \
+        if outer is not None else None
     if copied is None:
         return text + (f" Options: keep a copy on {inner} of the column of {copy_on} that selects the rows, so one "
                        "index covers both.")
-    idx_cond = P.parse_condition(" AND ".join(P.index_conditions(node)), node.data.get("Alias"), inner)
-    outer_eq = equality_columns(outer)
+    idx_cond = P.parse_condition(" AND ".join(P.index_conditions(node)), node.data.get("Alias"), inner, types)
+    outer_eq = _equality_columns(outer, stmt.query, tables, column_types)
     own = [c for c in filt_cond.equality_columns if c not in idx_cond.join_columns]
     columns = [c for c in own if c in outer_eq] + [copied] + [c for c in own if c not in outer_eq]
     columns += [c for c in _order_by(stmt.query, inner, node.data.get("Alias"), column_types)
@@ -461,7 +557,7 @@ def _join_explanation(node: P.PlanNode, filt: str, stmt: PeriodStatement, ph: bo
 def _unselective(cond: P.Condition, table: TableInfo, stats: PlannerStats) -> list[str]:
     out = []
     for column in cond.equality_columns:
-        if column in cond.join_columns or (stat := stats.column(table.name, column)) is None:
+        if column in cond.join_columns or (stat := stats.column(table, column)) is None:
             continue
         distinct = stat.distinct(table.reltuples)
         if stat.top_freq is not None and stat.top_freq >= UNSELECTIVE_SHARE:
@@ -473,12 +569,21 @@ def _unselective(cond: P.Condition, table: TableInfo, stats: PlannerStats) -> li
     return out
 
 
-def equality_columns(scan: P.PlanNode) -> list[str]:
+def _only(found: list[TableInfo]) -> TableInfo | None:
+    return found[0] if len(found) == 1 else None
+
+
+def _equality_columns(scan: P.PlanNode, query: str, tables: TableIndex, column_types: ColumnTypes | None) -> list[str]:
+    table = _only(tables.scanned(scan.relation, query))
+    return equality_columns(scan, _by_column(_types_of(table, tables, column_types)))
+
+
+def equality_columns(scan: P.PlanNode, types: dict[str, str] | None = None) -> list[str]:
     """The scan's own columns compared with `=` to a value, in its index condition and filter (not join columns)."""
     alias, relation = scan.data.get("Alias"), scan.relation
-    conds = [P.parse_condition(c, alias, relation) for c in P.index_conditions(scan)]
+    conds = [P.parse_condition(c, alias, relation, types) for c in P.index_conditions(scan)]
     if scan.data.get("Filter"):
-        conds.append(P.parse_condition(scan.data["Filter"], alias, relation))
+        conds.append(P.parse_condition(scan.data["Filter"], alias, relation, types))
     out: list[str] = []
     for cond in conds:
         for name in cond.equality_columns:
@@ -487,15 +592,15 @@ def equality_columns(scan: P.PlanNode) -> list[str]:
     return out
 
 
-def _selective_outer_column(outer: P.PlanNode, inner: str, tables: TableIndex, column_types: ColumnTypes | None,
-                            stats: PlannerStats) -> str | None:
-    info = tables.get(outer.relation)
+def _selective_outer_column(outer: P.PlanNode, inner: str, query: str, tables: TableIndex,
+                            column_types: ColumnTypes | None, stats: PlannerStats) -> str | None:
+    info = _only(tables.scanned(outer.relation, query))
     if info is None:
         return None
     inner_columns = {c for (t, c) in (column_types or {}) if bare_name(t) == bare_name(inner)}
     best, best_distinct = None, 0.0
-    for column in equality_columns(outer):
-        if column in inner_columns or (stat := stats.column(info.name, column)) is None:
+    for column in _equality_columns(outer, query, tables, column_types):
+        if column in inner_columns or (stat := stats.column(info, column)) is None:
             continue
         distinct = stat.distinct(info.reltuples)
         if distinct and 1 / distinct < SELECTIVE_SHARE and distinct > best_distinct \
@@ -532,21 +637,14 @@ def _order_by(query: str, table: str, alias: str | None, column_types: ColumnTyp
     return out
 
 
-def _used_predicates(node: P.PlanNode, indexes: dict[str, IndexInfo] | None) -> tuple[str, ...]:
-    found = []
-    for name in P.index_names(node):
-        ix = (indexes or {}).get(name)
-        if ix is not None and ix.predicate:
-            found.append(ix.predicate)
-    return tuple(found)
+def _used_predicates(used: list[IndexInfo | None]) -> tuple[str, ...]:
+    return tuple(ix.predicate for ix in used if ix is not None and ix.predicate)
 
 
-def _order_problem(node: P.PlanNode, idx_cond: P.Condition, filt_cond: P.Condition,
-                   indexes: dict[str, IndexInfo] | None) -> str:
+def _order_problem(idx_cond: P.Condition, filt_cond: P.Condition, used: list[IndexInfo | None]) -> str:
     """The used index's column order, when a column the statement does not constrain with `=` comes before the range
     column, so the range cannot narrow the scan."""
-    names = P.index_names(node)
-    ix = (indexes or {}).get(names[0]) if names else None
+    ix = used[0] if used else None
     if ix is None or ix.has_expressions:
         return ""
     ranged = next((c for c in idx_cond.range_columns if c in ix.columns), None)
@@ -595,7 +693,7 @@ def _include_columns(query: str, kind: str, table: TableInfo, shape: P.Candidate
         return []
     types = {c: t for (name, c), t in column_types.items() if bare_name(name) == table.name}
     rest = [c for c in used if c not in shape.columns and c not in shape.predicate_columns]
-    if not rest or len(rest) > MAX_INCLUDE or any(c not in types or _wide(types[c]) for c in rest):
+    if not rest or len(rest) > MAX_INCLUDE or any(c not in types or _wide(base_type(types[c])) for c in rest):
         return []
     return rest
 
@@ -613,13 +711,14 @@ def _include_of(sql: str) -> list[str]:
     return [c.strip().strip('"') for c in m.group(1).split(",")] if m else []
 
 
-def _statistics(scan: P.PlanNode, tables: TableIndex, stats: PlannerStats | None) -> StatisticsCandidate | None:
+def _statistics(scan: P.PlanNode, query: str, tables: TableIndex, column_types: ColumnTypes | None,
+                stats: PlannerStats | None) -> StatisticsCandidate | None:
     """CREATE STATISTICS (dependencies) for the driving scan's `=` columns, when there are two or more and no
     extended statistics with dependencies or ndistinct already cover them."""
     if stats is None or stats.extended is None or not scan.relation:
         return None
-    info = tables.get(scan.relation)
-    columns = equality_columns(scan)[:8]
+    info = _only(tables.scanned(scan.relation, query))
+    columns = _equality_columns(scan, query, tables, column_types)[:8]
     if info is None or len(columns) < 2:
         return None
     for ext in stats.extended:
@@ -665,7 +764,7 @@ def _fit(text: str, short: str) -> str:
 def secondary_flags(stmt: PeriodStatement, code: str, track_io_timing: bool) -> list[str]:
     flags = []
     share = stmt.disk_share
-    if share is not None and share >= 0.5:
+    if share is not None and share >= DISK_BOUND_SHARE:
         flags.append(f"disk-bound: {share:.0%} of its time is reading from disk")
     if code != "high_frequency" and frequent(stmt):
         flags.append(f"called very often ({stmt.calls_per_day:,.0f} calls/day)")

@@ -194,15 +194,16 @@ def table_row(relid, name, reltuples, total_mb=100, schema="public", **kw):
 
 
 def index_row(index_id, table_id, table, name, columns, *, mb=1.0, scans=100, unique=False, primary=False,
-              valid=True, constraint=False, predicate=None, opclasses=None, last_scan=None, expressions=False):
+              valid=True, constraint=False, predicate=None, opclasses=None, last_scan=None, expressions=False,
+              schema="public", **kw):
     cols = ", ".join(f'"{c}"' for c in columns)
     return {
-        "index_id": index_id, "table_id": table_id, "schema": "public", "table_name": table, "name": name,
-        "definition": f'CREATE {"UNIQUE " if unique else ""}INDEX "{name}" ON public."{table}" USING btree ({cols})',
+        "index_id": index_id, "table_id": table_id, "schema": schema, "table_name": table, "name": name,
+        "definition": f'CREATE {"UNIQUE " if unique else ""}INDEX "{name}" ON {schema}."{table}" USING btree ({cols})',
         "bytes": int(mb * 2**20), "idx_scan": scans, "last_idx_scan": last_scan, "is_unique": unique,
         "is_primary": primary, "is_valid": valid, "backs_constraint": constraint, "method": "btree",
         "predicate": predicate, "columns": json.dumps(columns),
-        "opclasses": json.dumps(opclasses or ["text_ops"] * len(columns)), "has_expressions": expressions,
+        "opclasses": json.dumps(opclasses or ["text_ops"] * len(columns)), "has_expressions": expressions, **kw,
     }
 
 

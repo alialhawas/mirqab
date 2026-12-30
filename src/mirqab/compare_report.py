@@ -149,8 +149,8 @@ def render_comparison(c: Comparison) -> str:
               f"| Production blocks (one run) | {_blocks(run.before)} | {_blocks(run.after)} |",
               f"| Production time (one run) | {_time(run.before)} | {_time(run.after)} |", ""]
     if staging.measured:
-        lines.append(f"Staging: median of {staging.runs} runs after one warm-up on {staging.database}, with "
-                     f"{staging.sample_values}.")
+        lines.append(f"Staging: median of {fmt.plural(staging.runs, 'run')} after one warm-up on {staging.database}, "
+                     f"with {staging.sample_values}.")
     else:
         lines.append(f"Staging: not measured, {staging.reason or 'no measurement'}.")
     if plans.method:

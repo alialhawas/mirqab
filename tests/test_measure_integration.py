@@ -7,7 +7,7 @@ from pathlib import Path
 
 import jsonschema
 import pytest
-from test_integration import Server, docker_available, free_port
+from test_integration import Server, docker_available, run_container
 
 from mirqab import export
 from mirqab.config import Config, ReviewSettings
@@ -22,7 +22,6 @@ from mirqab.state import StateStore
 pytestmark = pytest.mark.integration
 
 ROOT = Path(__file__).resolve().parent.parent
-IMAGE = "postgres:17-alpine"
 PROBE = ("SELECT count(*) FROM channels c JOIN accounts a ON a.id = c.account_id "
          "WHERE c.workspace_id = %s AND a.status = %s")
 REPORT = "SELECT tenant_id, sum(amount) FROM ledger WHERE created_at > %s GROUP BY tenant_id"
@@ -75,12 +74,9 @@ def server():
     import psycopg
 
     name = f"mirqab-it-measure-{uuid.uuid4().hex[:8]}"
-    port = free_port()
     try:
-        subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "-e", "POSTGRES_PASSWORD=pw",
-                        "-p", f"127.0.0.1:{port}:5432", IMAGE,
-                        "-c", "shared_preload_libraries=pg_stat_statements", "-c", "track_io_timing=on"],
-                       check=True, capture_output=True, timeout=300)
+        [port] = run_container(name, [5432], "-c", "shared_preload_libraries=pg_stat_statements",
+                               "-c", "track_io_timing=on")
         admin = f"postgresql://postgres:pw@127.0.0.1:{port}/postgres"
         deadline = time.time() + 90
         while True:

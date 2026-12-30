@@ -48,6 +48,8 @@ from mirqab.sqllex import mask_sql, split_comments
 Progress = Callable[[str], None]
 
 COMPARABLE_KINDS = ("SELECT", "UPDATE", "DELETE")
+SLOWER_FACTOR = 2.0
+SLOWER_MIN_MS = 10.0
 _QUERYID = re.compile(r"-?\d{1,20}")
 _PARAM = re.compile(r"(?<![\w$])\$(\d+)(?!\w)")
 _IDENT = r'(?:"(?:[^"]|"")+"|[A-Za-z_][\w$]*)'
@@ -407,7 +409,6 @@ def _staging(c: Comparison, db: T.TrialDatabase, source: Source, before_body: st
         return
     server = db.query(T.SERVER_SQL)[0]
     staging.database = str(server["database"])
-    staging.runs = db.settings.runs
     before_select, after_select = measured_form(before_body, kind), measured_form(after_body, kind)
     if before_select is None or after_select is None:
         which = "original" if before_select is None else "rewritten"
@@ -466,17 +467,18 @@ def _staging(c: Comparison, db: T.TrialDatabase, source: Source, before_body: st
     if len(sets) == 1:
         c.not_tested.append("A second set of sample values: the trial database's statistics give no other values "
                             "for these parameters.")
-    say(f"Measuring both statements on {staging.database}, {db.settings.runs} runs each after one warm-up…")
+    runs = max(1, db.settings.runs)
+    say(f"Measuring both statements on {staging.database}, {fmt.plural(runs, 'run')} each after one warm-up…")
     measured = []
     for text in (before_select, after_select):
         try:
-            measurement, outputs = T.measure_plans(db, apply_values(text, timed.values), db.settings.runs)
+            measurement, outputs = T.measure_plans(db, apply_values(text, timed.values), runs)
         except T.TrialError as exc:
             staging.reason = f"staging measurement failed ({exc.condition or 'error'})"
             return
         measured.append(_side(measurement, outputs))
     staging.before, staging.after = measured
-    staging.measured = True
+    staging.runs, staging.measured = runs, True
 
 
 # --- the reviewed database ----------------------------------------------------------------------------------------
@@ -607,11 +609,39 @@ def run_production(c: Comparison, source: Source, settings: CompareSettings, ena
                           f"{settings.production_timeout_ms:,} ms" if timed_out else
                           f"the {label} statement failed on production with the sample values")
             run.before = measured[0] if measured else None
+            if measured and timed_out:
+                run.after = SideMeasurement(runs=1, timed_out=True)
             return
     run.status, (run.before, run.after) = RUN_MEASURED, measured
 
 
 # --- the verdict -----------------------------------------------------------------------------------------------
+
+
+def _clearly_worse(before: float | None, after: float | None, floor: float) -> bool:
+    return (before is not None and after is not None and after >= SLOWER_FACTOR * before
+            and after - before >= floor)
+
+
+def slower_figures(c: Comparison, settings: CompareSettings) -> list[str]:
+    """The measured figures that got clearly worse, the production run first. Each is at least SLOWER_FACTOR times the
+    original's, and higher by at least TRIAL_CHEAP_LIMIT blocks or SLOWER_MIN_MS ms."""
+    found = []
+    before, after = c.production_run.before, c.production_run.after
+    if before is not None and after is not None:
+        if after.timed_out:
+            if _clearly_worse(before.ms, settings.production_timeout_ms, SLOWER_MIN_MS):
+                found.append(f"the rewritten statement timed out on production after "
+                             f"{settings.production_timeout_ms:,} ms (the original took {fmt.ms(before.ms)})")
+        else:
+            if _clearly_worse(before.blocks, after.blocks, TRIAL_CHEAP_LIMIT):
+                found.append(f"production run blocks per call rise {fmt.num(before.blocks)} → {fmt.num(after.blocks)}")
+            if _clearly_worse(before.ms, after.ms, SLOWER_MIN_MS):
+                found.append(f"production run time per call rises {fmt.ms(before.ms)} → {fmt.ms(after.ms)}")
+    before, after = c.staging.before, c.staging.after
+    if before is not None and after is not None and _clearly_worse(before.ms, after.ms, SLOWER_MIN_MS):
+        found.append(f"staging time per call rises {fmt.ms(before.ms)} → {fmt.ms(after.ms)}")
+    return found
 
 
 def judge(c: Comparison, settings: CompareSettings) -> tuple[str, str]:
@@ -647,14 +677,16 @@ def judge(c: Comparison, settings: CompareSettings) -> tuple[str, str]:
         if cheap:
             blocks += "; both are under 10 blocks, so staging cannot show a difference"
     same = eq.reason[:1].upper() + eq.reason[1:]
-    if fell and not cost_rises:
+    slower = slower_figures(c, settings)
+    if fell and not cost_rises and not slower:
         return COMPARE_IMPROVED, f"Improved: {same}; {blocks}; {cost}."
     why = []
     if not fell:
         why.append(f"blocks per call must fall by at least {fmt.num(settings.min_block_reduction_pct)}%")
     if cost_rises:
         why.append("the production estimated cost rises")
-    return COMPARE_NOT_IMPROVED, f"Not improved: {blocks}; {cost}; {' and '.join(why)}."
+    why += slower
+    return COMPARE_NOT_IMPROVED, f"Not improved: {blocks}; {cost}; {fmt.and_(why)}."
 
 
 # --- the whole comparison ---------------------------------------------------------------------------------------

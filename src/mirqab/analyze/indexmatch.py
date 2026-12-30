@@ -100,6 +100,13 @@ def normalize_predicate(text: str | None) -> str | None:
     return " AND ".join(sorted(_canonical_term(t) for t in _conjunct_terms(tree)))
 
 
+def serves_candidate_order(sort_options: list[int]) -> bool:
+    """Whether an index with a candidate's key columns serves its scans. `sort_options` as in `IndexInfo`. A candidate
+    has `=` columns, whose direction does not matter, then at most one range column, which is read in both directions:
+    each column can be ascending (0) or its exact reverse (3), but not have its nulls at the other end."""
+    return all(option in (0, 3) for option in sort_options)
+
+
 def same_shape(method: str, has_expressions: bool, columns: list[str], predicate: str | None,
                wanted_columns: list[str], wanted_predicate: str | None, include: list[str] | None = None,
                wanted_include: list[str] | None = None) -> bool:

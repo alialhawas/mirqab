@@ -99,6 +99,22 @@ def test_lock_wait_needs_a_write_statement():
     assert run(USERS_PK, s, plan("users_pk.json")).code != "lock_wait"
 
 
+@pytest.mark.parametrize("read_ms_share, code", [
+    (140 / 150, "review_manually"), (0.5, "review_manually"), (0.4, "lock_wait"), (0.0, "lock_wait"),
+], ids=["mostly disk reads", "half disk reads", "mostly not disk", "no I/O timing"])
+def test_a_write_that_reads_from_disk_does_not_wait_on_locks(read_ms_share, code):
+    s = stmt("DELETE FROM sessions WHERE id = $1", 1_000, 150.0, 150)
+    s.read_time = s.total_exec_time * read_ms_share
+    assert run(s.query, s, None).code == code
+
+
+def test_a_disk_bound_write_is_diagnosed_from_its_plan():
+    s = stmt(PRESENCE_UPDATE, 1_000, 150.0, 150)
+    s.read_time = s.total_exec_time * 0.93
+    d = run(PRESENCE_UPDATE, s, plan("presence_update.json"))
+    assert d.code == "index_then_filter" and d.candidate_index is not None
+
+
 def test_repeated_subquery():
     s = stmt(ORDERS_SUBPLANS, 12_000, 40.0, 400)
     d = run(ORDERS_SUBPLANS, s, plan("orders_repeated_subplans.json"))
@@ -212,11 +228,11 @@ def join_tables():
                                   TableInfo(**table_row(8, "Tickets", 1_500_000))])
 
 
-def join_indexes(unique: bool = True) -> dict[str, IndexInfo]:
+def join_indexes(unique: bool = True) -> dict[tuple[str, str], IndexInfo]:
     found = [index_info(1, 7, "TicketEvents", "IX_TicketEvents_Channel_SourceType_Timeline",
                         ["StoreId", "RegionId", "SourceType", "CreatedAt", "Id"]),
              index_info(2, 8, "Tickets", "PK_Tickets", ["Id"], unique=unique, primary=unique)]
-    return {ix.name: ix for ix in found}
+    return {(ix.schema, ix.name): ix for ix in found}
 
 
 def join_plan(**changes) -> PlanResult:
@@ -278,7 +294,7 @@ def test_join_explanation_without_a_known_outer_side():
 def test_unique_lookup_without_a_join_is_not_index_then_filter():
     data = normalize_plan(plan_fixture("users_pk.json"))
     data["Filter"] = '("IsActive" = $2)'
-    indexes = {"PK_Users": index_info(1, 6, "Users", "PK_Users", ["Id"], unique=True, primary=True)}
+    indexes = {("public", "PK_Users"): index_info(1, 6, "Users", "PK_Users", ["Id"], unique=True, primary=True)}
     big = TableIndex([TableInfo(**table_row(6, "Users", 5_000_000))])
     s = stmt(USERS_PK, 2_000, 50.0, 1_500)
     d = diagnose(s, "SELECT", PlanResult(plan=data), big, SETTINGS, indexes)

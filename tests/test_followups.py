@@ -296,6 +296,20 @@ def test_equivalent_index_needs_same_table_schema_columns_and_condition():
     assert F.equivalent_index(reviewed_indexes(pattern), plain) is None
 
 
+@pytest.mark.parametrize("columns, options, found", [
+    pytest.param(["customer_id", "status"], "[0, 0]", True, id="default order"),
+    pytest.param(["customer_id", "status"], "[0, 3]", True, id="second column descending"),
+    pytest.param(["customer_id", "status"], "[3, 3]", True, id="both descending"),
+    pytest.param(["customer_id", "status"], "[0, 1]", False, id="second column descending, nulls last"),
+    pytest.param(["customer_id", "status"], "[2, 0]", False, id="nulls first"),
+    pytest.param(["customer_id"], "[3]", True, id="one column reads both ways"),
+])
+def test_an_index_in_another_sort_order_is_not_the_applied_candidate(columns, options, found):
+    candidate = split_candidate(candidate_index_sql("orders", columns))
+    indexes = reviewed_indexes(index_row(1, 3, "orders", "ix", columns, sort_options=options))
+    assert (F.equivalent_index(indexes, candidate) is not None) == found
+
+
 # --- result verdicts ------------------------------------------------------------------------------------------
 
 

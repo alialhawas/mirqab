@@ -1,10 +1,11 @@
 import json
 from datetime import timedelta
 
-from fakes import NOW, index_row, table_row
+import pytest
+from fakes import NOW, FakeSource, demo_responses, index_row, table_row
 
 from mirqab.analyze.indexes import build_hygiene, covers, duplicate_indexes
-from mirqab.collect import to_list
+from mirqab.collect import indexes, server_info, to_list
 from mirqab.config import ReviewSettings
 from mirqab.models import ForeignKeyInfo, IndexInfo, TableInfo
 
@@ -77,6 +78,41 @@ def test_duplicate_never_flags_unique_side_and_respects_predicate_and_opclass():
     partial = ix(3, 1, "orders", "ix_customer_open", ["customer_id"], predicate="(status = 'open'::text)")
     pattern = ix(4, 1, "orders", "ix_customer_pattern", ["customer_id"], opclasses=["text_pattern_ops"])
     assert duplicate_indexes([uniq, wider, partial, pattern]) == []
+
+
+DESC, NULLS_FIRST = 1, 2
+DEFAULT, C = "pg_catalog.default", "pg_catalog.C"
+
+
+@pytest.mark.parametrize("narrow, wide, covered", [
+    (dict(sort_options=[0, DESC | NULLS_FIRST]), dict(sort_options=[0, 0, 0]), False),
+    (dict(sort_options=[0, NULLS_FIRST]), dict(sort_options=[0, 0, 0]), False),
+    (dict(sort_options=[DESC, DESC]), dict(sort_options=[0, 0, 0]), False),
+    (dict(collations=[DEFAULT, ""]), dict(collations=[C, "", ""]), False),
+    (dict(sort_options=[0, DESC], collations=[C, ""]), dict(sort_options=[0, DESC, 0], collations=[C, "", ""]), True),
+    (dict(sort_options=[0, 0]), dict(sort_options=[0, 0, DESC]), True),
+    (dict(collations=[DEFAULT, ""]), dict(collations=[DEFAULT, "", C]), True),
+], ids=["DESC against ASC", "NULLS FIRST against NULLS LAST", "fully reversed", "other collation",
+        "same order and collation", "only a later column is DESC", "only a later column has another collation"])
+def test_a_duplicate_has_the_same_order_and_collation_on_every_shared_column(narrow, wide, covered):
+    a = ix(1, 1, "orders", "narrow", ["ref", "created_at"], **narrow)
+    b = ix(2, 1, "orders", "wide", ["ref", "created_at", "status"], **wide)
+    assert [(d.redundant.name, d.covered_by.name) for d in duplicate_indexes([a, b])] == \
+        ([("narrow", "wide")] if covered else [])
+
+
+def test_collected_index_order_and_collation_reach_the_duplicate_check():
+    responses = demo_responses()
+    responses["indexes"] = [
+        index_row(1, 1, "orders", "newest", ["ref", "created_at"], sort_options="[0, 3]",
+                  collations=json.dumps([C, ""])),
+        index_row(2, 1, "orders", "plain", ["ref", "created_at", "id"], sort_options="[0, 0, 0]",
+                  collations=json.dumps([C, "", ""])),
+    ]
+    source = FakeSource(responses)
+    found = indexes(source, server_info(source))
+    assert (found[0].sort_options, found[0].collations) == ([0, 3], [C, ""])
+    assert duplicate_indexes(found) == []
 
 
 def test_exact_duplicate_reports_one_side():

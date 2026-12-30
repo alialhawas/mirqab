@@ -65,7 +65,34 @@ public record Review(
         String reportPath,
         ProjectionTotal projection) {
 
-    /** Copies the lists so the review cannot be changed. */
+    /**
+     * Copies the lists so the review cannot be changed.
+     *
+     * @param schema see {@link #schema()}
+     * @param mirqabVersion see {@link #mirqabVersion()}
+     * @param database see {@link #database()}
+     * @param source see {@link #source()}
+     * @param serverVersion see {@link #serverVersion()}
+     * @param generatedAt see {@link #generatedAt()}
+     * @param stopped see {@link #stopped()}
+     * @param period see {@link #period()}
+     * @param coveredSharePct see {@link #coveredSharePct()}
+     * @param notes see {@link #notes()}
+     * @param roles see {@link #roles()}
+     * @param thresholds see {@link #thresholds()}
+     * @param findings see {@link #findings()}
+     * @param inactive see {@link #inactive()}
+     * @param previousReading see {@link #previousReading()}
+     * @param followups see {@link #followups()}
+     * @param hygiene see {@link #hygiene()}
+     * @param otherUsers see {@link #otherUsers()}
+     * @param hypopg see {@link #hypopg()}
+     * @param llm see {@link #llm()}
+     * @param trial see {@link #trial()}
+     * @param slack see {@link #slack()}
+     * @param reportPath see {@link #reportPath()}
+     * @param projection see {@link #projection()}
+     */
     public Review {
         notes = Lists.copy(notes);
         findings = Lists.copy(findings);

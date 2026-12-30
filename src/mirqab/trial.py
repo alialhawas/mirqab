@@ -22,7 +22,13 @@ from psycopg.rows import dict_row
 from sqlglot import exp
 
 from mirqab import collect, fmt, index_evidence, projection
-from mirqab.analyze.indexmatch import normalize_predicate, same_shape, split_candidate, split_statistics
+from mirqab.analyze.indexmatch import (
+    normalize_predicate,
+    same_shape,
+    serves_candidate_order,
+    split_candidate,
+    split_statistics,
+)
 from mirqab.analyze.indexmatch import unwrap as _unwrap
 from mirqab.analyze.params import ParamUse, apply_values, equality_uses, param_uses, substitute_params
 from mirqab.analyze.plans import (
@@ -156,6 +162,8 @@ SELECT ic.relname AS name,
           FROM unnest(i.indclass::oid[]) WITH ORDINALITY AS k(opc, ord)
           JOIN pg_opclass oc ON oc.oid = k.opc
          WHERE k.ord <= i.indnkeyatts) AS default_opclasses,
+       (SELECT json_agg(k.option ORDER BY k.ord)::text
+          FROM unnest(i.indoption::int2[]) WITH ORDINALITY AS k(option, ord)) AS sort_options,
        pg_get_indexdef(i.indexrelid) AS definition
   FROM pg_index i
   JOIN pg_class ic ON ic.oid = i.indexrelid
@@ -398,6 +406,8 @@ def equivalent_index(rows: list[dict], candidate: Candidate) -> str | None:
     for row in rows:
         if row.get("default_opclasses") is not None and not collect.to_bool(row["default_opclasses"]):
             continue
+        if not serves_candidate_order(collect.to_list(row.get("sort_options"))):
+            continue
         if same_shape(str(row["method"]), collect.to_bool(row["has_expressions"]), collect.to_list(row["columns"]),
                       row.get("predicate"), candidate.columns, wanted, collect.to_list(row.get("include_columns")),
                       candidate.include):
@@ -411,11 +421,12 @@ _INDEX_NAME = re.compile(r'^CREATE (UNIQUE )?INDEX (?:"(?:[^"]|"")+"|\S+) ON ')
 
 
 def index_key(method: str, has_expressions: bool, columns: list[str], include: list[str], predicate: str | None,
-              definition: str | None) -> tuple:
-    """What makes two indexes the same, whatever their names: for a plain btree its columns, included columns and
-    normalized condition; for any other index its definition without the name."""
+              definition: str | None, sort_options: list[int] | None = None) -> tuple:
+    """What makes two indexes the same, whatever their names: for a plain btree its columns, their sort order,
+    included columns and normalized condition; for any other index its definition without the name."""
     if method == "btree" and not has_expressions:
-        return ("btree", tuple(columns), frozenset(include), normalize_predicate(predicate))
+        order = tuple(sort_options or []) if len(columns) > 1 and any(sort_options or []) else ()
+        return ("btree", tuple(columns), order, frozenset(include), normalize_predicate(predicate))
     return ("definition", _INDEX_NAME.sub(r"CREATE \1INDEX ON ", definition or ""))
 
 
@@ -433,18 +444,19 @@ def schema_difference(db: "TrialDatabase", f: Finding) -> SchemaDifference | Non
         except (TrialError, SourceError):
             return None
         production_keys = {index_key(ix.method, ix.has_expressions, ix.columns, ix.include, ix.predicate,
-                                     ix.definition) for ix in production}
+                                     ix.definition, ix.sort_options) for ix in production}
         staging_keys = set()
         for row in staging:
             key = index_key(str(row["method"]), collect.to_bool(row["has_expressions"]),
                             collect.to_list(row["columns"]), collect.to_list(row.get("include_columns")),
-                            row.get("predicate"), row.get("definition"))
+                            row.get("predicate"), row.get("definition"),
+                            collect.to_list(row.get("sort_options")))
             staging_keys.add(key)
             if key not in production_keys:
                 diff.staging_only.append(str(row["name"]))
         diff.production_only += [ix.name for ix in production
                                  if index_key(ix.method, ix.has_expressions, ix.columns, ix.include, ix.predicate,
-                                              ix.definition) not in staging_keys]
+                                              ix.definition, ix.sort_options) not in staging_keys]
     diff.plan_uses = sorted(n for n in db.plan_indexes if n in diff.staging_only)
     return diff
 
@@ -1219,7 +1231,8 @@ def measure_index(db: TrialDatabase, select_sql: str, runs: int,
     if rows is None:
         return measurement, True, None, None
     loops = float(loops or 1)
-    return measurement, True, float(rows) * loops, loops
+    removed = sum(float(node.data.get(k) or 0) for k in ("Rows Removed by Filter", "Rows Removed by Index Recheck"))
+    return measurement, True, (float(rows) + removed) * loops, loops
 
 
 def measure_plans(db: TrialDatabase, select_sql: str, runs: int) -> tuple[Measurement, list[dict]]:
@@ -1247,7 +1260,9 @@ def classify(used: bool, before: Measurement | None, after: Measurement | None, 
              cost_after: float) -> str:
     if not used:
         return TRIAL_NOT_USED
-    if before is not None and after is not None and after.blocks is not None:
+    if before is not None:
+        if after is None or after.blocks is None:
+            return TRIAL_UNTESTED
         if before.timed_out:
             return TRIAL_CONFIRMED
         if before.blocks is not None:
@@ -1351,10 +1366,14 @@ def trial_finding(db: TrialDatabase, f: Finding, check: TrialCheck,
             db.drop_trial_index(name)
     result.status = classify(used, result.measured_before, result.measured_after, result.plan_before.cost,
                              result.plan_after.cost)
+    if result.status == TRIAL_UNTESTED:
+        timed_out = result.measured_after is not None and result.measured_after.timed_out
+        result.reason = ("with the index, the statement ran past the time limit" if timed_out
+                         else "the statement could not be measured with the index")
     return result
 
 
-def driving_node(root: PlanNode, table: str, columns: list[str]) -> PlanNode | None:
+def driving_node(root: PlanNode, table: str, columns: list[str], types: dict[str, str]) -> PlanNode | None:
     """The scan of `table` whose own `=` conditions cover the most of `columns` (the first such scan on a tie)."""
     best, best_score = None, -1
     for node in root.walk():
@@ -1362,16 +1381,17 @@ def driving_node(root: PlanNode, table: str, columns: list[str]) -> PlanNode | N
             continue
         alias = node.data.get("Alias")
         texts = index_conditions(node) + ([node.data["Filter"]] if node.data.get("Filter") else [])
-        found = {c for text in texts for c in parse_condition(text, alias, node.relation).equality_columns}
+        found = {c for text in texts for c in parse_condition(text, alias, node.relation, types).equality_columns}
         score = len(found & set(columns))
         if score > best_score:
             best, best_score = node, score
     return best
 
 
-def _rows_of(output: dict, table: str, columns: list[str]) -> tuple[float | None, float | None]:
+def _rows_of(output: dict, table: str, columns: list[str],
+             types: dict[str, str]) -> tuple[float | None, float | None]:
     """(estimated, actual) rows per loop of the driving scan in an EXPLAIN (ANALYZE) output."""
-    node = driving_node(build_tree(output["Plan"]), table, columns)
+    node = driving_node(build_tree(output["Plan"]), table, columns, types)
     if node is None:
         return None, None
     estimate, actual = node.data.get("Plan Rows"), node.data.get("Actual Rows")
@@ -1466,11 +1486,14 @@ def trial_statistics(db: TrialDatabase, f: Finding, check: TrialCheck) -> Statis
     finally:
         if created is not None:
             db.drop_trial_statistics(*created, (created[0], candidate.table))
+    own_types = {c: t for (name, c), t in types.items() if name == candidate.table}
     if before:
-        result.estimate_before, result.actual_before = _rows_of(before[-1], candidate.table, candidate.columns)
+        result.estimate_before, result.actual_before = _rows_of(before[-1], candidate.table, candidate.columns,
+                                                                 own_types)
         result.plan_before = plan_shape(build_tree(before[-1]["Plan"]))
     if after:
-        result.estimate_after, result.actual_after = _rows_of(after[-1], candidate.table, candidate.columns)
+        result.estimate_after, result.actual_after = _rows_of(after[-1], candidate.table, candidate.columns,
+                                                                own_types)
         result.plan_after = plan_shape(build_tree(after[-1]["Plan"]))
     if before and after:
         result.plan_changed = result.plan_before != result.plan_after

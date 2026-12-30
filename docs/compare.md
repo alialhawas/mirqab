@@ -130,11 +130,27 @@ is reported as `failed`. The error message is not reported, because it could car
 |---|---|
 | `not_equivalent` | `equivalent` is `false` |
 | `untested` | `equivalent` is `null`, staging did not measure both statements, or a production plan is missing |
-| `improved` | staging blocks per call fall by at least `min_block_reduction_pct` (50% by default), and the production estimated cost does not rise. When the original timed out on staging and the rewrite did not, that counts as a fall. When both read under 10 blocks, staging cannot show a difference, and the verdict is not `improved` |
+| `improved` | staging blocks per call fall by at least `min_block_reduction_pct` (50% by default), the production estimated cost does not rise, and no measurement shows the rewrite [clearly slower](#clearly-slower). When the original timed out on staging and the rewrite did not, that counts as a fall. When both read under 10 blocks, staging cannot show a difference, and the verdict is not `improved` |
 | `not_improved` | anything else; the sentence says which condition failed |
 
-Each verdict comes with one sentence that gives the numbers it rests on. The production run is reported next to it
-but does not decide it: one run is one sample.
+Each verdict comes with one sentence that gives the numbers it rests on.
+
+### Clearly slower
+
+Fewer staging blocks and a lower estimated cost do not make a rewrite `improved` when a measurement contradicts them.
+The verdict is `not_improved`, and the sentence names the figure that got worse, when any of these is at least twice
+the original's and also higher by a minimum amount:
+
+| Figure | Minimum rise |
+|---|---|
+| production run, blocks per call | 10 blocks |
+| production run, time per call | 10 ms |
+| staging, time per call | 10 ms |
+
+The production run outranks staging: when it shows the rewrite clearly slower, the verdict is `not_improved` whatever
+staging says. A rewrite that times out on production counts as having taken `production_timeout_ms`. A production run
+that is not slower does not make up for a staging time that is. One run is one sample, so a smaller difference is
+reported in the table and does not change the verdict. Without a production run, staging and the estimated cost decide.
 
 ## Output
 
@@ -168,6 +184,9 @@ Neither output prints sample values, DSNs or keys. The plans leave out their con
 in place those would show them. The SQL is printed as given, with `$n` in place of values.
 
 ## Settings (`[compare]` in the config)
+
+Every number must be finite and greater than zero, and `production_timeout_ms` a whole number. Any other value is a
+configuration error.
 
 | Setting | Default | Meaning |
 |---|---|---|

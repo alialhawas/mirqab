@@ -13,6 +13,21 @@ from sqlglot import exp
 from mirqab.analyze.sqltext import bare_name
 from mirqab.sqllex import mask_sql
 
+
+class ColumnType(str):
+    """A domain column's declared type, with the type under the domain in `base`."""
+    base: str
+
+    def __new__(cls, declared: str, base: str = "") -> "ColumnType":
+        self = super().__new__(cls, declared)
+        self.base = base or declared
+        return self
+
+
+def base_type(type_: str) -> str:
+    return type_.base if isinstance(type_, ColumnType) else type_
+
+
 ColumnTypes = dict[tuple[str, str], str]
 
 _PARAM = re.compile(r"(?<![\w$])\$(\d+)(?!\w)")

@@ -30,6 +30,7 @@ from mirqab.models import (
     COMPARE_NOT_EQUIVALENT,
     COMPARE_NOT_IMPROVED,
     COMPARE_UNTESTED,
+    RUN_FAILED,
     RUN_MEASURED,
     RUN_OFF,
     RUN_SKIPPED,
@@ -201,6 +202,15 @@ def test_markdown_report_for_a_pull_request(staging):
     assert not any(value in text for value in SAMPLE_VALUES)
     plans = text[text.index("### Plans"):]
     assert "customer_id =" not in plans and "order_id = o.id" not in plans
+
+
+def test_zero_configured_runs_are_reported_as_the_one_run_made(staging):
+    config, said = cfg(), []
+    config.trial.runs = 0
+    c = C.compare(config, prod_source(), QUERYID, AFTER, progress=said.append)
+    assert comparison_to_dict(c)["staging"]["runs"] == c.staging.before.runs == 1
+    assert "Staging: median of 1 run after one warm-up" in render_comparison(c)
+    assert any(", 1 run each after one warm-up" in line for line in said)
 
 
 def test_different_rows_are_not_equivalent_and_never_run_on_production(staging):
@@ -447,6 +457,15 @@ def test_a_direct_connection_bounds_the_production_run_with_statement_timeout():
     assert conn.rolled_back == [True]
 
 
+@pytest.mark.parametrize("timeout_ms", [0, 0.5, -1, float("nan"), float("inf"), None, "10000"])
+def test_a_timeout_that_would_not_bound_the_production_run_is_refused_before_anything_is_sent(timeout_ms):
+    source = object.__new__(PostgresSource)
+    source._conn = conn = _Connection()
+    with pytest.raises(UnsafeQueryError, match="time limit"):
+        source.query_measured(P.MEASURED_PREFIX + "SELECT 1", timeout_ms=timeout_ms)
+    assert conn.prepared == [] and conn.executed == [] and conn.rolled_back == []
+
+
 def test_a_text_the_server_does_not_parse_as_one_statement_is_not_run_as_a_measured_query():
     source = object.__new__(PostgresSource)
     source._conn = conn = _Connection("cannot insert multiple commands into a prepared statement")
@@ -614,6 +633,60 @@ def test_verdict_threshold_is_configurable_and_a_staging_timeout_counts_as_a_fal
     assert status == COMPARE_IMPROVED and "the original timed out on staging" in sentence
     c.staging.after = SideMeasurement(timed_out=True, runs=3)
     assert C.judge(c, CompareSettings())[0] == COMPARE_NOT_IMPROVED
+
+
+@pytest.mark.parametrize("staging, run, costs, verdict, named, not_named", [
+    pytest.param(((1_000, 5), (100, 900)), None, (100, 90), COMPARE_NOT_IMPROVED, ["staging time"], ["production run"],
+                 id="staging only, slower in time"),
+    pytest.param(((1_000, 5), (100, 1)), ((1_000, 5), (9_000, 5)), (100, 90), COMPARE_NOT_IMPROVED,
+                 ["production run blocks", "1,000 → 9,000"], ["run time", "staging time"],
+                 id="production run worse in blocks"),
+    pytest.param(((1_000, 5), (100, 1)), ((1_000, 5), (100, 4_000)), (100, 90), COMPARE_NOT_IMPROVED,
+                 ["production run time", "5 ms → 4.0 s"], ["run blocks", "staging time"],
+                 id="production run worse in time"),
+    pytest.param(((1_000, 5), (100, 900)), ((1_000, 5), (9_000, 4_000)), (100, 90), COMPARE_NOT_IMPROVED,
+                 ["production run blocks", "production run time", "staging time"], [],
+                 id="everything measured is worse"),
+    pytest.param(((1_000, 5), (100, 900)), ((1_000, 5), (100, 1)), (100, 90), COMPARE_NOT_IMPROVED,
+                 ["staging time"], ["production run"], id="staging slower although the production run is better"),
+    pytest.param(((1_000, 50), (100, 5)), ((1_000, 50), (100, 5)), (100, 90), COMPARE_IMPROVED, [],
+                 ["production run", "staging time"], id="everything better"),
+    pytest.param(((1_000, 0.2), (100, 3)), ((2, 0.2), (9, 3)), (100, 90), COMPARE_IMPROVED, [],
+                 ["production run", "staging time"], id="small absolute differences"),
+    pytest.param(((1_000, 500), (100, 900)), ((1_000, 500), (1_900, 900)), (100, 90), COMPARE_IMPROVED, [],
+                 ["production run", "staging time"], id="worse by less than a factor of two"),
+    pytest.param(((1_000, 5), (900, 5)), ((1_000, 5), (9_000, 5)), (100, 190), COMPARE_NOT_IMPROVED,
+                 ["at least 50%", "estimated cost rises", "production run blocks"], ["staging time"],
+                 id="named next to the other conditions that failed"),
+])
+def test_a_rewrite_measured_as_clearly_slower_is_not_improved(staging, run, costs, verdict, named, not_named):
+    c = comparison(before=staging[0], after=staging[1], costs=costs)
+    if run is not None:
+        c.production_run.status = RUN_MEASURED
+        c.production_run.before, c.production_run.after = (SideMeasurement(*side, runs=1) for side in run)
+    status, sentence = C.judge(c, CompareSettings())
+    assert status == verdict, sentence
+    assert all(figure in sentence for figure in named), sentence
+    assert not any(figure in sentence for figure in not_named), sentence
+
+
+@pytest.mark.parametrize("original_ms, verdict", [(180.0, COMPARE_NOT_IMPROVED), (1_900.0, COMPARE_IMPROVED)])
+def test_a_rewrite_that_times_out_on_production_is_slower_when_the_limit_is_far_above_the_original(
+        staging, monkeypatch, original_ms, verdict):
+    source = prod_source()
+    run = source.query_measured
+
+    def query_measured(sql, *args, **kw):
+        if "SELECT o.id, max(" in sql:
+            raise SourceError("canceling statement due to statement timeout")
+        return [{"QUERY PLAN": [subplans(4_900, original_ms)]}] if run(sql, *args, **kw) else []
+
+    monkeypatch.setattr(source, "query_measured", query_measured)
+    c = C.compare(cfg(production_timeout_ms=2_000), source, QUERYID, AFTER)
+    assert c.production_run.status == RUN_FAILED
+    assert c.verdict == verdict, c.sentence
+    assert ("timed out on production" in c.sentence) is (verdict == COMPARE_NOT_IMPROVED)
+    VALIDATOR.validate(comparison_to_dict(c))
 
 
 def test_markdown_without_measurements_lists_what_was_not_tested():

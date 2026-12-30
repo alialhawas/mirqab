@@ -26,6 +26,7 @@ from mirqab.models import (
     Review,
     ServerInfo,
 )
+from mirqab.projection import FilteredScanResult
 from mirqab.sources.base import Source, SourceError, UnsafeQueryError
 from mirqab.trial import parse_candidate
 
@@ -325,10 +326,10 @@ def classify(plan: PlanResult, name: str, table: str, cost_before: float | None,
     if name in names:
         node = next(n for n in root.walk() if n.data.get("Index Name") == name)
         rows = node.data.get("Plan Rows")
-        return HypotheticalResult(HYPO_WOULD_USE, cost_before=cost_before, cost_after=cost_after,
-                                  index_bytes=index_bytes, plan_node=_plan_node(root, name, table),
-                                  plan_rows=None if rows is None else float(rows), loops=estimated_loops(node),
-                                  row_cap=limit_cap(node))
+        kind = FilteredScanResult if node.data.get("Filter") else HypotheticalResult
+        return kind(HYPO_WOULD_USE, cost_before=cost_before, cost_after=cost_after, index_bytes=index_bytes,
+                    plan_node=_plan_node(root, name, table), plan_rows=None if rows is None else float(rows),
+                    loops=estimated_loops(node), row_cap=limit_cap(node))
     if not same_session:
         return _untested(OTHER_SESSION)
     if not valid:

@@ -28,7 +28,20 @@ public record TrialSummary(
         List<String> warnings,
         int statisticsDistinct) {
 
-    /** Copies the list so it cannot be changed. */
+    /**
+     * Copies the list so it cannot be changed.
+     *
+     * @param database see {@link #database()}
+     * @param host see {@link #host()}
+     * @param role see {@link #role()}
+     * @param tested see {@link #tested()}
+     * @param candidates see {@link #candidates()}
+     * @param statisticsTested see {@link #statisticsTested()}
+     * @param statistics see {@link #statistics()}
+     * @param reason see {@link #reason()}
+     * @param warnings see {@link #warnings()}
+     * @param statisticsDistinct see {@link #statisticsDistinct()}
+     */
     public TrialSummary {
         warnings = Lists.copy(warnings);
     }

@@ -95,6 +95,9 @@ public sealed record Decision
 
     /// <summary>The pull request (with <see cref="DecisionKind.PullRequest"/>), or <c>null</c>.</summary>
     public required string? PrUrl { get; init; }
+
+    /// <summary>When it was recorded, or <c>null</c> (also in documents of older engines).</summary>
+    public DateTimeOffset? DecidedAt { get; init; }
 }
 
 /// <summary>Per-call numbers of a statement in one period.</summary>

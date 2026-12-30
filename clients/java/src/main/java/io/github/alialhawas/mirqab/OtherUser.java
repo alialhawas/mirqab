@@ -13,7 +13,15 @@ import java.util.List;
  */
 public record OtherUser(String role, double sharePct, double hours, long slowStatements, List<HeavyStatement> heaviest) {
 
-    /** Copies the list so it cannot be changed. */
+    /**
+     * Copies the list so it cannot be changed.
+     *
+     * @param role see {@link #role()}
+     * @param sharePct see {@link #sharePct()}
+     * @param hours see {@link #hours()}
+     * @param slowStatements see {@link #slowStatements()}
+     * @param heaviest see {@link #heaviest()}
+     */
     public OtherUser {
         heaviest = Lists.copy(heaviest);
     }

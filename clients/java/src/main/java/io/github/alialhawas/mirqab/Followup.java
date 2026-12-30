@@ -52,7 +52,27 @@ public record Followup(
         Integer currentRank,
         Instant afterSince) {
 
-    /** Copies the list so it cannot be changed. */
+    /**
+     * Copies the list so it cannot be changed.
+     *
+     * @param label see {@link #label()}
+     * @param queryid see {@link #queryid()}
+     * @param previousRank see {@link #previousRank()}
+     * @param previousReviewAt see {@link #previousReviewAt()}
+     * @param status see {@link #status()}
+     * @param index see {@link #index()}
+     * @param decision see {@link #decision()}
+     * @param result see {@link #result()}
+     * @param before see {@link #before()}
+     * @param after see {@link #after()}
+     * @param writesSlower see {@link #writesSlower()}
+     * @param readMsSavedPerDay see {@link #readMsSavedPerDay()}
+     * @param writeMsAddedPerDay see {@link #writeMsAddedPerDay()}
+     * @param revertSql see {@link #revertSql()}
+     * @param notes see {@link #notes()}
+     * @param currentRank see {@link #currentRank()}
+     * @param afterSince see {@link #afterSince()}
+     */
     public Followup {
         notes = Lists.copy(notes);
     }

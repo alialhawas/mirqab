@@ -89,7 +89,43 @@ public record Finding(
         List<Attempt> attempts,
         IndexEvidence indexEvidence) {
 
-    /** Copies the lists so they cannot be changed. */
+    /**
+     * Copies the lists so they cannot be changed.
+     *
+     * @param rank see {@link #rank()}
+     * @param label see {@link #label()}
+     * @param kind see {@link #kind()}
+     * @param tables see {@link #tables()}
+     * @param role see {@link #role()}
+     * @param queryid see {@link #queryid()}
+     * @param rule see {@link #rule()}
+     * @param headline see {@link #headline()}
+     * @param reason see {@link #reason()}
+     * @param explanation see {@link #explanation()}
+     * @param sharePct see {@link #sharePct()}
+     * @param calls see {@link #calls()}
+     * @param callsPerDay see {@link #callsPerDay()}
+     * @param meanMs see {@link #meanMs()}
+     * @param blocksPerCall see {@link #blocksPerCall()}
+     * @param rowsPerCall see {@link #rowsPerCall()}
+     * @param diskShare see {@link #diskShare()}
+     * @param flags see {@link #flags()}
+     * @param candidateIndex see {@link #candidateIndex()}
+     * @param planNote see {@link #planNote()}
+     * @param statement see {@link #statement()}
+     * @param explained see {@link #explained()}
+     * @param hypothetical see {@link #hypothetical()}
+     * @param trial see {@link #trial()}
+     * @param statistics see {@link #statistics()}
+     * @param indexProjection see {@link #indexProjection()}
+     * @param option see {@link #option()}
+     * @param isNew see {@link #isNew()}
+     * @param rewrite see {@link #rewrite()}
+     * @param measured see {@link #measured()}
+     * @param decision see {@link #decision()}
+     * @param attempts see {@link #attempts()}
+     * @param indexEvidence see {@link #indexEvidence()}
+     */
     public Finding {
         tables = Lists.copy(tables);
         flags = Lists.copy(flags);

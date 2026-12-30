@@ -11,7 +11,13 @@ import java.util.List;
  */
 public record Dependency(List<String> columns, String column, double degree) {
 
-    /** Copies the list so it cannot be changed. */
+    /**
+     * Copies the list so it cannot be changed.
+     *
+     * @param columns see {@link #columns()}
+     * @param column see {@link #column()}
+     * @param degree see {@link #degree()}
+     */
     public Dependency {
         columns = Lists.copy(columns);
     }

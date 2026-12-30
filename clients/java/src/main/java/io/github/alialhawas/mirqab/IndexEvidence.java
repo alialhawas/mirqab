@@ -30,7 +30,20 @@ public record IndexEvidence(
         List<String> overlaps,
         List<Pair> pairs) {
 
-    /** Copies the lists so they cannot be changed. */
+    /**
+     * Copies the lists so they cannot be changed.
+     *
+     * @param candidate see {@link #candidate()}
+     * @param table see {@link #table()}
+     * @param role see {@link #role()}
+     * @param queryid see {@link #queryid()}
+     * @param reason see {@link #reason()}
+     * @param allVisible see {@link #allVisible()}
+     * @param writes see {@link #writes()}
+     * @param runs see {@link #runs()}
+     * @param overlaps see {@link #overlaps()}
+     * @param pairs see {@link #pairs()}
+     */
     public IndexEvidence {
         overlaps = Lists.copy(overlaps);
         pairs = Lists.copy(pairs);

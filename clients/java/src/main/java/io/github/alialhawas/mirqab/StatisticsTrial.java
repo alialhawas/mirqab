@@ -52,7 +52,30 @@ public record StatisticsTrial(
         List<String> unanalyzedTables,
         SchemaDifference schemaDifference) {
 
-    /** Copies the lists so they cannot be changed. */
+    /**
+     * Copies the lists so they cannot be changed.
+     *
+     * @param status see {@link #status()}
+     * @param sentence see {@link #sentence()}
+     * @param reason see {@link #reason()}
+     * @param estimateBefore see {@link #estimateBefore()}
+     * @param estimateAfter see {@link #estimateAfter()}
+     * @param actualBefore see {@link #actualBefore()}
+     * @param actualAfter see {@link #actualAfter()}
+     * @param planChanged see {@link #planChanged()}
+     * @param blocksBefore see {@link #blocksBefore()}
+     * @param blocksAfter see {@link #blocksAfter()}
+     * @param msBefore see {@link #msBefore()}
+     * @param msAfter see {@link #msAfter()}
+     * @param timedOutBefore see {@link #timedOutBefore()}
+     * @param timedOutAfter see {@link #timedOutAfter()}
+     * @param trialRows see {@link #trialRows()}
+     * @param productionRows see {@link #productionRows()}
+     * @param missingSamples see {@link #missingSamples()}
+     * @param dependencies see {@link #dependencies()}
+     * @param unanalyzedTables see {@link #unanalyzedTables()}
+     * @param schemaDifference see {@link #schemaDifference()}
+     */
     public StatisticsTrial {
         missingSamples = Lists.copy(missingSamples);
         unanalyzedTables = Lists.copy(unanalyzedTables);

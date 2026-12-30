@@ -47,7 +47,27 @@ public record MeasuredRun(
         String summary,
         String caveat) {
 
-    /** Copies the lists so they cannot be changed. */
+    /**
+     * Copies the lists so they cannot be changed.
+     *
+     * @param status see {@link #status()}
+     * @param reason see {@link #reason()}
+     * @param sampleValues see {@link #sampleValues()}
+     * @param ms see {@link #ms()}
+     * @param blocks see {@link #blocks()}
+     * @param blocksRead see {@link #blocksRead()}
+     * @param ioMs see {@link #ioMs()}
+     * @param rows see {@link #rows()}
+     * @param tempBlocks see {@link #tempBlocks()}
+     * @param topNode see {@link #topNode()}
+     * @param nodes see {@link #nodes()}
+     * @param observations see {@link #observations()}
+     * @param disagreements see {@link #disagreements()}
+     * @param ruleSupported see {@link #ruleSupported()}
+     * @param candidateSupported see {@link #candidateSupported()}
+     * @param summary see {@link #summary()}
+     * @param caveat see {@link #caveat()}
+     */
     public MeasuredRun {
         nodes = Lists.copy(nodes);
         observations = Lists.copy(observations);

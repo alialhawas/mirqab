@@ -26,7 +26,18 @@ public record ProjectionTotal(
         String sentence,
         Map<String, Integer> notCounted) {
 
-    /** Copies the map so it cannot be changed. */
+    /**
+     * Copies the map so it cannot be changed.
+     *
+     * @param shareSavedPct see {@link #shareSavedPct()}
+     * @param hoursPerDaySaved see {@link #hoursPerDaySaved()}
+     * @param ceilingSharePct see {@link #ceilingSharePct()}
+     * @param ceilingHoursPerDay see {@link #ceilingHoursPerDay()}
+     * @param findingsEstimated see {@link #findingsEstimated()}
+     * @param findingsWithCeiling see {@link #findingsWithCeiling()}
+     * @param sentence see {@link #sentence()}
+     * @param notCounted see {@link #notCounted()}
+     */
     public ProjectionTotal {
         notCounted = notCounted == null ? Map.of() : Map.copyOf(notCounted);
     }

@@ -11,7 +11,13 @@ import java.util.List;
  */
 public record Roles(List<String> reviewed, boolean autoSelected, List<IgnoredRole> ignored) {
 
-    /** Copies the lists so they cannot be changed. */
+    /**
+     * Copies the lists so they cannot be changed.
+     *
+     * @param reviewed see {@link #reviewed()}
+     * @param autoSelected see {@link #autoSelected()}
+     * @param ignored see {@link #ignored()}
+     */
     public Roles {
         reviewed = Lists.copy(reviewed);
         ignored = Lists.copy(ignored);

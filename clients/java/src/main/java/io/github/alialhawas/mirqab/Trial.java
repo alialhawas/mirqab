@@ -55,7 +55,31 @@ public record Trial(
         Double buildWaitS,
         SchemaDifference schemaDifference) {
 
-    /** Copies the lists so they cannot be changed. */
+    /**
+     * Copies the lists so they cannot be changed.
+     *
+     * @param status see {@link #status()}
+     * @param sentence see {@link #sentence()}
+     * @param reason see {@link #reason()}
+     * @param trialRows see {@link #trialRows()}
+     * @param productionRows see {@link #productionRows()}
+     * @param buildMs see {@link #buildMs()}
+     * @param indexBytes see {@link #indexBytes()}
+     * @param blocksBefore see {@link #blocksBefore()}
+     * @param blocksAfter see {@link #blocksAfter()}
+     * @param msBefore see {@link #msBefore()}
+     * @param msAfter see {@link #msAfter()}
+     * @param costBefore see {@link #costBefore()}
+     * @param costAfter see {@link #costAfter()}
+     * @param timedOutBefore see {@link #timedOutBefore()}
+     * @param timedOutAfter see {@link #timedOutAfter()}
+     * @param existingIndex see {@link #existingIndex()}
+     * @param existingIndexUsed see {@link #existingIndexUsed()}
+     * @param missingSamples see {@link #missingSamples()}
+     * @param unanalyzedTables see {@link #unanalyzedTables()}
+     * @param buildWaitS see {@link #buildWaitS()}
+     * @param schemaDifference see {@link #schemaDifference()}
+     */
     public Trial {
         missingSamples = Lists.copy(missingSamples);
         unanalyzedTables = Lists.copy(unanalyzedTables);

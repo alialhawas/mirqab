@@ -26,7 +26,17 @@ public record SlackDelivery(
         List<String> attached,
         String notAttached) {
 
-    /** Copies the list so it cannot be changed. */
+    /**
+     * Copies the list so it cannot be changed.
+     *
+     * @param posted see {@link #posted()}
+     * @param messages see {@link #messages()}
+     * @param error see {@link #error()}
+     * @param channelId see {@link #channelId()}
+     * @param threadTs see {@link #threadTs()}
+     * @param attached see {@link #attached()}
+     * @param notAttached see {@link #notAttached()}
+     */
     public SlackDelivery {
         attached = Lists.copy(attached);
     }

@@ -19,7 +19,15 @@ public record Hygiene(
         List<InvalidIndex> invalid,
         List<UnindexedForeignKey> fkMissing) {
 
-    /** Copies the lists so they cannot be changed. */
+    /**
+     * Copies the lists so they cannot be changed.
+     *
+     * @param usageWindow see {@link #usageWindow()}
+     * @param unused see {@link #unused()}
+     * @param duplicates see {@link #duplicates()}
+     * @param invalid see {@link #invalid()}
+     * @param fkMissing see {@link #fkMissing()}
+     */
     public Hygiene {
         unused = Lists.copy(unused);
         duplicates = Lists.copy(duplicates);
@@ -84,7 +92,16 @@ public record Hygiene(
             String constraint, String table, String schema, List<String> columns, String referencedTable,
             long tableRows) {
 
-        /** Copies the list so it cannot be changed. */
+        /**
+         * Copies the list so it cannot be changed.
+         *
+         * @param constraint see {@link #constraint()}
+         * @param table see {@link #table()}
+         * @param schema see {@link #schema()}
+         * @param columns see {@link #columns()}
+         * @param referencedTable see {@link #referencedTable()}
+         * @param tableRows see {@link #tableRows()}
+         */
         public UnindexedForeignKey {
             columns = Lists.copy(columns);
         }

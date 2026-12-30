@@ -26,7 +26,18 @@ public record Statistics(
         StatisticsTrial trial,
         Projection projection) {
 
-    /** Copies the list so it cannot be changed. */
+    /**
+     * Copies the list so it cannot be changed.
+     *
+     * @param sql see {@link #sql()}
+     * @param schema see {@link #schema()}
+     * @param table see {@link #table()}
+     * @param columns see {@link #columns()}
+     * @param estimatedRows see {@link #estimatedRows()}
+     * @param otherStatements see {@link #otherStatements()}
+     * @param trial see {@link #trial()}
+     * @param projection see {@link #projection()}
+     */
     public Statistics {
         columns = Lists.copy(columns);
     }

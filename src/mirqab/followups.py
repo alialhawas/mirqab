@@ -1,7 +1,10 @@
 """Since the last review: what happened in production to the previous review's findings."""
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from mirqab import fmt
 from mirqab.analyze.indexmatch import CandidateParts, normalize_predicate, same_normalized_shape, split_candidate
 from mirqab.analyze.sqltext import WRITE_KINDS, analyze_sql, bare_name
 from mirqab.collect import ident
@@ -37,6 +40,8 @@ from mirqab.sources.base import UnsafeQueryError
 
 PREVIOUS_REVIEW_TOLERANCE = timedelta(days=1)
 FOLLOWUP_MIN_DAYS = 3.0
+FOLLOWUP_MIN_CALLS = 30
+MAX_IDLE_REVIEWS = 6
 RESTART_TOLERANCE = timedelta(minutes=5)
 IMPROVED_FALL = 0.5
 MIXED_FALL = 0.25
@@ -50,6 +55,22 @@ NON_DEFAULT_OPCLASS_SUFFIX = "_pattern_ops"
 EXISTED_NOTE = "an equivalent index ({name}) already existed at the previous review"
 UNKNOWN_IF_NEW_NOTE = ("the previous review was stored before Mirqab kept index lists, so it cannot tell whether "
                        "this index is new")
+MIXED_WINDOW_NOTE = ("the numbers after include calls from before the index existed, so the result is not yet a "
+                     "verdict on the index")
+CLEAN_WINDOW_NOTE = "the numbers after start on {since}, when the index already existed"
+CARRIED_NOTE = "carried over from the review of {day}: the last review could not judge the new index yet"
+KEEPS_INTEGRITY_NOTE = "the index {name} {why}, so Mirqab does not suggest dropping it"
+
+
+@dataclass
+class IndexWindow:
+    """The numbers of a period that lies entirely after an index appeared."""
+    since: datetime
+    statements: list[PeriodStatement]
+    writes: list[StoredWrite]
+
+
+IndexWindowFinder = Callable[[CandidateParts], IndexWindow | None]
 
 
 def write_statements(statements: list[PeriodStatement],
@@ -125,7 +146,8 @@ def stored_indexes(indexes: list[IndexInfo]) -> list[StoredIndex]:
         predicate = normalize_predicate(ix.predicate)
         if ix.is_valid and predicate is not None:
             out.append(StoredIndex(ix.schema, ix.table_name, ix.name, ix.method, list(ix.columns), predicate,
-                                   ix.has_expressions, list(ix.opclasses), list(ix.include)))
+                                   ix.has_expressions, list(ix.opclasses), list(ix.include), ix.is_unique,
+                                   ix.backs_constraint))
     return out
 
 
@@ -211,7 +233,9 @@ def revert_suggested(fu: Followup) -> bool:
 def follow_up(previous: StoredReview, decisions: dict[str, Decision], statements: list[PeriodStatement],
               inactive: frozenset[tuple[str, str]], indexes: list[StoredIndex],
               writes: list[StoredWrite], reset: StatsReset | None = None,
-              after_since: datetime | None = None) -> list[Followup]:
+              after_since: datetime | None = None, window_of: IndexWindowFinder | None = None) -> list[Followup]:
+    """`window_of` finds the period since a new index first appeared. Without one the numbers after also cover the
+    time before the index, so they are shown with a note and are too early to judge."""
     by_key = {(s.rolname, s.queryid): s for s in statements}
     out = []
     for f in previous.findings:
@@ -222,35 +246,55 @@ def follow_up(previous: StoredReview, decisions: dict[str, Decision], statements
         item = Followup(label=f.label, queryid=f.queryid, rolname=f.rolname, previous_rank=f.rank,
                         previous_review_at=previous.generated_at, status=FOLLOWUP_OPEN, tables=list(f.tables),
                         decision=decision, before=PerCall(f.mean_ms, f.blocks_per_call))
-        if running:
-            item.after = PerCall(current.mean_ms, current.blocks_per_call)
-            item.after_days = current.days
-            item.after_since = after_since
-            if current.days < FOLLOWUP_MIN_DAYS:
-                item.result = RESULT_TOO_EARLY
-                if reset is not None and reset.period_starts_at_reset \
-                        and current.days >= reset.period_days - 1 / 1440:
-                    item.reset_at = reset.at
-            else:
-                item.result = verdict(item.before, item.after)
         candidate = _candidate(f)
         ix = equivalent_index(indexes, candidate) if candidate is not None else None
         earlier = None
         if ix is not None and previous.indexes is not None:
             earlier = equivalent_index(previous.indexes, candidate)
+        new_index = ix is not None and earlier is None and previous.indexes is not None
+        window, since, table_writes = None, after_since, writes
+        if running and new_index and window_of is not None:
+            window = window_of(candidate)
+            narrowed = next((s for s in window.statements if (s.rolname, s.queryid) == key), None) if window else None
+            if narrowed is None or narrowed.calls <= 0:
+                window = None
+            else:
+                current, since, table_writes = narrowed, window.since, window.writes
+        mixed_window = running and new_index and window is None
+        if running:
+            item.after = PerCall(current.mean_ms, current.blocks_per_call)
+            item.after_days = current.days
+            item.after_since = since
+            if current.days < FOLLOWUP_MIN_DAYS or current.calls < FOLLOWUP_MIN_CALLS:
+                item.result = RESULT_TOO_EARLY
+                if reset is not None and reset.period_starts_at_reset \
+                        and current.days >= reset.period_days - 1 / 1440:
+                    item.reset_at = reset.at
+            elif mixed_window:
+                item.result = RESULT_TOO_EARLY
+            else:
+                item.result = verdict(item.before, item.after)
         if earlier is not None:
             item.notes.append(EXISTED_NOTE.format(name=earlier.name))
         elif ix is not None:
             item.status, item.index = FOLLOWUP_APPLIED, ix.name
             if previous.indexes is None:
                 item.notes.append(UNKNOWN_IF_NEW_NOTE)
-            item.writes = write_cost(previous.writes, writes, candidate, key)
-            item.writes_slower = writes_slower(item.writes)
+            elif mixed_window:
+                item.notes.append(MIXED_WINDOW_NOTE)
+            elif running and since != after_since:
+                item.notes.append(CLEAN_WINDOW_NOTE.format(since=fmt.when(since)))
+            keeps_integrity = ix.is_unique or ix.backs_constraint
+            if keeps_integrity:
+                why = "backs a constraint" if ix.backs_constraint else "is unique"
+                item.notes.append(KEEPS_INTEGRITY_NOTE.format(name=ix.name, why=why))
+            item.writes = write_cost(previous.writes, table_writes, candidate, key)
+            item.writes_slower = not mixed_window and writes_slower(item.writes)
             if item.writes is not None:
                 item.write_ms_added_per_day = item.writes.after_ms_per_day - item.writes.before_ms_per_day
             if running:
                 item.read_ms_saved_per_day = (item.before.mean_ms - item.after.mean_ms) * current.calls_per_day
-                if revert_suggested(item):
+                if window is not None and not keeps_integrity and revert_suggested(item):
                     item.revert_sql = revert_sql(ix)
             out.append(item)
             continue
@@ -262,3 +306,30 @@ def follow_up(previous: StoredReview, decisions: dict[str, Decision], statements
             item.status = FOLLOWUP_STOPPED
         out.append(item)
     return out
+
+
+def awaiting_verdict(followups: list[Followup], idle_before: dict[tuple[str, str], int]) -> dict[tuple[str, str], int]:
+    """The statements whose index is new but could not be judged on calls made after it appeared, each with the number
+    of latest consecutive reviews in which the statement did not run. `idle_before` has that number up to the previous
+    review. A statement idle for MAX_IDLE_REVIEWS reviews counts as stopped for good and is left out."""
+    out = {}
+    for fu in followups:
+        if fu.status != FOLLOWUP_APPLIED or UNKNOWN_IF_NEW_NOTE in fu.notes \
+                or fu.result not in (None, RESULT_TOO_EARLY):
+            continue
+        key = (fu.rolname, fu.queryid)
+        idle = idle_before.get(key, 0) + 1 if fu.after is None else 0
+        if idle < MAX_IDLE_REVIEWS:
+            out[key] = idle
+    return out
+
+
+def with_carried(followups: list[Followup], carried: list[Followup]) -> list[Followup]:
+    """Adds the follow-ups carried over from an earlier review whose index still exists. Each replaces the previous
+    review's follow-up of the same statement, unless that one has a newer index."""
+    newer = {(fu.rolname, fu.queryid) for fu in followups if fu.status == FOLLOWUP_APPLIED}
+    kept = [fu for fu in carried if fu.status == FOLLOWUP_APPLIED and (fu.rolname, fu.queryid) not in newer]
+    for fu in kept:
+        fu.notes.insert(0, CARRIED_NOTE.format(day=fmt.day(fu.previous_review_at)))
+    replaced = {(fu.rolname, fu.queryid) for fu in kept}
+    return [fu for fu in followups if (fu.rolname, fu.queryid) not in replaced] + kept

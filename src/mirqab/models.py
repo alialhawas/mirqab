@@ -705,6 +705,7 @@ class RoleSummary:
     share_pct: float
     low_volume_hours: float
     heaviest_query: str
+    monitoring: bool = False
     preselected: bool = False
     reason: str = ""
 
@@ -865,6 +866,8 @@ class StoredIndex:
     has_expressions: bool
     opclasses: list[str]
     include: list[str] = field(default_factory=list)
+    is_unique: bool = False
+    backs_constraint: bool = False
 
 
 @dataclass

@@ -35,7 +35,7 @@ class ReviewParsingTest {
         assertNull(review.stopped());
         assertEquals(90.848, review.coveredSharePct());
         assertEquals(3, review.notes().size());
-        assertTrue(review.notes().get(0).startsWith("first run:"));
+        assertTrue(review.notes().get(0).startsWith("no snapshot since the statement statistics were last reset:"));
         assertEquals(Instant.parse("2026-11-22T06:00:00Z"), review.previousReading());
         assertEquals("mirqab-2026-11-22.md", review.reportPath());
 

@@ -1,7 +1,7 @@
 import re
 from abc import ABC, abstractmethod
 
-from mirqab.sqllex import mask_sql, unicode_escape
+from mirqab.sqllex import IDENT_CHAR, IDENTIFIER, mask_sql, unicode_escape
 
 
 class SourceError(Exception):
@@ -14,13 +14,13 @@ class UnsafeQueryError(SourceError):
 
 ALLOWED_FIRST_KEYWORDS = {"SELECT", "WITH", "EXPLAIN", "SHOW"}
 
-_DATA_MODIFYING = re.compile(r"\b(INSERT|UPDATE|DELETE|MERGE|TRUNCATE|INTO|COPY)\b", re.IGNORECASE)
-_LOCKING = re.compile(r"\bFOR\s+(NO\s+KEY\s+UPDATE|UPDATE|KEY\s+SHARE|SHARE)\b", re.IGNORECASE)
+_DATA_MODIFYING = re.compile(r"(?<!\S)(INSERT|UPDATE|DELETE|MERGE|TRUNCATE|INTO|COPY)(?!\S)", re.IGNORECASE)
+_LOCKING = re.compile(r"(?<!\S)FOR\s+(NO\s+KEY\s+UPDATE|UPDATE|KEY\s+SHARE|SHARE)(?!\S)", re.IGNORECASE)
 # Functions that change state even inside a read-only transaction. hypopg's functions change the session's
 # hypothetical and hidden indexes; Mirqab sends only the five statements `mirqab.hypothetical` builds, via
 # `Source.query_hypothetical`.
 _SIDE_EFFECT_FUNCTIONS = re.compile(
-    r'(?<![\w$])"?(pg_stat_statements_reset|pg_stat_reset\w*|pg_terminate_backend|pg_cancel_backend|pg_reload_conf'
+    rf'(?<![{IDENT_CHAR}])"?(pg_stat_statements_reset|pg_stat_reset\w*|pg_terminate_backend|pg_cancel_backend|pg_reload_conf'
     r"|pg_rotate_logfile|pg_switch_wal|pg_create_restore_point|pg_promote|set_config|nextval|setval"
     r"|lo_\w+|dblink\w*|pg_advisory\w*|pg_notify|pg_file_write|pg_logical_emit_message"
     r'|pg_create_\w+_replication_slot|pg_drop_replication_slot|hypopg\w*)"?\s*\(',
@@ -41,7 +41,7 @@ def check_read_only(sql: str) -> None:
     check_unicode_escape(sql)
     if ";" in body:
         raise UnsafeQueryError("refusing to run more than one statement")
-    match = re.match(r"\(*\s*([A-Za-z]+)", body)
+    match = re.match(rf"\(*\s*([A-Za-z]+)(?![{IDENT_CHAR}])", body)
     first = match.group(1).upper() if match else ""
     if first not in ALLOWED_FIRST_KEYWORDS:
         raise UnsafeQueryError(f"refusing to run a {first or 'non-SELECT'} statement: only SELECT, WITH, "
@@ -51,9 +51,11 @@ def check_read_only(sql: str) -> None:
             raise UnsafeQueryError("refusing to run EXPLAIN ANALYZE: it executes the statement")
         return
     if first in ("SELECT", "WITH"):
-        if m := _DATA_MODIFYING.search(body):
+        # A number can touch the next word (`1INTO t`), so the words are set apart first.
+        words = IDENTIFIER.sub(r" \g<0> ", body)
+        if m := _DATA_MODIFYING.search(words):
             raise UnsafeQueryError(f"refusing to run a query containing {m.group(1).upper()}")
-        if _LOCKING.search(body):
+        if _LOCKING.search(words):
             raise UnsafeQueryError("refusing to run a query that locks rows (FOR UPDATE/SHARE)")
         if m := _SIDE_EFFECT_FUNCTIONS.search(mask_sql(sql, identifiers=False)):
             raise UnsafeQueryError(f"refusing to call {m.group(1)}(): it changes server state")

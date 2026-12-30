@@ -24,7 +24,7 @@
     "sentence": "Expected if every suggestion is applied: ~20% of database time (~21 min/day). Suggestions Mirqab cannot estimate (code or schema changes, new statistics) could save up to a further 16% (~17 min/day)."
   },
   "notes": [
-    "first run: figures cover 14 days since the statement statistics (pg_stat_statements) were last reset (2026-11-08, from pg_stat_statements_info.stats_reset)",
+    "no snapshot since the statement statistics were last reset: figures cover 14 days since the statement statistics (pg_stat_statements) were last reset (2026-11-08, from pg_stat_statements_info.stats_reset)",
     "1 statement entries show <insufficient privilege>: the reader role needs pg_read_all_stats (or pg_monitor) to see other roles' query text.",
     "1 of 6 findings have no plan; see each finding for the reason."
   ],

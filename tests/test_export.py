@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 
 import httpx
@@ -9,7 +10,7 @@ from fakes import TRIAL_STATS, FakeSlack, demo_source, readonly_row
 from typer.testing import CliRunner
 
 from mirqab import api, cli, export
-from mirqab.config import Config, save_config
+from mirqab.config import FIXED_VALUE_KEYS, Config, save_config
 from mirqab.report_deck import render_deck
 from mirqab.report_html import render_html
 from mirqab.report_markdown import render_markdown
@@ -122,7 +123,7 @@ def test_json_dry_run_prints_one_document_and_nothing_else(env):
     assert doc["slack"] == {"posted": False, "messages": 0, "error": None,
                             "channel_id": None, "thread_ts": None, "attached": [], "not_attached": None}
     assert doc["report_path"] == str(tmp / "r.md") and (tmp / "r.md").exists()
-    assert "----- Slack message 1 of" in result.stderr and "nothing was sent" in result.stderr
+    assert "----- Slack message 1 of" in result.stderr and "nothing was posted to Slack" in result.stderr
     assert "hunter2" not in result.stdout and TOKEN not in result.stdout
 
 
@@ -273,3 +274,66 @@ def test_cli_and_library_produce_the_same_document(env, monkeypatch, tmp_path):
     for doc in (from_cli, from_api):
         doc.pop("report_path"), doc.pop("slack")
     assert from_cli == from_api
+
+
+# --- secrets in the JSON documents ----------------------------------------------------------------------------
+
+
+def shape(value):
+    """Keys, list lengths, and every value that is not text."""
+    if isinstance(value, dict):
+        return {k: shape(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [shape(v) for v in value]
+    return str if isinstance(value, str) else value
+
+
+def timestamps(value):
+    if isinstance(value, dict):
+        return [t for v in value.values() for t in timestamps(v)]
+    if isinstance(value, list):
+        return [t for v in value for t in timestamps(v)]
+    return [value] if isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", value) else []
+
+
+@pytest.mark.parametrize("password", [
+    pytest.param("mirqab", id="part of a key"),
+    pytest.param("orders", id="a table name"),
+    pytest.param("2026", id="part of every timestamp"),
+    pytest.param("true", id="a JSON literal"),
+    pytest.param("null", id="the other JSON literal"),
+    pytest.param("confirmed", id="a status the schema fixes"),
+    pytest.param("0.9.", id="part of the version"),
+    pytest.param('quo"te\\d', id="characters JSON escapes"),
+])
+def test_masking_a_secret_keeps_the_document_valid(password, capsys):
+    cfg = Config(source_type="postgres", postgres_dsn=f"host=db user=reader password={password} dbname=shop")
+    if '"' in password:
+        cfg = Config(source_type="postgres", slack_token=password)
+    review = full_review()
+    review.delivery.error = f"login failed with {password} for reader"
+    original = export.review_to_dict(review)
+    cli._emit(review, cfg)
+    embedded = export.EMBEDDED.search(export.embedded_review(review, cfg.secrets())).group(1)
+    for text in (capsys.readouterr().out, embedded):
+        doc = json.loads(text)
+        VALIDATOR.validate(doc)
+        assert shape(doc) == shape(original)
+        assert timestamps(doc) == timestamps(original) and timestamps(doc)
+        assert doc["mirqab_version"] == original["mirqab_version"]
+        assert doc["slack"]["error"] == "login failed with **** for reader"
+
+
+@pytest.mark.parametrize("name", ["review.schema.json", "compare.schema.json"])
+def test_every_key_with_a_fixed_set_of_values_is_left_unmasked(name):
+    schema = json.loads((Path(__file__).resolve().parent.parent / "docs" / name).read_text())
+
+    def fixed(node):
+        if isinstance(node, list):
+            return {k for v in node for k in fixed(v)}
+        if not isinstance(node, dict):
+            return set()
+        here = {k for k, v in node.get("properties", {}).items() if isinstance(v, dict) and "enum" in v}
+        return here | {k for v in node.values() for k in fixed(v)}
+
+    assert fixed(schema) and fixed(schema) <= FIXED_VALUE_KEYS

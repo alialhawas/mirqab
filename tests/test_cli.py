@@ -49,7 +49,7 @@ def test_run_dry_run_end_to_end(env):
         result.output
     assert (tmp / "report-details.html").read_text(encoding="utf-8").startswith("<!doctype html>")
     assert 'class="slide cover active"' in (tmp / "report-slides.html").read_text(encoding="utf-8")
-    assert "nothing was sent" in result.output
+    assert "nothing was posted to Slack" in result.output
     assert "hunter2" not in result.output and TOKEN not in result.output
     markdown = out.read_text()
     assert "`index_then_filter`" in markdown
@@ -360,3 +360,27 @@ def test_output_names_the_markdown_report_the_slides_and_the_html_report_side_by
                                                 Path("report-details.html"))
     assert cli.report_paths(Path("out/v1.2")) == (Path("out/v1.2.md"), Path("out/v1.2-slides.html"),
                                                   Path("out/v1.2-details.html"))
+
+
+def test_compare_json_stays_valid_when_a_secret_matches_its_text(monkeypatch, capsys):
+    import json
+    from pathlib import Path
+
+    import jsonschema
+    import typer
+
+    from mirqab.models import CompareStatement, Comparison
+
+    before, after = (CompareStatement(f"SELECT {n}", "SELECT", "file", []) for n in (1, 2))
+    comparison = Comparison("101", "shop", "fake://demo", "17.2", NOW, before, after,
+                            sentence="could not connect with mirqab")
+    config = Config(source_type="postgres", postgres_dsn="postgresql://reader:mirqab@db/shop", slack_token="2026",
+                    llm_api_key="null", trial_dsn="postgresql://t:untested@staging/shop")
+    monkeypatch.setattr(cli, "_compare", lambda *args: (comparison, config))
+    with pytest.raises(typer.Exit):
+        cli.compare(queryid="101", after="-", json_out=True)
+    doc = json.loads(capsys.readouterr().out)
+    schema = Path(__file__).resolve().parent.parent / "docs" / "compare.schema.json"
+    jsonschema.Draft202012Validator(json.loads(schema.read_text())).validate(doc)
+    assert doc["mirqab_version"] and doc["generated_at"].startswith("2026-")
+    assert doc["sentence"] == "could not connect with ****"

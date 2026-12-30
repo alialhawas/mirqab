@@ -1,10 +1,12 @@
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import jsonschema
 import pytest
 from fakes import TRIAL_STATS, FakeSource, FakeTrialDatabase, demo_responses, readonly_row, stmt_row
+from psycopg import pq
 from typer.testing import CliRunner
 
 import mirqab
@@ -13,7 +15,16 @@ from mirqab import compare as C
 from mirqab import production_run as P
 from mirqab import trial as T
 from mirqab.compare_report import comparison_to_dict, render_comparison
-from mirqab.config import CompareSettings, Config, ConfigError, TrialSettings, load_config, save_config, to_toml
+from mirqab.config import (
+    CompareSettings,
+    Config,
+    ConfigError,
+    TrialSettings,
+    dsn_target,
+    load_config,
+    save_config,
+    to_toml,
+)
 from mirqab.models import (
     COMPARE_IMPROVED,
     COMPARE_NOT_EQUIVALENT,
@@ -28,7 +39,7 @@ from mirqab.models import (
     PlanOutline,
     SideMeasurement,
 )
-from mirqab.sources.base import Source, UnsafeQueryError
+from mirqab.sources.base import Source, SourceError, UnsafeQueryError
 from mirqab.sources.metabase import MEASURED_RUN_REFUSAL
 from mirqab.sources.postgres import PostgresSource
 
@@ -397,10 +408,27 @@ class _Cursor:
         return [{"QUERY PLAN": [joined(30, 0.4)]}]
 
 
+class _Prepared:
+    def __init__(self, refusal: str):
+        self.status = pq.ExecStatus.FATAL_ERROR if refusal else pq.ExecStatus.COMMAND_OK
+        self.fields = {pq.DiagnosticField.SQLSTATE: b"42601", pq.DiagnosticField.MESSAGE_PRIMARY: refusal.encode()}
+
+    def error_field(self, field) -> bytes | None:
+        return self.fields.get(field)
+
+
 class _Connection:
-    def __init__(self):
+    def __init__(self, refusal: str = ""):
         self.executed: list[str] = []
         self.rolled_back: list[bool] = []
+        self.prepared: list[bytes] = []
+        self.refusal = refusal
+        self.info = SimpleNamespace(encoding="utf-8")
+        self.pgconn = SimpleNamespace(prepare=self._prepare)
+
+    def _prepare(self, name: bytes, command: bytes) -> _Prepared:
+        self.prepared.append(command)
+        return _Prepared(self.refusal)
 
     def transaction(self, force_rollback: bool = False):
         self.rolled_back.append(force_rollback)
@@ -417,6 +445,16 @@ def test_a_direct_connection_bounds_the_production_run_with_statement_timeout():
     assert source.query_measured(text, timeout_ms=2_500) == [{"QUERY PLAN": [joined(30, 0.4)]}]
     assert conn.executed == ["SET TRANSACTION READ ONLY", "SET LOCAL statement_timeout = 2500", text]
     assert conn.rolled_back == [True]
+
+
+def test_a_text_the_server_does_not_parse_as_one_statement_is_not_run_as_a_measured_query():
+    source = object.__new__(PostgresSource)
+    source._conn = conn = _Connection("cannot insert multiple commands into a prepared statement")
+    text = P.MEASURED_PREFIX + "SELECT count(*) FROM orders WHERE id = 5"
+    with pytest.raises(SourceError, match="multiple commands"):
+        source.query_measured(text)
+    assert conn.prepared == [text.encode()]
+    assert conn.executed == [] and conn.rolled_back == []
 
 
 def test_a_source_that_cannot_bound_the_run_refuses_it_before_sending_anything():
@@ -624,7 +662,8 @@ def test_library_api_checks_read_only_access(staging, monkeypatch):
 @pytest.fixture
 def cli_env(tmp_path, monkeypatch, staging):
     config = tmp_path / "config.toml"
-    save_config(Config(source_type="postgres", trial=TrialSettings(confirmed_not_production=True)), config)
+    trial = TrialSettings(confirmed_not_production=True, confirmed_target=dsn_target(TRIAL_DSN))
+    save_config(Config(source_type="postgres", trial=trial), config)
     monkeypatch.setenv("MIRQAB_POSTGRES_DSN", DSN)
     monkeypatch.setenv("MIRQAB_TRIAL_DSN", TRIAL_DSN)
     holder = {"source": prod_source()}

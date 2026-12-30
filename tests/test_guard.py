@@ -2,6 +2,7 @@ import pytest
 from fakes import FakeSource
 
 from mirqab.sources.base import UnsafeQueryError, check_read_only
+from mirqab.sqllex import mask_sql, split_comments
 
 ALLOWED = [
     "SELECT 1",
@@ -83,3 +84,65 @@ def test_source_applies_guard_before_executing():
     with pytest.raises(UnsafeQueryError):
         source.query("DELETE FROM t")
     assert source.queries == []
+
+
+SAME_LEXER_REFUSED = {
+    "stacked statements between two identifiers ending in $$": (
+        "EXPLAIN (GENERIC_PLAN, FORMAT JSON) SELECT 1 AS é$$; COMMIT; BEGIN READ WRITE; DELETE FROM t; COMMIT; "
+        "SELECT 1 AS é$$", "more than one statement"),
+    "call between two identifiers ending in $$": (
+        "SELECT id AS é$$, pg_terminate_backend(id) AS é$$ FROM t", "pg_terminate_backend"),
+    "identifier starting with a symbol that is no letter": (
+        "SELECT id AS €$$, pg_terminate_backend(id) AS €$$ FROM t", "pg_terminate_backend"),
+    "identifier ending in a tagged quote": (
+        "SELECT id AS é$a$, pg_terminate_backend(id) AS é$a$ FROM t", "pg_terminate_backend"),
+    "carriage return ends a comment": (
+        "SELECT count(*) --x\r, pg_terminate_backend(1)\nFROM t", "pg_terminate_backend"),
+    "dollar quote with a non-ASCII tag holding a quote": (
+        "SELECT $é$'$é$, pg_terminate_backend(1) --'", "pg_terminate_backend"),
+    "escape string continued on the next line": (
+        "SELECT E'a'\n'\\'', pg_terminate_backend(1) --'", "pg_terminate_backend"),
+    "escape string continued after a comment and a carriage return": (
+        "SELECT E'a' -- c\r -- d\n '\\'', pg_terminate_backend(1) --'", "pg_terminate_backend"),
+    "escape string continued twice": (
+        "SELECT e'a'\n'b'\r\n'\\'', pg_terminate_backend(1) --'", "pg_terminate_backend"),
+    "escape string right after a number": (
+        "SELECT 1e'\\'', pg_terminate_backend(1) --'", "pg_terminate_backend"),
+    "keyword right after a number": ("SELECT 1INTO new_table FROM t", "INTO"),
+    "row lock right after a number": ("SELECT id FROM t LIMIT 1FOR SHARE", "locks rows"),
+}
+
+SAME_LEXER_ALLOWED = {
+    "identifier with a dollar sign": "SELECT a$b, a$$ FROM t",
+    "write keyword inside a longer identifier": "SELECT step1update, éDELETE, delete$1 FROM t",
+    "dollar-quoted string without a tag": "SELECT $$; DELETE FROM t; nextval('s')$$ AS x",
+    "dollar-quoted string with a tag": "SELECT $a$; DELETE $$ FROM t; nextval('s')$a$ AS x",
+    "dollar-quoted string with a non-ASCII tag": "SELECT $é$; DELETE FROM t$é$ AS x",
+    "comment marker inside a literal": "SELECT '-- ; DELETE' AS x, 'nextval(' AS y FROM t",
+    "non-ASCII text inside a literal": "SELECT 'é$$; DELETE FROM t; $$ مرحبا' AS é FROM t",
+    "CRLF line endings": "SELECT id -- the ; id\r\nFROM t\r\nWHERE a = 'x'\r\n",
+    "backslash in an ordinary string": "SELECT 'a\\' AS x, 'nextval(1); b' AS y",
+    "ordinary string continued on the next line": "SELECT 'a'\n'b\\' AS x, '; DELETE' AS y",
+    "new string after an escape string on the same line": "SELECT E'a', '\\' AS x, '; DELETE' AS y",
+    "literal continued on the next line": "SELECT E'\\'; DELETE'\n'\\'; DELETE' AS x",
+}
+
+
+@pytest.mark.parametrize(("sql", "reason"), SAME_LEXER_REFUSED.values(), ids=SAME_LEXER_REFUSED)
+def test_text_postgresql_runs_is_not_hidden_from_the_guard(sql, reason):
+    with pytest.raises(UnsafeQueryError, match=reason):
+        check_read_only(sql)
+
+
+@pytest.mark.parametrize("sql", SAME_LEXER_ALLOWED.values(), ids=SAME_LEXER_ALLOWED)
+def test_text_postgresql_does_not_run_is_masked(sql):
+    check_read_only(sql)
+
+
+def test_masking_keeps_every_position():
+    sql = "SELECT é$$, $é$q$é$, E'a'\r\n'\\'' --c\r, x\nFROM t"
+    assert mask_sql(sql) == "SELECT é$$, $é$ $é$, E' '\r\n'  '    \r, x\nFROM t"
+
+
+def test_a_carriage_return_ends_a_leading_and_a_trailing_comment():
+    assert split_comments("-- a\rSELECT 1 --b\r, 2 -- c") == (["a"], "SELECT 1 --b\r, 2", ["c"])

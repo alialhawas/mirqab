@@ -15,7 +15,7 @@ import sqlglot
 from sqlglot import exp
 
 from mirqab.sources.base import Source, SourceError, UnsafeQueryError, check_read_only
-from mirqab.sqllex import mask_sql
+from mirqab.sqllex import IDENT_CHAR, IDENT_START, fold, mask_sql
 
 MEASURED_PREFIX = "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "
 
@@ -54,9 +54,9 @@ with recursive materialized escape collate table only group order partition rows
 current unbounded window ordinality sets to at zone fetch first next
 """.split())
 
-_IDENT = r'(?:"(?:[^"]|"")+"|[A-Za-z_][\w$]*)'
-_CALL = re.compile(rf'(?<![\w$."])(?P<qualifier>(?:{_IDENT}\s*\.\s*)*)(?P<name>{_IDENT})\s*\(')
-_WORD_BEFORE = re.compile(r"(::|[A-Za-z_][\w$]*)\s*$")
+_IDENT = rf'(?:"(?:[^"]|"")+"|[{IDENT_START}][{IDENT_CHAR}]*)'
+_CALL = re.compile(rf'(?<![{IDENT_CHAR}."])(?P<qualifier>(?:{_IDENT}\s*\.\s*)*)(?P<name>{_IDENT})\s*\(')
+_WORD_BEFORE = re.compile(rf"(::|[{IDENT_START}][{IDENT_CHAR}]*)\s*$")
 _REFUSED_NODES = tuple(getattr(exp, name) for name in (
     "Insert", "Update", "Delete", "Merge", "Into", "Lock", "Command", "Create", "Drop", "Alter", "TruncateTable",
     "Copy", "Grant", "Use", "Transaction", "Commit", "Rollback") if hasattr(exp, name))
@@ -73,7 +73,7 @@ SELECT p.proname::text AS name, n.nspname::text AS schema, p.provolatile::text A
 
 
 def _name(token: str) -> str:
-    return token[1:-1].replace('""', '"') if token.startswith('"') else token.lower()
+    return token[1:-1].replace('""', '"') if token.startswith('"') else fold(token)
 
 
 def called_functions(sql: str) -> list[tuple[str | None, str]]:
@@ -85,10 +85,10 @@ def called_functions(sql: str) -> list[tuple[str | None, str]]:
         name = m.group("name")
         parts = re.findall(_IDENT, m.group("qualifier"))
         schema = ".".join(_name(part) for part in parts) if parts else None
-        if schema is None and not name.startswith('"') and name.lower() in _KEYWORDS:
+        if schema is None and not name.startswith('"') and fold(name) in _KEYWORDS:
             continue
         before = _WORD_BEFORE.search(masked[:m.start()])
-        if before is not None and (before.group(1) == "::" or before.group(1).upper() == "AS"):
+        if before is not None and (before.group(1) == "::" or fold(before.group(1)) == "as"):
             continue
         found.append((schema, _name(name)))
     return found

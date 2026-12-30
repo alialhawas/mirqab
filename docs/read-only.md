@@ -13,8 +13,12 @@ Mirqab never writes to the database it reviews. It only reads it.
   `U&"nextv\0061l"('s')` calls `nextval` without the name appearing in the text. Only the statement's own
   tokens count: `U&` inside an ordinary string literal, a comment or a quoted identifier is left alone. The
   production guard, the trial write allowlist and the candidate-index check refuse them too.
-- A direct connection also sets `default_transaction_read_only = on`, `statement_timeout = '60s'`
-  and `application_name = 'mirqab'`.
+- The guard reads the text the way PostgreSQL's lexer does: any non-ASCII character can be part of an identifier
+  (`é$$` is one name, not the start of a dollar-quoted string), a `--` comment ends at a line feed or a carriage
+  return, and a string continued on the next line keeps its escape mode.
+- A direct connection also sets `default_transaction_read_only = on`, `standard_conforming_strings = on`,
+  `statement_timeout = '60s'` and `application_name = 'mirqab'`. Before each statement that passed the guard, it has
+  the server parse the text as one prepared statement, which PostgreSQL refuses when the text holds several.
 - Plans use `EXPLAIN (GENERIC_PLAN, FORMAT JSON)` or plain `EXPLAIN (FORMAT JSON)`; neither runs the
   statement.
 
@@ -232,8 +236,21 @@ Mirqab stops, and `init` writes no config, when the role:
 
 - is a superuser, or has `CREATEDB`, `CREATEROLE`, `REPLICATION` or `BYPASSRLS`;
 - is a member of `pg_write_all_data`, `pg_write_server_files` or `pg_execute_server_program`;
+- is a member, directly or through another role, of a role that is a superuser or has one of the attributes above;
 - has `CREATE` on the database, or on any non-system schema;
-- can `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` on any table, or owns any table.
+- can `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` on any table, view or foreign table (writing to a simple view changes
+  the table behind it), or `INSERT` or `UPDATE` any single column of one;
+- has `USAGE` or `UPDATE` on any sequence (`nextval` and `setval` change it; `SELECT` is fine);
+- owns any table, view, materialized view, foreign table or sequence.
+
+Privileges and ownership count for every role the login is a member of, also without `INHERIT`, because `SET ROLE`
+reaches them. System schemas are not checked. The check cannot see what a `SECURITY DEFINER` function does: one that
+the role may execute can write with its owner's rights.
+
+Mirqab also stops when `standard_conforming_strings` is `off` in the session it reads through, because a backslash in
+an ordinary string could then hide part of a statement from the guard. A direct connection turns it on itself. Through
+Metabase, run `ALTER ROLE <role> SET standard_conforming_strings = on;` for the role Metabase connects with, and
+reconnect.
 
 `TEMP`, `pg_read_all_stats`, `pg_read_all_data` and `pg_monitor` are read-only and allowed. Through
 Metabase, Mirqab also checks the API key: a key in the Administrators group is refused

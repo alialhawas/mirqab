@@ -80,6 +80,18 @@ SELECT current_database() AS db,
        inet_server_port() AS port,
        pg_is_in_recovery() AS in_recovery"""
 
+STANDBY_POSITION_SQL = """/* mirqab:standby_position */
+SELECT (pg_control_system()).system_identifier::text AS system_identifier,
+       greatest((pg_control_checkpoint()).timeline_id,
+                (pg_control_recovery()).min_recovery_end_timeline,
+                (SELECT max(received_tli) FROM pg_stat_wal_receiver)) AS timeline,
+       pg_last_wal_replay_lsn()::text AS lsn"""
+
+TRIAL_POSITION_SQL = """/* mirqab:trial_position */
+SELECT (pg_control_system()).system_identifier::text AS system_identifier,
+       ('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)::int AS timeline,
+       pg_current_wal_lsn()::text AS lsn"""
+
 TABLES_SQL = """/* mirqab:trial_tables */
 SELECT count(*)::int AS total,
        (count(*) FILTER (WHERE pg_has_role(c.relowner, 'USAGE')
@@ -495,6 +507,14 @@ def _explain_output(rows: list[dict]) -> dict:
     return value
 
 
+def _drop_index(schema: str, name: str) -> sql.Composed:
+    return sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(sql.Identifier(schema, name))
+
+
+def _drop_statistics(schema: str, name: str) -> sql.Composed:
+    return sql.SQL("DROP STATISTICS IF EXISTS {}").format(sql.Identifier(schema, name))
+
+
 class TrialDatabase:
     """A connection to the trial database that can only read, explain, and create or drop a trial index."""
 
@@ -505,8 +525,8 @@ class TrialDatabase:
         self._conn = conn
         self.settings = settings
         self.host = host
-        self._created: set[str] = set()
-        self._created_statistics: dict[tuple[str, str], tuple[str, str]] = {}
+        self._created: dict[str, str] = {}
+        self._created_statistics: dict[tuple[str, str], tuple[str, str] | None] = {}
         self._progress_dsn: str | None = None
         self._indexes: dict[str, list[dict]] = {}
         self.plan_indexes: set[str] = set()
@@ -530,6 +550,7 @@ class TrialDatabase:
     def _prepare(self) -> None:
         self._execute("SET application_name = 'mirqab-trial'")
         self._execute("SET default_transaction_read_only = on")
+        self._execute("SET standard_conforming_strings = on")
         self._set_timeout(self.settings.statement_timeout_ms)
 
     def __enter__(self):
@@ -578,7 +599,7 @@ class TrialDatabase:
             raise UnsafeQueryError(f"refusing an index on system schema {schema}")
         name = TRIAL_PREFIX + secrets.token_hex(4)
         statement = candidate.statement(name, schema)
-        self._created.add(name)
+        self._created[name] = schema
         self.last_build_wait = None
         watch = BuildWait(self._progress_dsn, self._conn.info.backend_pid).start() \
             if self._progress_dsn and self._conn is not None else None
@@ -597,9 +618,9 @@ class TrialDatabase:
         if not _TRIAL_NAME.fullmatch(name or ""):
             raise UnsafeQueryError(f"refusing to drop {name}: not a Mirqab trial index")
         for row in self.query(sql.SQL(LOCATE_SQL).format(name=sql.Literal(name))):
-            self._write(sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(
-                sql.Identifier(str(row["schema"]), name)))
-        self._created.discard(name)
+            self._created[name] = str(row["schema"])
+            self._write(_drop_index(str(row["schema"]), name))
+        self._created.pop(name, None)
 
     def leftover_indexes(self) -> list[str]:
         return [str(r["name"]) for r in self.query(LEFTOVERS_SQL) if _TRIAL_NAME.fullmatch(str(r["name"]))]
@@ -642,7 +663,8 @@ class TrialDatabase:
         """Drop a trial statistics object; with `table`, ANALYZE that table again afterwards."""
         if not _TRIAL_NAME.fullmatch(name or ""):
             raise UnsafeQueryError(f"refusing to drop {name}: not Mirqab trial statistics")
-        self._write(sql.SQL("DROP STATISTICS IF EXISTS {}").format(sql.Identifier(schema, name)))
+        self._created_statistics.setdefault((schema, name), table)
+        self._write(_drop_statistics(schema, name))
         self._created_statistics.pop((schema, name), None)
         if table is not None:
             self._analyze(*table)
@@ -654,13 +676,27 @@ class TrialDatabase:
     def _analyze(self, schema: str, table: str) -> None:
         self._write(sql.SQL("ANALYZE {}").format(sql.Identifier(schema, table)))
 
+    def undropped(self) -> dict[str, str]:
+        """Trial objects that could not be dropped, or not yet, and the statement that removes each."""
+        drops = {name: _drop_index(schema, name) for name, schema in self._created.items()}
+        drops |= {name: _drop_statistics(schema, name) for schema, name in self._created_statistics}
+        return {name: drop.as_string(None) + ";" for name, drop in drops.items()}
+
     def close(self) -> None:
+        try:
+            self._drop_remaining()
+        except BaseException:
+            self._drop_remaining()
+            raise
+        finally:
+            if self._conn is not None:
+                self._conn.close()
+
+    def _drop_remaining(self) -> None:
         for name in list(self._created):
             self._drop_quietly(name)
         for schema, name in list(self._created_statistics):
             self._drop_statistics_quietly(schema, name)
-        if self._conn is not None:
-            self._conn.close()
 
     def _drop_statistics_quietly(self, schema: str, name: str) -> None:
         table = self._created_statistics.get((schema, name))
@@ -799,6 +835,8 @@ def same_server(reviewed: dict, trial: dict) -> bool:
 
 
 SAME_DATABASE = "the trial database is the database being reviewed"
+MAYBE_PRIMARY = ("the reviewed database is a standby and the trial database may be its primary; review the primary "
+                 "directly, or use a trial database that is not that cluster's primary")
 
 
 @dataclass
@@ -825,9 +863,41 @@ def compare_instances(source: Source, db: TrialDatabase) -> Comparison:
                                f"(database {a.get('db')}); building a trial index there uses that server's disk "
                                "and CPU.")
     if collect.to_bool(a.get("in_recovery")):
-        result.warnings.append("The reviewed database is a standby, so Mirqab cannot tell whether the trial "
-                               "database is its primary. Make sure it is not.")
+        result.problem, note = standby_check(source, db)
+        if note:
+            result.warnings.append(note)
     return result
+
+
+def standby_check(source: Source, db: TrialDatabase) -> tuple[str, str]:
+    """For a reviewed standby: (problem, note). The problem is empty only when the trial database cannot be the
+    primary it replicates from: its timeline is older than the standby's, or its position is behind what the standby
+    has replayed. A newer timeline proves nothing, because a failover the standby has not followed yet looks the same.
+    The standby is read first: a primary's position only grows, so one read later and still behind the standby is not
+    its primary."""
+    try:
+        standby, trial = source.query(STANDBY_POSITION_SQL)[0], db.query(TRIAL_POSITION_SQL)[0]
+        system, trial_system = str(standby["system_identifier"] or ""), str(trial["system_identifier"] or "")
+        if system and trial_system and system != trial_system:
+            return "", ""
+        if not system or not trial_system:
+            return MAYBE_PRIMARY, ""
+        timeline, trial_timeline = int(standby["timeline"]), int(trial["timeline"])
+        lsn, trial_lsn = parse_lsn(standby["lsn"]), parse_lsn(trial["lsn"])
+        if trial_timeline < timeline:
+            return "", ("The reviewed database is a standby. The trial database is a copy of the same cluster on "
+                        "an older timeline, so it is not that standby's primary.")
+        if trial_lsn < lsn:
+            return "", ("The reviewed database is a standby. The trial database is a copy of the same cluster and is "
+                        "behind that standby, so it is not its primary.")
+    except Exception:
+        pass
+    return MAYBE_PRIMARY, ""
+
+
+def parse_lsn(text: str) -> int:
+    high, low = str(text).split("/")
+    return (int(high, 16) << 32) + int(low, 16)
 
 
 @dataclass
@@ -1485,10 +1555,16 @@ def _run_trials(review: Review, cfg: Config, source: Source) -> TrialSummary:
                            statistics=sum(1 for f in candidates if f.statistics is not None),
                            statistics_distinct=len({f.statistics.sql for f in candidates if f.statistics is not None}))
     review.trial = summary
+    hidden = cfg.secrets()
+    if refusal := cfg.trial_refusal():
+        summary.reason = redact(refusal, hidden)
+        for f in candidates:
+            _untested(f, summary.reason)
+        return summary
     if not candidates:
         summary.reason = "no finding has a candidate index or statistics candidate"
         return summary
-    hidden = cfg.secrets()
+    blocked = ""
     try:
         db = open_trial(cfg.trial_dsn, cfg.trial)
     except Exception as exc:
@@ -1528,7 +1604,7 @@ def _run_trials(review: Review, cfg: Config, source: Source) -> TrialSummary:
                     if f.trial.tested:
                         summary.tested += 1
                         f.trial.schema_difference = schema_difference(db, f)
-                if f.statistics is not None:
+                if f.statistics is not None and not db.undropped():
                     db.plan_indexes = set()
                     try:
                         f.statistics.trial = trial_statistics(db, f, check)
@@ -1538,6 +1614,10 @@ def _run_trials(review: Review, cfg: Config, source: Source) -> TrialSummary:
                     if f.statistics.trial.tested:
                         summary.statistics_tested += 1
                         f.statistics.trial.schema_difference = schema_difference(db, f)
+                if undropped := db.undropped():
+                    blocked = (f"not tested, because {fmt.and_(list(undropped))} from an earlier trial could not be "
+                               "dropped")
+                    break
     except Exception as exc:
         summary.reason = redact(str(exc) or type(exc).__name__, hidden)
     finally:
@@ -1545,6 +1625,9 @@ def _run_trials(review: Review, cfg: Config, source: Source) -> TrialSummary:
             db.close()
         except Exception:
             pass
+    for name, statement in db.undropped().items():
+        summary.warnings.append(f"{name} could not be dropped and may still exist on the trial database. Remove it "
+                                f"there with: {statement}")
     for f in candidates:
-        _untested(f, summary.reason or "the trial did not run", summary.database)
+        _untested(f, summary.reason or blocked or "the trial did not run", summary.database)
     return summary

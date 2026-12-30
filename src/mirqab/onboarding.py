@@ -14,7 +14,16 @@ from rich.table import Table
 from mirqab import collect, fmt, readonly
 from mirqab import hypothetical as hypo_mod
 from mirqab import llm as llm_mod
-from mirqab.config import ENV_SECRETS, MEASURE_ALL, MEASURE_OFF, Config, ConfigError, ReviewSettings, redact
+from mirqab.config import (
+    ENV_SECRETS,
+    MEASURE_ALL,
+    MEASURE_OFF,
+    TRIAL_RECONFIRM,
+    Config,
+    ConfigError,
+    ReviewSettings,
+    redact,
+)
 from mirqab.models import HypopgSummary, ServerInfo, StoredReview
 from mirqab.readonly import ReadOnlyReport
 from mirqab.sources import make_source, source_name
@@ -35,7 +44,8 @@ Read-only: it never changes the database it reviews.
 The path:
   1. mirqab init            connect a read-only role, Slack and an optional LLM
   2. mirqab check           test the connection and privileges
-  3. mirqab run --dry-run   preview a review; nothing is sent
+  3. mirqab run --dry-run   preview a review; nothing is posted to Slack
+                            (a configured LLM is still used; --no-llm turns it off)
   4. mirqab snapshot        daily; `mirqab schedule` prints a cron line
   5. first full review      after {period} days of snapshots; `mirqab status` tracks it
 """
@@ -44,7 +54,8 @@ NOT_SET_UP_HINT = ("Run `mirqab init` for a guided set-up, or set MIRQAB_POSTGRE
                    "string (and MIRQAB_SLACK_WEBHOOK_URL to post to Slack). `mirqab status` shows what is missing.")
 
 NEXT_COMMANDS = [
-    ("mirqab run --dry-run", "preview the first review; nothing is sent"),
+    ("mirqab run --dry-run", "preview the first review; nothing is posted to Slack (a configured LLM is still used "
+                               "unless you add --no-llm)"),
     ("mirqab snapshot", "store today's counters; then daily"),
     ("mirqab schedule", "print a cron line and a GitHub Actions workflow for the daily snapshot"),
     ("mirqab status", "see where you stand at any time"),
@@ -270,6 +281,8 @@ def _llm_item(cfg: Config) -> Item:
 def trial_text(cfg: Config) -> str:
     if cfg.trial_configured():
         return f"on: staging database at {describe_host(cfg.trial_dsn)}"
+    if refusal := cfg.trial_refusal():
+        return f"not run: {refusal}"
     if cfg.trial.confirmed_not_production:
         return "turned on, but no DSN"
     return "off"
@@ -279,6 +292,8 @@ def _trial_item(cfg: Config) -> Item:
     text = trial_text(cfg)
     if cfg.trial_configured():
         return Item("trial", "Staging trial (optional)", OK, text, "`mirqab check` tests the staging database")
+    if mismatch := cfg.trial_mismatch():
+        return Item("trial", "Staging trial (optional)", OPTIONAL, f"not run: {mismatch}", TRIAL_RECONFIRM)
     if cfg.trial.confirmed_not_production:
         return Item("trial", "Staging trial (optional)", OPTIONAL, text, "set MIRQAB_TRIAL_DSN")
     return Item("trial", "Staging trial (optional)", OPTIONAL, text)

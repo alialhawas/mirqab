@@ -1,6 +1,7 @@
 from urllib.parse import quote
 
 import psycopg
+from psycopg import pq
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 
@@ -8,9 +9,13 @@ from mirqab.sources.base import Source, SourceError
 
 SESSION_SETTINGS = (
     "SET default_transaction_read_only = on",
+    "SET standard_conforming_strings = on",
     "SET statement_timeout = '60s'",
     "SET application_name = 'mirqab'",
 )
+
+# Raised for `$n` in one statement whose type cannot be told, which a plain `EXPLAIN (GENERIC_PLAN)` may still accept.
+_UNTYPED_PARAMETER = (b"42P18", b"42P08")
 
 
 def describe_dsn(dsn: str) -> str:
@@ -40,6 +45,7 @@ class PostgresSource(Source):
 
     def _execute(self, sql: str) -> list[dict]:
         try:
+            self._require_one_statement(sql)
             with self._conn.cursor() as cur:
                 cur.execute(sql)
                 if cur.description is None:
@@ -48,8 +54,21 @@ class PostgresSource(Source):
         except psycopg.Error as exc:
             raise SourceError(_message(exc)) from None
 
+    def _require_one_statement(self, sql: str) -> None:
+        """Have the server parse `sql` as one prepared statement, which it refuses for several. psycopg sends a text
+        without parameters with the simple query protocol, where the server runs every statement in it; the extended
+        protocol cannot run `EXPLAIN (GENERIC_PLAN)` of a text with `$n`."""
+        result = self._conn.pgconn.prepare(b"", sql.encode(self._conn.info.encoding))
+        if result.status == pq.ExecStatus.COMMAND_OK:
+            return
+        if result.error_field(pq.DiagnosticField.SQLSTATE) in _UNTYPED_PARAMETER:
+            return
+        message = result.error_field(pq.DiagnosticField.MESSAGE_PRIMARY)
+        raise psycopg.OperationalError(message.decode(errors="replace") if message else result.get_error_message())
+
     def _execute_measured(self, sql: str, timeout_ms: int) -> list[dict]:
         try:
+            self._require_one_statement(sql)
             with self._conn.transaction(force_rollback=True), self._conn.cursor() as cur:
                 cur.execute("SET TRANSACTION READ ONLY")
                 cur.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")

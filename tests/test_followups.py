@@ -8,6 +8,7 @@ import jsonschema
 import pytest
 from client_fixtures import full_review
 from fakes import (
+    APPLIED_SINCE,
     DAYS,
     NOW,
     ORDERS_PR,
@@ -16,6 +17,7 @@ from fakes import (
     SOURCE_KEY,
     demo_indexes,
     demo_source,
+    demo_statements,
     index_row,
     previous_indexes,
     previous_review,
@@ -49,11 +51,13 @@ from mirqab.models import (
     Followup,
     PerCall,
     PeriodStatement,
+    Snapshot,
     StatsReset,
     StoredReview,
     StoredWrite,
 )
-from mirqab.pipeline import build_review
+from mirqab.pipeline import build_review, take_snapshot
+from mirqab.report_html import render_html
 from mirqab.report_markdown import (
     followup_bullets,
     followup_intro,
@@ -62,7 +66,7 @@ from mirqab.report_markdown import (
     reset_note,
     result_text,
 )
-from mirqab.report_slack import MORE_IN_THREAD, SLACK_LIMIT, pr_link, render_slack
+from mirqab.report_slack import MORE_IN_THREAD, SLACK_LIMIT, STYLE_SHORT, pr_link, render_slack
 from mirqab.sources import source_name
 from mirqab.state import SCHEMA, StateStore, pick_previous_review
 
@@ -71,9 +75,16 @@ SCHEMA_DOC = json.loads((Path(__file__).resolve().parent.parent / "docs" / "revi
 DSN = "postgresql://reader:hunter2hunter2@db.internal:5432/shop"
 
 
+def index_seen_before_the_reset(store):
+    """A snapshot between the previous review and the statistics reset that already lists the demo's new indexes, so
+    all the numbers after come from calls made with them."""
+    store.save(Snapshot(PREVIOUS_AT + timedelta(hours=12), None, [], SOURCE_KEY), demo_indexes())
+
+
 def review_with_history(source=None, previous: StoredReview | None = None, decisions: dict | None = None):
     store = StateStore(":memory:")
     remember_previous(store, previous, decisions)
+    index_seen_before_the_reset(store)
     review = build_review(source or demo_source(), CFG, store)
     return review, store
 
@@ -508,6 +519,202 @@ def test_worse_suggests_a_revert_and_improved_or_unapplied_do_not():
     assert not any(fu[r].revert_suggested for r in range(2, 7))
 
 
+# --- evidence needed for a revert -----------------------------------------------------------------------------
+
+
+START = NOW
+BEFORE = (100_000, 40.0, 5_000)
+SLOW, FAST = (51.4, 3_800), (0.1, 4)
+CONNECTION_INDEX = "IX_CheckoutSessions_ConnectionId"
+
+
+def reading(day, phases, index=None, writes=()):
+    """The demo database `day` days after START. Statement 101 ran the `phases` (calls, ms, blocks per call) since the
+    statistics reset, statement 107 the `writes` (calls, ms); `index` is the row of an index the team created."""
+    source = demo_source(START + timedelta(days=day), stats_reset=START - timedelta(days=DAYS))
+    rows = {r["queryid"]: r for r in demo_statements()}
+    calls = sum(p[0] for p in phases)
+    rows["101"].update(calls=calls, total_exec_time=sum(n * ms for n, ms, _ in phases), shared_blks_read=0,
+                       shared_blks_hit=sum(n * blocks for n, _, blocks in phases))
+    rows["107"].update(calls=sum(n for n, _ in writes), total_exec_time=sum(n * ms for n, ms in writes))
+    source.responses["statements"] = [rows["101"], rows["107"]]
+    source.responses["indexes"] = [r for r in source.responses["indexes"] if r["name"] not in APPLIED_SINCE]
+    if index is not None:
+        source.responses["indexes"].append(index)
+    return source
+
+
+def created(name=CONNECTION_INDEX, **kw):
+    return index_row(12, 1, "CheckoutSessions", name, ["ConnectionId"], **kw)
+
+
+def snapshot_of(store, source):
+    take_snapshot(source, server_info(source), store)
+
+
+def store_before_the_index(writes=()):
+    store = StateStore(":memory:")
+    finding = previous_review().findings[0]
+    finding.mean_ms, finding.blocks_per_call = BEFORE[1:]
+    remember_previous(store, previous_review(at=START, findings=[finding], writes=[
+        StoredWrite("app", "107", "CheckoutSessions", n, n * ms, DAYS) for n, ms in writes]), {})
+    snapshot_of(store, reading(0, [BEFORE], writes=writes))
+    return store
+
+
+def followed_up(store, source):
+    return next((fu for fu in build_review(source, CFG, store).followups if fu.queryid == "101"), None)
+
+
+@pytest.mark.parametrize("calls, result, reverted", [
+    (1, RESULT_TOO_EARLY, False),
+    (F.FOLLOWUP_MIN_CALLS - 1, RESULT_TOO_EARLY, False),
+    (F.FOLLOWUP_MIN_CALLS, RESULT_WORSE, True),
+], ids=["one call", "one call short", "enough calls"])
+def test_a_few_calls_are_too_early_to_judge(calls, result, reverted):
+    store = store_before_the_index()
+    snapshot_of(store, reading(0.5, [BEFORE], created()))
+    item = followed_up(store, reading(7, [BEFORE, (calls, *SLOW)], created()))
+    assert (item.status, item.result, item.revert_suggested) == (FOLLOWUP_APPLIED, result, reverted)
+    if result == RESULT_TOO_EARLY:
+        assert f"{F.FOLLOWUP_MIN_CALLS} calls" in result_text(item) and "3 days needed" not in result_text(item)
+
+
+@pytest.mark.parametrize("without, with_index, writes_before, writes_after", [
+    ((6_000, 60.0, 7_000), (1_000, *FAST), (), ()),
+    ((6_000, 40.0, 5_000), (1_000, *FAST), (28_000_000, 0.1), (14_000_000, 0.5)),
+], ids=["statement worse", "writes cost more than the reads save"])
+def test_a_window_that_starts_before_the_index_never_suggests_a_revert(without, with_index, writes_before,
+                                                                       writes_after):
+    before, after = [w for w in (writes_before,) if w], [w for w in (writes_after,) if w]
+    store = store_before_the_index(before)
+    item = followed_up(store, reading(7, [BEFORE, without, with_index], created(), [*before, *after]))
+    assert (item.status, item.result) == (FOLLOWUP_APPLIED, RESULT_TOO_EARLY)
+    assert item.before == PerCall(*BEFORE[1:])
+    assert item.after.mean_ms == pytest.approx((without[0] * without[1] + 1_000 * 0.1) / 7_000)
+    assert item.revert_sql is None and not item.writes_slower and item.notes == [F.MIXED_WINDOW_NOTE]
+    assert (item.writes is None) is (not after)
+
+
+@pytest.mark.parametrize("after_index", [SLOW, FAST], ids=["numbers rose", "numbers fell"])
+def test_a_window_that_starts_before_the_index_is_reported_as_too_early_everywhere(after_index):
+    store = store_before_the_index([(28_000_000, 0.1)])
+    review = build_review(reading(7, [BEFORE, (100, 60.0, 7_000), (7_000, *after_index)], created(),
+                                  [(28_000_000, 0.1), (14_000_000, 0.5)]), CFG, store)
+    (item,) = [fu for fu in review.followups if fu.queryid == "101"]
+    sentence = followup_sentence(item)
+    assert "too early to judge" in sentence and "before the index" in sentence
+    assert "days needed" not in sentence and "calls needed" not in sentence
+    digest = json.dumps(render_slack(review, STYLE_SHORT).blocks, ensure_ascii=False)
+    assert "🚨" not in digest and "📉" not in digest and "too early to judge" in digest
+    block = render_slack(review).summary.split("*Since the last review*")[1].split("\n\n")[0]
+    section = render_markdown(review).split("## Since the last review")[1].split("\n## ")[0]
+    evidence = llm.evidence(review)["since_last_review"][0]
+    assert evidence["result"] == RESULT_TOO_EARLY and evidence["writes_on_table_slower"] is False
+    for text in (sentence, block, section, render_html(review).split('id="followups"')[1].split("</section>")[0],
+                 evidence["result_sentence"]):
+        assert not re.search(r"\b(worse|improved|slower)\b", text)
+
+
+@pytest.mark.parametrize("seen, result", [(6, RESULT_TOO_EARLY), (2, RESULT_IMPROVED)])
+def test_the_window_starts_at_the_first_snapshot_with_the_index(seen, result):
+    store = store_before_the_index()
+    slow = (seen * 1_000, 60.0, 7_000)
+    snapshot_of(store, reading(seen - 0.5, [BEFORE, slow]))
+    snapshot_of(store, reading(seen, [BEFORE, slow], created()))
+    snapshot_of(store, reading(seen + 0.5, [BEFORE, slow, (500, *FAST)], created()))
+    item = followed_up(store, reading(7, [BEFORE, slow, ((7 - seen) * 1_000, *FAST)], created()))
+    assert item.result == result and item.revert_sql is None and F.MIXED_WINDOW_NOTE not in item.notes
+    assert item.after == PerCall(pytest.approx(0.1), 4) and item.after_since == START + timedelta(days=seen)
+
+
+@pytest.mark.parametrize("clean, result, reverted", [(FAST, RESULT_IMPROVED, False), (SLOW, RESULT_WORSE, True)])
+def test_an_index_too_new_to_judge_is_judged_once_at_the_next_review(clean, result, reverted):
+    store = store_before_the_index()
+    phases = [BEFORE, (6_000, 60.0, 7_000), (1_000, *clean)]
+    assert followed_up(store, reading(7, phases, created())).notes == [F.MIXED_WINDOW_NOTE]
+    phases.append((14_000, *clean))
+    item = followed_up(store, reading(21, phases, created()))
+    assert (item.status, item.index, item.result) == (FOLLOWUP_APPLIED, CONNECTION_INDEX, result)
+    assert item.before == PerCall(*BEFORE[1:]) and item.after.mean_ms == pytest.approx(clean[0])
+    assert item.revert_suggested is reverted and F.MIXED_WINDOW_NOTE not in item.notes
+    phases.append((14_000, *clean))
+    later = followed_up(store, reading(35, phases, created()))
+    assert later is None or (later.status != FOLLOWUP_APPLIED and later.revert_sql is None)
+
+
+@pytest.mark.parametrize("first, idle, judged", [
+    ((), 1, True),
+    ((7_000, *SLOW), 1, True),
+    ((), F.MAX_IDLE_REVIEWS - 1, True),
+    ((), F.MAX_IDLE_REVIEWS, False),
+    ((7_000, *SLOW), F.MAX_IDLE_REVIEWS, False),
+], ids=["idle at first", "idle after a mixed window", "idle for almost too long", "idle for too long",
+        "idle for too long after a mixed window"])
+def test_an_index_whose_statement_was_idle_is_judged_when_it_runs_again(first, idle, judged):
+    store, day = store_before_the_index(), 7
+    phases = [BEFORE]
+    if first:
+        phases.append(first)
+        assert followed_up(store, reading(day, phases, created())).notes == [F.MIXED_WINDOW_NOTE]
+        day += 14
+    for _ in range(idle):
+        item = followed_up(store, reading(day, phases, created()))
+        assert (item.status, item.index, item.result) == (FOLLOWUP_APPLIED, CONNECTION_INDEX, None)
+        day += 14
+    phases.append((14_000, *SLOW))
+    item = followed_up(store, reading(day, phases, created()))
+    if judged:
+        assert (item.status, item.result, item.revert_suggested) == (FOLLOWUP_APPLIED, RESULT_WORSE, True)
+        assert item.before == PerCall(*BEFORE[1:]) and item.after.mean_ms == pytest.approx(SLOW[0])
+    else:
+        assert item is None
+
+
+def test_a_call_between_idle_reviews_starts_the_idle_count_again():
+    store, phases = store_before_the_index(), [BEFORE]
+    idle = [()] * (F.MAX_IDLE_REVIEWS - 1)
+    results = []
+    for i, calls in enumerate([*idle, (1, *SLOW), *idle, (14_000, *SLOW)]):
+        phases += [calls] if calls else []
+        results.append(followed_up(store, reading(7 + 14 * i, phases, created())).result)
+    assert results == [None] * len(idle) + [RESULT_TOO_EARLY] + [None] * len(idle) + [RESULT_WORSE]
+
+
+def test_an_index_dropped_while_its_statement_was_idle_is_not_carried_over():
+    store = store_before_the_index()
+    assert followed_up(store, reading(7, [BEFORE], created())).status == FOLLOWUP_APPLIED
+    assert followed_up(store, reading(21, [BEFORE, (14_000, *SLOW)])) is None
+
+
+def test_an_index_dropped_before_it_was_judged_is_not_carried_over():
+    store = store_before_the_index()
+    phases = [BEFORE, (7_000, *SLOW)]
+    followed_up(store, reading(7, phases, created()))
+    item = followed_up(store, reading(21, [*phases, (14_000, *SLOW)]))
+    assert item is None or (item.status != FOLLOWUP_APPLIED and item.revert_sql is None)
+
+
+@pytest.mark.parametrize("row, reverted", [
+    (created(), True),
+    (created("uq_connection", unique=True), False),
+    (created("connection_key", unique=True, constraint=True), False),
+    (created("connection_constraint", constraint=True), False),
+], ids=["plain", "unique", "unique constraint", "constraint"])
+def test_an_index_that_enforces_integrity_is_never_suggested_for_a_drop(row, reverted):
+    store = store_before_the_index()
+    snapshot_of(store, reading(0.5, [BEFORE], row))
+    item = followed_up(store, reading(7, [BEFORE, (7_000, *SLOW)], row))
+    assert (item.index, item.result) == (row["name"], RESULT_WORSE)
+    assert item.revert_suggested is reverted
+    assert any("does not suggest dropping it" in note for note in item.notes) is not reverted
+
+
+def test_a_previous_review_without_an_index_list_never_suggests_a_revert():
+    fu = by_rank(review_with_history(previous=previous_review(indexes=None))[0])
+    assert fu[1].result == RESULT_WORSE and fu[1].revert_sql is None
+
+
 # --- reports --------------------------------------------------------------------------------------------------
 
 
@@ -538,6 +745,7 @@ def test_slack_summary_shows_up_to_three_when_there_is_room():
     previous.findings = previous.findings[:4]
     store = StateStore(":memory:")
     remember_previous(store, previous)
+    index_seen_before_the_reset(store)
     cfg = Config(source_type="postgres", postgres_dsn="x")
     cfg.review.max_findings = 1
     summary = render_slack(build_review(demo_source(), cfg, store)).summary

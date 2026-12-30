@@ -2,9 +2,13 @@ import os
 import re
 import tomllib
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
+import psycopg
 import tomli_w
+from psycopg.conninfo import conninfo_to_dict
 
 ENV_SECRETS = {
     "metabase_api_key": "MIRQAB_METABASE_API_KEY",
@@ -22,6 +26,10 @@ MEASURE_UNEXPLAINED = "unexplained"
 MEASURE_ALL = "all"
 MEASURE_MODES = (MEASURE_OFF, MEASURE_UNEXPLAINED, MEASURE_ALL)
 SLACK_STYLES = ("short", "full")
+TRIAL_RECONFIRM = "correct it, or run `mirqab init --trial` with it to check and confirm that database"
+# Keys of the JSON documents whose text values come from a fixed set in docs/*.schema.json, plus the engine version.
+FIXED_VALUE_KEYS = frozenset({"mirqab_version", "compares", "confidence", "group", "kind", "method",
+                              "not_counted_reason", "origin", "outcome", "result", "rule", "status", "verdict"})
 
 
 class ConfigError(Exception):
@@ -64,6 +72,7 @@ class ReviewSettings:
 @dataclass
 class TrialSettings:
     confirmed_not_production: bool = False
+    confirmed_target: str = ""
     runs: int = 3
     statement_timeout_ms: int = 30_000
     build_timeout_s: int = 600
@@ -96,6 +105,7 @@ class Config:
     llm_base_url: str = ""
     llm_api_key: str = ""
     trial_dsn: str = ""
+    trial_dsn_overridden: bool = field(default=False, repr=False, compare=False)
     review: ReviewSettings = field(default_factory=ReviewSettings)
     trial: TrialSettings = field(default_factory=TrialSettings)
     compare: CompareSettings = field(default_factory=CompareSettings)
@@ -106,7 +116,30 @@ class Config:
                             self.trial_dsn, dsn_password(self.trial_dsn)) if s]
 
     def trial_configured(self) -> bool:
-        return bool(self.trial_dsn and self.trial.confirmed_not_production)
+        return bool(self.trial_dsn and self.trial.confirmed_not_production and not self.trial_mismatch())
+
+    def trial_mismatch(self) -> str:
+        """Why the confirmation that the trial database is not production does not cover the connection string in use,
+        or "" when it does (or no trial was confirmed)."""
+        if not (self.trial_dsn and self.trial.confirmed_not_production):
+            return ""
+        target, confirmed = dsn_target(self.trial_dsn), self.trial.confirmed_target
+        if (target == confirmed) if confirmed else not self.trial_dsn_overridden:
+            return ""
+        where = target or "a database Mirqab cannot identify"
+        if confirmed:
+            return f"{confirmed} was confirmed as not production, but the trial connection string points at {where}"
+        return (f"MIRQAB_TRIAL_DSN points at {where}, and the config file does not say that this is the database that "
+                "was confirmed as not production")
+
+    def trial_refusal(self) -> str:
+        """`trial_mismatch` with what to do about it."""
+        mismatch = self.trial_mismatch()
+        return f"{mismatch}; {TRIAL_RECONFIRM}" if mismatch else ""
+
+    def confirm_trial(self, dsn: str) -> None:
+        self.trial_dsn = dsn
+        self.trial.confirmed_not_production, self.trial.confirmed_target = True, dsn_target(dsn)
 
     def clear_trial(self) -> None:
         self.trial_dsn = ""
@@ -156,6 +189,8 @@ def load_config(path: Path | None = None, *, env: dict[str, str] | None = None) 
         raise ConfigError(f"unknown [trial] settings in {path}: {', '.join(unknown)}")
     if not isinstance(trial_raw.get("index_evidence", False), bool):
         raise ConfigError(f"[trial] index_evidence in {path} must be true or false")
+    if not isinstance(trial_raw.get("confirmed_target", ""), str):
+        raise ConfigError(f"[trial] confirmed_target in {path} must be text")
     compare_raw = raw.get("compare", {})
     unknown = sorted(set(compare_raw) - set(CompareSettings.__dataclass_fields__))
     if unknown:
@@ -188,6 +223,8 @@ def load_config(path: Path | None = None, *, env: dict[str, str] | None = None) 
     for attr, var in ENV_SECRETS.items():
         if env.get(var):
             setattr(cfg, attr, env[var])
+    cfg.trial_dsn_overridden = cfg.trial_dsn != trial_dsn and (
+        not trial_dsn or dsn_target(cfg.trial_dsn) != dsn_target(trial_dsn))
     if not cfg.source_type:
         if cfg.postgres_dsn:
             cfg.source_type = "postgres"
@@ -258,6 +295,28 @@ def dsn_password(dsn: str) -> str:
     return ""
 
 
+def dsn_target(dsn: str) -> str:
+    """The database a connection string reaches, as host:port/dbname without role or password; "" when it cannot be
+    read. What the string leaves out comes from the PG* variables, as in libpq. With a service, the service file comes
+    before those variables and is not read here: the target is then the service name and what the string itself says."""
+    try:
+        parts = conninfo_to_dict(dsn)
+    except psycopg.ProgrammingError:
+        return ""
+
+    def part(key: str, var: str) -> str:
+        return str(parts.get(key) or ("" if service else os.environ.get(var)) or "")
+
+    service = str(parts.get("service") or os.environ.get("PGSERVICE") or "")
+    host = (part("hostaddr", "PGHOSTADDR") or part("host", "PGHOST")).lower()
+    port = part("port", "PGPORT")
+    database = part("dbname", "PGDATABASE") or part("user", "PGUSER")
+    if service:
+        address = f" {host}:{port}" if host or port else ""
+        return f"service={service}{address}/{database}"
+    return f"{host or 'localhost'}:{port or '5432'}/{database}"
+
+
 def mask(secret: str) -> str:
     if not secret:
         return "(not set)"
@@ -276,3 +335,26 @@ def redact(text: str, secrets: list[str]) -> str:
         if secret and len(secret) >= 4:
             text = text.replace(secret, "****")
     return text
+
+
+def redact_document(document: Any, secrets: list[str]) -> Any:
+    """`redact` for a JSON document, before it is serialised: only text values are masked. Keys, dates and the values of
+    FIXED_VALUE_KEYS stay as they are, so the result still follows the document's schema."""
+    if isinstance(document, dict):
+        return {k: v if k in FIXED_VALUE_KEYS and isinstance(v, str) else redact_document(v, secrets)
+                for k, v in document.items()}
+    if isinstance(document, list):
+        return [redact_document(v, secrets) for v in document]
+    if isinstance(document, str) and not _is_iso_date(document):
+        return redact(document, secrets)
+    return document
+
+
+def _is_iso_date(text: str) -> bool:
+    if not re.match(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:|$)", text):
+        return False
+    try:
+        datetime.fromisoformat(text)
+    except ValueError:
+        return False
+    return True

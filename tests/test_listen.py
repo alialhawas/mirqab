@@ -9,7 +9,7 @@ from typer.testing import CliRunner
 from mirqab import cli
 from mirqab import llm as llm_mod
 from mirqab.config import Config, save_config
-from mirqab.listen import ANSWER_CAP, NO_DATA, Listener, help_text
+from mirqab.listen import ANSWER_CAP, DETAIL_CHARS, NO_DATA, Listener, help_text
 from mirqab.pipeline import build_review
 from mirqab.report_html import html_filename, render_html
 from mirqab.report_slack import render_finding, split_message
@@ -592,6 +592,34 @@ def test_an_announced_pull_request_reaches_the_llm():
     assert system["content"].endswith(f"{llm_mod.EARLIER_HEADING}Pull request for finding 9 (orders): {PR_URL}")
     assert "the summary line" not in system["content"]
     assert rest == [{"role": "user", "content": "is the PR merged yet?"}]
+
+
+COMMENT = "call Dana on 555-0100"
+
+
+@pytest.mark.parametrize("asked_first", [False, True])
+def test_statement_comments_in_mirqabs_own_replies_do_not_reach_the_llm(asked_first):
+    r = review()
+    f = r.findings[1]
+    f.caller = COMMENT
+    f.statement.query += "\n  AND note = $9" * 260 + f" /* {COMMENT} */"
+    seen = []
+    parts = split_message(f"*Finding {f.rank} · {f.label}*\n```{f.statement.query}```")
+    assert len(parts) > 1 and COMMENT in parts[-1] and len(parts[-1]) <= DETAIL_CHARS
+    posts = [bot(p, ts(40 - i / 60)) for i, p in enumerate(parts)]
+    question = human(f"sql {f.rank}", ts(41))
+    if asked_first:
+        posts = [question, *posts]
+    else:
+        posts.insert(-1, human("still loading?", posts[-2]["ts"]))
+    thread = review_thread(r, *posts, human("is that a lot?", ts(20)), bot("Yes, half of the time.", ts(19)),
+                           bot(f"Pull request for finding {f.rank} ({f.label}): {PR_URL}", ts(18)),
+                           human("why?", ts(2)))
+    channel = FakeChannel({ROOT: thread}, page=render_html(r).encode())
+    listener(channel, answer=lambda rv, turns: seen.append(turns) or "ok").step()
+    assert COMMENT not in str(seen[0])
+    said = [text for role, text in seen[0] if role == "assistant"]
+    assert "Yes, half of the time." in said and any(PR_URL in text for text in said)
 
 
 def test_prs_lists_the_recorded_and_the_announced_pull_requests():

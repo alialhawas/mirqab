@@ -8,7 +8,7 @@
     <IsTrimmable>true</IsTrimmable>
 
     <PackageId>Mirqab.Client</PackageId>
-    <Version>0.9.3</Version>
+    <Version>0.10.0</Version>
     <Authors>mirqab contributors</Authors>
     <Copyright>Copyright (c) 2026 mirqab contributors</Copyright>
     <Description>Runs a Mirqab review (read-only PostgreSQL performance review: slow statements, candidate indexes, index clean-up) from .NET and returns the result as typed objects. Requires the mirqab engine (Python) on the machine that runs it.</Description>
